@@ -17,6 +17,12 @@ class SpinalGuard:
         verdict = self._policy.inspect(ticket)
         if rule == "merge_worktree_changes":
             verdict = SafetyVerdict(False, "批准后会把已验收的改动合并到工单的目标分支。", rule)
+        elif rule == "init_git_baseline":
+            verdict = SafetyVerdict(
+                False,
+                "批准后会在当前工作区初始化 Git 仓库并建立初始基线提交，随后在独立工作树继续执行任务。",
+                rule,
+            )
         elif verdict.allowed and ticket.peer_capability is not None:
             verdict = SafetyVerdict(False, "批准后会把下方工单发送给共享空间里的同伴。", "peer_consultation")
         if not verdict.allowed:

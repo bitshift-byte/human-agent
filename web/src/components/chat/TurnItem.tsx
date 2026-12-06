@@ -7,6 +7,7 @@ import {
   Check,
   Copy,
   FileDiff,
+  GitBranch,
   GitMerge,
   HelpCircle,
   Loader2,
@@ -295,6 +296,44 @@ function parseMergeInstruction(raw: string): ParsedMergeInfo | null {
   return { branch, commit, files, verification, extraLines };
 }
 
+interface ParsedBaselineInfo {
+  branch: string;
+  directory: string;
+  scope: string;
+  samples: string[];
+}
+
+function parseBaselineInstruction(raw: string): ParsedBaselineInfo | null {
+  const lines = raw
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  if (!lines.length) return null;
+  if (!/^(?:初始化 Git 仓库并建立初始基线提交|建立 Git 初始基线提交)/.test(lines[0])) {
+    return null;
+  }
+  let branch = "";
+  let directory = "";
+  let scope = "";
+  let samples: string[] = [];
+  for (const line of lines.slice(1)) {
+    if (line.startsWith("目录 ")) {
+      directory = line.slice(3).trim();
+    } else if (line.startsWith("分支 ")) {
+      branch = line.slice(3).trim();
+    } else if (line.startsWith("范围 ")) {
+      scope = line.slice(3).trim();
+    } else if (line.startsWith("示例 ")) {
+      samples = line
+        .slice(3)
+        .split("、")
+        .map((s) => s.trim())
+        .filter(Boolean);
+    }
+  }
+  return { branch, directory, scope, samples };
+}
+
 function ApprovalGateCard({
   approval,
   onResolve,
@@ -314,11 +353,18 @@ function ApprovalGateCard({
     approval.matched_rule === "merge_worktree_changes" ||
     (approval.reason || "").includes("合并到工单的目标分支") ||
     /^(?:统一合并编排改动|合并\s+\S+\s+的改动)/.test(approval.instruction || "");
+  const isBaseline =
+    approval.matched_rule === "init_git_baseline" ||
+    (approval.reason || "").includes("建立初始基线提交") ||
+    /^(?:初始化 Git 仓库并建立初始基线提交|建立 Git 初始基线提交)/.test(approval.instruction || "");
   const isPeer =
     approval.matched_rule === "peer_consultation" ||
     (approval.reason || "").includes("共享空间里的同伴");
+  const isNeuralGate = isMerge || isBaseline;
+  const showPatch = Boolean(hasPatch && isMerge && onViewPatch);
 
   const mergeInfo = isMerge ? parseMergeInstruction(approval.instruction) : null;
+  const baselineInfo = isBaseline ? parseBaselineInstruction(approval.instruction) : null;
 
   const handleDecision = async (approved: boolean) => {
     if (submitting) return;
@@ -332,6 +378,8 @@ function ApprovalGateCard({
 
   const title = isMerge
     ? "代码改动已就绪，确认是否合并"
+    : isBaseline
+    ? "工作区尚未建立 Git 基线，确认初始化"
     : isPeer
     ? "确认向共享空间同伴发送请求"
     : "敏感操作需要你的确认";
@@ -340,10 +388,14 @@ function ApprovalGateCard({
     status === "approved"
       ? isMerge
         ? "已合并"
+        : isBaseline
+        ? "已建立基线"
         : "已允许"
       : status === "rejected"
       ? isMerge
         ? "未合并"
+        : isBaseline
+        ? "未初始化"
         : "已取消"
       : status === "interrupted"
       ? "已中断"
@@ -354,7 +406,7 @@ function ApprovalGateCard({
       data-approval-pending={isPending ? "true" : undefined}
       className={cn(
         "rounded-xl border border-l-2 bg-[var(--bg-surface)] p-3.5 space-y-3 text-xs",
-        isMerge
+        isNeuralGate
           ? "border-[var(--border-subtle)] border-l-[var(--accent-neural)]"
           : "border-[var(--border-subtle)] border-l-[var(--status-danger)]"
       )}
@@ -363,11 +415,13 @@ function ApprovalGateCard({
         <div
           className={cn(
             "flex items-center gap-2 font-semibold",
-            isMerge ? "text-[var(--fg-primary)]" : "text-[var(--status-danger)]"
+            isNeuralGate ? "text-[var(--fg-primary)]" : "text-[var(--status-danger)]"
           )}
         >
           {isMerge ? (
             <GitMerge className="h-4 w-4 shrink-0 text-[var(--accent-neural)]" />
+          ) : isBaseline ? (
+            <GitBranch className="h-4 w-4 shrink-0 text-[var(--accent-neural)]" />
           ) : isPeer ? (
             <Users className="h-4 w-4 shrink-0 text-[var(--accent-neural)]" />
           ) : (
@@ -381,7 +435,7 @@ function ApprovalGateCard({
               ? "ok"
               : status === "interrupted" || status === "rejected"
               ? "neutral"
-              : isMerge
+              : isNeuralGate
               ? "neural"
               : "danger"
           }
@@ -433,6 +487,38 @@ function ApprovalGateCard({
             </pre>
           )}
         </div>
+      ) : baselineInfo ? (
+        <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 space-y-2">
+          <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-[11px] text-[var(--fg-secondary)]">
+            {baselineInfo.branch && (
+              <span>
+                分支：<code className="font-mono text-[var(--fg-primary)]">{baselineInfo.branch}</code>
+              </span>
+            )}
+            {baselineInfo.scope && (
+              <span>
+                范围：<strong className="font-medium text-[var(--fg-primary)]">{baselineInfo.scope}</strong>
+              </span>
+            )}
+          </div>
+          {baselineInfo.directory && (
+            <div className="text-[11px] text-[var(--fg-muted)] break-all">
+              目录：<code className="font-mono text-[var(--fg-secondary)]">{baselineInfo.directory}</code>
+            </div>
+          )}
+          {baselineInfo.samples.length > 0 && (
+            <div className="flex flex-wrap gap-1.5 pt-0.5">
+              {baselineInfo.samples.map((f) => (
+                <code
+                  key={f}
+                  className="rounded border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[11px] text-[var(--fg-primary)]"
+                >
+                  {f}
+                </code>
+              ))}
+            </div>
+          )}
+        </div>
       ) : (
         <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
           <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 space-y-1">
@@ -459,7 +545,7 @@ function ApprovalGateCard({
       ) : !isPending ? (
         <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
           <span>
-            {hasPatch && onViewPatch ? (
+            {showPatch ? (
               <button
                 type="button"
                 onClick={onViewPatch}
@@ -471,13 +557,23 @@ function ApprovalGateCard({
             ) : null}
           </span>
           <span>
-            处理结果：{status === "approved" ? (isMerge ? "已批准合并" : "已允许执行") : (isMerge ? "未合并（改动保留在任务分支）" : "已拒绝")}
+            处理结果：{status === "approved"
+              ? isMerge
+                ? "已批准合并"
+                : isBaseline
+                ? "已初始化 Git 基线并继续执行"
+                : "已允许执行"
+              : isMerge
+              ? "未合并（改动保留在任务分支）"
+              : isBaseline
+              ? "未初始化（目录保持未改动）"
+              : "已拒绝"}
           </span>
         </div>
       ) : (
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div>
-            {hasPatch && onViewPatch && (
+            {showPatch && (
               <Button variant="secondary" size="xs" onClick={onViewPatch}>
                 <FileDiff className="h-3.5 w-3.5 text-[var(--accent-neural)]" />
                 <span>查看改动 Diff</span>
@@ -491,10 +587,10 @@ function ApprovalGateCard({
               disabled={submitting}
               onClick={() => void handleDecision(false)}
             >
-              {isMerge ? "暂不合并" : "取消"}
+              {isMerge ? "暂不合并" : isBaseline ? "暂不初始化" : "取消"}
             </Button>
             <Button
-              variant={isMerge ? "primary" : "danger"}
+              variant={isNeuralGate ? "primary" : "danger"}
               size="xs"
               disabled={submitting}
               onClick={() => void handleDecision(true)}
@@ -503,6 +599,8 @@ function ApprovalGateCard({
                 ? "正在提交…"
                 : isMerge
                 ? "批准合并"
+                : isBaseline
+                ? "确认初始化并继续"
                 : isPeer
                 ? "确认发送"
                 : "允许执行"}

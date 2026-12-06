@@ -203,3 +203,82 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
         task = history.get_turn("session", "request").tasks[0]
         self.assertEqual(task.status, "interrupted")
         self.assertEqual([step["status"] for step in task.step_details], ["completed", "interrupted", "interrupted"])
+
+    async def test_non_git_and_unborn_workspace_bootstrap_and_retry(self):
+        with tempfile.TemporaryDirectory() as outer:
+            plain = Path(outer).resolve() / "plain_project"
+            plain.mkdir()
+            for name in ("left.txt", "right.txt"):
+                (plain / name).write_text("initial\n")
+            (plain / ".env").write_text("API_KEY=keep_private\n")
+            plain_manager = WorktreeManager(plain, (plain / ".human-agent",))
+            plain_board = self.graph.open_proprioception(plain)
+            receipts = self.graph.open_organ_records()
+            decisions: list[str] = []
+            allow_init = False
+
+            async def gate(*args, **kwargs):
+                rule = kwargs.get("rule")
+                if not rule:
+                    return True
+                decisions.append(rule)
+                return allow_init if rule == "init_git_baseline" else True
+
+            async def run_step(ticket):
+                spec = ticket.worktree
+                if spec is not None and ticket.expected_result == "code_change":
+                    target_name = ticket.scope_paths[0]
+                    (Path(spec.worktree_path) / target_name).write_text(ticket.instruction)
+                    sha, files, _ = plain_manager.inspect_changes(spec)
+                    return OrganResult(
+                        ticket.task_id, ticket.organ_id, True, "done", worktree=spec,
+                        commit_sha=sha, changed_files=files, branch_name=spec.branch_name,
+                        cli_session_id="sess-plain",
+                    )
+                return OrganResult(ticket.task_id, ticket.organ_id, True, "inspected")
+
+            orchestrator = CerebellumOrchestrator(
+                plain_manager, plain_board, execute_step=run_step, authorize=gate,
+                verify=lambda _s, _c, _sha=None: asyncio.sleep(0, result=(0, "ok")),
+                on_step=lambda _r: None, organ_ids={"organ_codex", "organ_opencode"},
+                organ_records=receipts,
+            )
+            plan = LimbPlan("plan_plain_1", "optimize project", [
+                LimbStepSpec("left", "organ_codex", "left-updated\n", scope_paths=["left.txt"]),
+                LimbStepSpec("right", "organ_opencode", "right-updated\n", scope_paths=["right.txt"]),
+            ])
+
+            # 1. Rejecting baseline init leaves directory untouched and records zero organ penalties
+            declined = await orchestrator.execute_plan(plan)
+            self.assertFalse(declined.success)
+            self.assertIs(declined.baseline_approved, False)
+            self.assertEqual(declined.lamp, SignalLamp.YELLOW)
+            self.assertFalse((plain / ".git").exists())
+            self.assertEqual(receipts.list_unprocessed_records(), [])
+
+            # 2. Retrying with approval bootstraps Git baseline and completes parallel merge
+            allow_init = True
+            completed = await orchestrator.execute_plan(replace(plan, plan_id="plan_plain_2"))
+            self.assertTrue(completed.success, completed.one_line_summary)
+            self.assertEqual(decisions, ["init_git_baseline", "init_git_baseline", "merge_worktree_changes"])
+            self.assertEqual((plain / "left.txt").read_text(), "left-updated\n")
+            self.assertEqual((plain / "right.txt").read_text(), "right-updated\n")
+            self.assertEqual(git(plain, "ls-files"), "left.txt\nright.txt")
+
+            # 3. Unborn Git repo runs read-only inspect plan without prompting or failing
+            unborn = Path(outer).resolve() / "unborn_project"
+            unborn.mkdir()
+            git(unborn, "init", "-b", "main")
+            (unborn / "doc.md").write_text("hello\n")
+            unborn_orch = CerebellumOrchestrator(
+                WorktreeManager(unborn), self.graph.open_proprioception(unborn),
+                execute_step=run_step, authorize=gate,
+                verify=lambda _s, _c, _sha=None: asyncio.sleep(0, result=(0, "ok")),
+                on_step=lambda _r: None, organ_ids={"organ_codex"},
+            )
+            decisions.clear()
+            ro = await unborn_orch.execute_plan(LimbPlan("plan_unborn_ro", "inspect", [
+                LimbStepSpec("s1", "organ_codex", "read doc", expected_result="inspect", read_only=True),
+            ]))
+            self.assertTrue(ro.success, ro.one_line_summary)
+            self.assertEqual(decisions, [])

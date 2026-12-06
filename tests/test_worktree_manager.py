@@ -120,3 +120,72 @@ class WorktreeManagerTest(unittest.TestCase):
         self.assertEqual(git(self.root, "symbolic-ref", "HEAD"), "refs/heads/main")
         self.assertEqual(git(self.root, "rev-parse", "other"), self.original)
         self.assertEqual(git(self.root, "status", "--porcelain"), "")
+
+    def test_bootstrap_baseline_initializes_plain_empty_and_unborn_workspaces_safely(self):
+        with tempfile.TemporaryDirectory() as outer:
+            plain = Path(outer).resolve() / "plain"
+            (plain / "src").mkdir(parents=True)
+            (plain / "src" / "app.py").write_text("x = 1\n")
+            (plain / ".env").write_text("OPENAI_API_KEY=secret\n")
+            (plain / "node_modules" / "pkg").mkdir(parents=True)
+            (plain / "node_modules" / "pkg" / "index.js").write_text("export {}\n")
+            (plain / "data" / "logs").mkdir(parents=True)
+            (plain / "data" / "logs" / "run.log").write_text("log\n")
+            manager = WorktreeManager(plain, managed_paths=(plain / "data" / "logs", plain / ".human-agent"))
+            self.assertFalse(manager.has_baseline())
+            proposal = manager.inspect_baseline_bootstrap()
+            self.assertIsNotNone(proposal)
+            self.assertIn("1 个项目文件", proposal)
+            self.assertIn("src/app.py", proposal)
+            self.assertFalse((plain / ".git").exists())
+
+            branch, base = manager.bootstrap_baseline()
+            self.assertEqual(branch, "refs/heads/main")
+            self.assertTrue(manager.has_baseline())
+            self.assertEqual(git(plain, "ls-files"), "src/app.py")
+            self.assertEqual(git(plain, "status", "--porcelain=v1", "--untracked-files=all"), "")
+            # Idempotent on concurrent / repeated calls
+            self.assertEqual(manager.bootstrap_baseline(), (branch, base))
+
+            empty = Path(outer).resolve() / "empty"
+            empty.mkdir()
+            empty_manager = WorktreeManager(empty)
+            self.assertIn("空目录", empty_manager.inspect_baseline_bootstrap())
+            target = empty_manager.bootstrap_baseline()
+            (empty / ".git" / "index").unlink(missing_ok=True)
+            spec = empty_manager.create_worktree("first", "ha/empty/first")
+            (Path(spec.worktree_path) / "new.txt").write_text("created\n")
+            tip, files, _ = empty_manager.inspect_changes(spec)
+            self.assertEqual(files, ["new.txt"])
+            self.assertTrue(empty_manager.merge_to_main(spec.branch_name, "init-merge", expected_commit=tip, expected_target=target))
+            self.assertEqual((empty / "new.txt").read_text(), "created\n")
+
+            unborn = Path(outer).resolve() / "unborn"
+            unborn.mkdir()
+            git(unborn, "init", "-b", "trunk")
+            (unborn / "readme.md").write_text("# doc\n")
+            unborn_manager = WorktreeManager(unborn)
+            self.assertTrue(unborn_manager.is_git_repo())
+            self.assertFalse(unborn_manager.has_baseline())
+            self.assertIn("refs/heads/trunk", unborn_manager.inspect_baseline_bootstrap())
+            branch_ref, _ = unborn_manager.bootstrap_baseline()
+            self.assertEqual(branch_ref, "refs/heads/trunk")
+
+    def test_bootstrap_rejects_parent_repo_subdirectory_and_nested_git(self):
+        nested_sub = self.root / "subdir"
+        nested_sub.mkdir()
+        sub_manager = WorktreeManager(nested_sub)
+        with self.assertRaisesRegex(WorktreeError, "上层 Git 仓库"):
+            sub_manager.inspect_baseline_bootstrap()
+
+        with tempfile.TemporaryDirectory() as outer:
+            parent = Path(outer).resolve() / "project"
+            child_repo = parent / "vendor" / "lib"
+            child_repo.mkdir(parents=True)
+            git(child_repo, "init", "-b", "main")
+            (child_repo / "lib.py").write_text("1\n")
+            git(child_repo, "add", ".")
+            git(child_repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "sub")
+            (parent / "main.py").write_text("2\n")
+            with self.assertRaisesRegex(WorktreeError, "嵌套 Git 仓库"):
+                WorktreeManager(parent).inspect_baseline_bootstrap()

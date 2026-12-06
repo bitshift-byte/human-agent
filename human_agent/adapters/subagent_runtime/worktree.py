@@ -6,6 +6,7 @@ import os
 import re
 import selectors
 import shutil
+import stat
 import subprocess
 import unicodedata
 from collections.abc import Collection, Iterator
@@ -20,6 +21,13 @@ from human_agent.ports import WorktreeError
 _COMPONENT = r"[A-Za-z0-9_-]{1,96}"
 _BRANCH = re.compile(rf"ha/{_COMPONENT}/{_COMPONENT}")
 _ROOT = ".human-agent-worktrees"
+_BOOTSTRAP_EXCLUDES = (
+    "/.env", ".env.local", ".env.*.local", "/.envrc", "/.npmrc", "/.pypirc", "/.netrc",
+    "/.venv/", "/venv/", "node_modules/", "__pycache__/", "*.py[cod]",
+    ".pytest_cache/", ".mypy_cache/", ".ruff_cache/", ".DS_Store", "*.tsbuildinfo",
+)
+_MAX_BOOTSTRAP_FILES = 10_000
+_MAX_BOOTSTRAP_BYTES = 512 * 1024 * 1024
 
 
 class WorktreeManager:
@@ -33,9 +41,15 @@ class WorktreeManager:
             if path.is_relative_to(self.workspace) and path != self.workspace
         )
 
-    def _invocation(self, directory: Path, args: tuple[str, ...]) -> tuple[list[str], dict[str, str]]:
+    def _invocation(
+        self, directory: Path, args: tuple[str, ...], *, git_dir: Path | None = None,
+    ) -> tuple[list[str], dict[str, str]]:
+        location = (
+            [f"--git-dir={git_dir}", f"--work-tree={directory}"]
+            if git_dir is not None else ["-C", str(directory)]
+        )
         command = [
-            self._git_path, "-C", str(directory), "-c", "core.hooksPath=/dev/null",
+            self._git_path, *location, "-c", "core.hooksPath=/dev/null",
             "-c", "core.fsmonitor=false", "-c", "submodule.recurse=false",
             "-c", "commit.gpgsign=false", "-c", "merge.autoStash=false",
             "-c", "user.name=Human Agent", "-c", "user.email=human-agent@localhost",
@@ -48,9 +62,9 @@ class WorktreeManager:
         return [*command, *args], env
 
     def _git(
-        self, directory: Path, *args: str, check: bool = True, index: Path | None = None,
+        self, directory: Path, *args: str, check: bool = True, index: Path | None = None, git_dir: Path | None = None,
     ) -> subprocess.CompletedProcess[str]:
-        command, env = self._invocation(directory, args)
+        command, env = self._invocation(directory, args, git_dir=git_dir)
         if index is not None:
             env["GIT_INDEX_FILE"] = str(index)
         try:
@@ -68,6 +82,13 @@ class WorktreeManager:
         result = self._git(self.workspace, "rev-parse", "--show-toplevel", check=False)
         return result.returncode == 0 and Path(result.stdout.strip()).resolve() == self.workspace
 
+    def has_baseline(self) -> bool:
+        if not self.is_git_repo():
+            return False
+        branch = self._git(self.workspace, "symbolic-ref", "-q", "HEAD", check=False)
+        tip = self._git(self.workspace, "rev-parse", "--verify", "HEAD", check=False)
+        return branch.returncode == 0 and tip.returncode == 0
+
     def current_target(self) -> tuple[str, str]:
         if not self.is_git_repo():
             raise WorktreeError("写任务需要 Git 仓库根目录。请指定已有提交的仓库，或先初始化并提交基线。")
@@ -76,6 +97,111 @@ class WorktreeManager:
         if branch.returncode or tip.returncode:
             raise WorktreeError("请先切换到有基线提交的本地目标分支。")
         return branch.stdout.strip(), tip.stdout.strip()
+
+    def _exclude_rules(self, *, include_defaults: bool = False) -> list[str]:
+        base = [f"/{_ROOT}/", *(f"/{path}" for path in self._managed_paths)]
+        if not include_defaults:
+            return base
+        return list(dict.fromkeys([*base, *_BOOTSTRAP_EXCLUDES]))
+
+    def _scan_bootstrap_candidates(self, *, existing_repo: bool) -> tuple[int, list[str]]:
+        with TemporaryDirectory(prefix="ha-git-probe-") as temp:
+            probe_git = Path(temp).resolve() / "git"
+            self._git(self.workspace, "init", "-q", "-b", "main", git_dir=probe_git)
+            probe_exclude = probe_git / "info" / "exclude"
+            probe_exclude.parent.mkdir(parents=True, exist_ok=True)
+            lines: list[str] = []
+            if existing_repo:
+                current_exclude = Path(
+                    self._git(self.workspace, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").stdout.strip()
+                )
+                if current_exclude.is_file():
+                    lines.extend(current_exclude.read_text(encoding="utf-8", errors="replace").splitlines())
+            lines.extend(self._exclude_rules(include_defaults=True))
+            probe_exclude.write_text("\n".join(line for line in lines if "\n" not in line) + "\n", encoding="utf-8")
+            others = self._git(
+                self.workspace, "ls-files", "--others", "--exclude-standard", "-z", git_dir=probe_git,
+            ).stdout.split("\0")
+            cached = (
+                self._git(self.workspace, "ls-files", "--cached", "-z").stdout.split("\0")
+                if existing_repo else []
+            )
+        entries = sorted({item for item in [*others, *cached] if item})
+        count = 0
+        total_bytes = 0
+        samples: list[str] = []
+        checked_parents: set[Path] = set()
+        for entry in entries:
+            if entry.endswith("/"):
+                raise WorktreeError(f"发现嵌套 Git 仓库（{entry.rstrip('/')}），请先移除或忽略后再初始化工作区基线。")
+            rel = Path(entry)
+            for parent in rel.parents:
+                if parent == Path(".") or parent in checked_parents:
+                    continue
+                checked_parents.add(parent)
+                if (self.workspace / parent / ".git").exists():
+                    raise WorktreeError(f"发现嵌套 Git 仓库（{parent.as_posix()}），请先移除或忽略后再初始化工作区基线。")
+            full = self.workspace / rel
+            try:
+                info = full.lstat()
+            except FileNotFoundError:
+                continue
+            if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+                raise WorktreeError(f"工作区包含非常规设备或管道文件（{entry}），无法自动建立 Git 基线。")
+            count += 1
+            if stat.S_ISREG(info.st_mode):
+                total_bytes += info.st_size
+            if count > _MAX_BOOTSTRAP_FILES or total_bytes > _MAX_BOOTSTRAP_BYTES:
+                raise WorktreeError("当前目录文件过多或体积过大，请先补充 .gitignore 或指定具体项目根目录。")
+            if len(samples) < 6:
+                samples.append(entry)
+        return count, samples
+
+    def inspect_baseline_bootstrap(self) -> str | None:
+        top = self._git(self.workspace, "rev-parse", "--show-toplevel", check=False)
+        if top.returncode == 0:
+            resolved_top = Path(top.stdout.strip()).resolve()
+            if resolved_top != self.workspace:
+                raise WorktreeError(f"当前工作区位于上层 Git 仓库（{resolved_top}）的子目录中，请将该仓库根目录设为工作区。")
+            branch = self._git(self.workspace, "symbolic-ref", "-q", "HEAD", check=False)
+            tip = self._git(self.workspace, "rev-parse", "--verify", "HEAD", check=False)
+            if branch.returncode == 0 and tip.returncode == 0:
+                return None
+            if branch.returncode != 0:
+                raise WorktreeError("请先切换到有基线提交的本地目标分支。")
+            self._reject_external_git_commands(self.workspace)
+            action = "建立 Git 初始基线提交"
+            target_branch = branch.stdout.strip()
+            existing_repo = True
+        else:
+            if (self.workspace / ".git").exists() or (self.workspace / ".git").is_symlink():
+                raise WorktreeError("当前目录存在无法识别的 .git 元数据，请检查后再试。")
+            action = "初始化 Git 仓库并建立初始基线提交"
+            target_branch = "refs/heads/main"
+            existing_repo = False
+        count, samples = self._scan_bootstrap_candidates(existing_repo=existing_repo)
+        scope_desc = (
+            f"{count} 个项目文件（自动排除 .env、虚拟环境、依赖缓存与运行态目录）"
+            if count else "空目录（将创建空基线提交）"
+        )
+        sample_suffix = "…" if count > len(samples) else ""
+        sample_line = f"\n示例 {'、'.join(samples)}{sample_suffix}" if samples else ""
+        return f"{action}\n目录 {self.workspace}\n分支 {target_branch}\n范围 {scope_desc}{sample_line}"
+
+    def bootstrap_baseline(self) -> tuple[str, str]:
+        with self._lock:
+            if self.has_baseline():
+                return self.current_target()
+            proposal = self.inspect_baseline_bootstrap()
+            if proposal is None:
+                return self.current_target()
+            if not self.is_git_repo():
+                self._git(self.workspace, "init", "-b", "main")
+            self._reject_external_git_commands(self.workspace)
+            self._exclude_root(include_defaults=True)
+            self._git(self.workspace, "add", "-A", "--")
+            self._git(self.workspace, "commit", "--allow-empty", "--no-verify", "-m", "Human Agent: initial baseline")
+            return self.current_target()
 
     def _commit(self, directory: Path, ref: str) -> str:
         return self._git(directory, "rev-parse", "--verify", "--end-of-options", f"{ref}^{{commit}}").stdout.strip()
@@ -86,11 +212,11 @@ class WorktreeManager:
         if config.returncode != 1:
             raise WorktreeError("仓库配置了外部 Git 过滤器、合并驱动或条件包含。请使用无外部 Git 命令的验收工作区。")
 
-    def _exclude_root(self) -> None:
+    def _exclude_root(self, *, include_defaults: bool = False) -> None:
         exclude = Path(self._git(self.workspace, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude").stdout.strip())
         exclude.parent.mkdir(parents=True, exist_ok=True)
         existing = set(exclude.read_text(encoding="utf-8", errors="replace").splitlines()) if exclude.exists() else set()
-        rules = [f"/{_ROOT}/", *(f"/{path}" for path in self._managed_paths)]
+        rules = self._exclude_rules(include_defaults=include_defaults)
         missing = [rule for rule in rules if rule not in existing and "\n" not in rule]
         if missing:
             with exclude.open("a", encoding="utf-8") as stream:
@@ -231,7 +357,10 @@ class WorktreeManager:
         try:
             with TemporaryDirectory(prefix="ha-merge-", dir=index_path.parent) as temp:
                 scratch = Path(temp) / "index"
-                shutil.copyfile(index_path, scratch)
+                if index_path.exists():
+                    shutil.copyfile(index_path, scratch)
+                else:
+                    self._git(self.workspace, "read-tree", "HEAD", index=scratch)
                 return self._apply_fast_forward(target, tip, message, scratch, index_path, index_lock, fd)
         finally:
             try:

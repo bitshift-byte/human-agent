@@ -258,6 +258,7 @@ class OrganResult:
     verification_exit_code: int | None = None
     duration_ms: int = 0
     verification_message: str = ""
+    baseline_approved: bool | None = None
 
 
 @dataclass(slots=True)
@@ -280,6 +281,7 @@ class SubAgentRunOutput:
     verification_exit_code: int | None = None
     duration_ms: int = 0
     verification_message: str = ""
+    baseline_approved: bool | None = None
 
 
 @dataclass(slots=True)

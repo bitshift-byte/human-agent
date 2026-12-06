@@ -355,6 +355,8 @@ class SupervisorBrain:
         return {"available": available, "availability_detail": detail}
 
     def _approval_organ_name(self, hold: dict[str, str]) -> str:
+        if self._plan_organ and hold["organ_id"] == self._plan_organ.organ_id:
+            return self._plan_organ.display_name
         organ = self._held_organs.get(hold["task_id"]) or self._organs.get(hold["organ_id"])
         return organ.display_name if organ else "同伴"
 
@@ -989,6 +991,7 @@ class SupervisorBrain:
         self._rejected_actions = {key for key in self._rejected_actions if key[0] != ticket.task_id}
         task.status = (
             "needs_input" if result.needs_input else "completed" if result.success
+            else "cancelled" if result.baseline_approved is False
             else "rejected" if result.merge_approved is False else "failed"
         )
         task.one_line_status = result.one_line_summary

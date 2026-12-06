@@ -24,13 +24,18 @@ class CliHandsOrgan:
         return OrganResult(
             task_id=ticket.task_id, organ_id=self.organ_id, success=out.success,
             one_line_summary=out.one_line_summary, detail_file_path=out.trace_file_path,
-            lamp=SignalLamp.YELLOW if out.success or out.needs_input or out.merge_approved is False else SignalLamp.RED,
+            lamp=(
+                SignalLamp.YELLOW
+                if out.success or out.needs_input or out.merge_approved is False or out.baseline_approved is False
+                else SignalLamp.RED
+            ),
             used_edge_ids=list(ticket.used_edge_ids), needs_input=out.needs_input, artifact_paths=out.artifact_paths,
             branch_name=out.branch_name, commit_sha=out.commit_sha, changed_files=out.changed_files,
             cli_session_id=out.cli_session_id, exit_code=out.exit_code, verification_passed=out.verification_passed,
             merge_approved=out.merge_approved, worktree=out.worktree, verification_exit_code=out.verification_exit_code,
             duration_ms=out.duration_ms,
             verification_message=out.verification_message,
+            baseline_approved=out.baseline_approved,
         )
 
 

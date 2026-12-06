@@ -283,6 +283,51 @@ Path(os.environ['HA_CLI_HOOK_LOG']).write_text('{"rule":"destructive_delete"}')
         self.assertTrue(completed.success)
         self.assertEqual((self.repo / "hello.txt").read_text(), "resumed")
 
+    async def test_non_git_and_unborn_cli_tasks_bootstrap_with_approval_or_run_read_only(self):
+        plain = self.root / "plain_cli"
+        plain.mkdir()
+        (plain / "hello.txt").write_text("before")
+        (plain / ".env").write_text("TOKEN=secret")
+        rules: list[str] = []
+        allow_init = False
+
+        async def gate(*_args, **kwargs):
+            rule = kwargs.get("rule")
+            if rule:
+                rules.append(rule)
+            if rule == "init_git_baseline":
+                return allow_init
+            return True
+
+        runtime = CliSubAgentRuntime(
+            plain, self.root / "plain_logs", self.driver, WorktreeManager(plain),
+            sandbox=FixtureSandbox(), timeout=2, on_tool_action=gate,
+        )
+        declined = await runtime.run_ticket(self.ticket("plain_1"))
+        self.assertFalse(declined.success)
+        self.assertIs(declined.baseline_approved, False)
+        self.assertFalse((plain / ".git").exists())
+
+        allow_init = True
+        approved = await runtime.run_ticket(self.ticket("plain_2"))
+        self.assertTrue(approved.success, approved.one_line_summary)
+        self.assertEqual(rules, ["init_git_baseline", "init_git_baseline", "merge_worktree_changes"])
+        self.assertEqual((plain / "hello.txt").read_text(), "isolated edit")
+        self.assertEqual(git(plain, "ls-files"), "hello.txt")
+
+        unborn = self.root / "unborn_cli"
+        unborn.mkdir()
+        git(unborn, "init", "-b", "main")
+        (unborn / "hello.txt").write_text("unborn")
+        ro_runtime = CliSubAgentRuntime(
+            unborn, self.root / "unborn_logs", self.driver, WorktreeManager(unborn),
+            sandbox=FixtureSandbox(), timeout=2, on_tool_action=gate,
+        )
+        rules.clear()
+        ro_out = await ro_runtime.run_ticket(OrganTicket("ro_1", "fixture", "Read", expected_result="inspect", read_only=True))
+        self.assertTrue(ro_out.success, ro_out.one_line_summary)
+        self.assertEqual(rules, [])
+
 
 @unittest.skipUnless(sys.platform == "darwin", "native sandbox runs on macOS")
 class NativeSandboxTest(unittest.IsolatedAsyncioTestCase):

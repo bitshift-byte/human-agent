@@ -86,10 +86,21 @@ class CerebellumOrchestrator:
             ancestors = validate_limb_steps(plan.steps, self._organ_ids)
             if any(step.organ_id == "organ_search_eyes" and step.expected_result != "inspect" for step in plan.steps):
                 raise ValueError("检索专员只能执行检查步骤。")
-            has_repo = await asyncio.to_thread(self._worktrees.is_git_repo)
-            if not has_repo and any(step.expected_result != "inspect" for step in plan.steps):
-                raise WorktreeError("编排中的修改和验收步骤需要指定已有提交的 Git 仓库根目录。")
-            target = await asyncio.to_thread(self._worktrees.current_target) if has_repo else None
+            needs_baseline = bool(plan.verify_command) or any(step.expected_result != "inspect" for step in plan.steps)
+            has_baseline = await asyncio.to_thread(self._worktrees.has_baseline)
+            if not has_baseline and needs_baseline:
+                proposal = await asyncio.to_thread(self._worktrees.inspect_baseline_bootstrap)
+                if proposal is not None:
+                    if not await self._authorize(plan.plan_id, PLAN_ORGAN_ID, proposal, rule="init_git_baseline"):
+                        result.baseline_approved = False
+                        result.lamp = SignalLamp.YELLOW
+                        result.one_line_summary = "未批准初始化 Git 基线，编排未修改当前目录。"
+                        return result
+                    target = await asyncio.to_thread(self._worktrees.bootstrap_baseline)
+                else:
+                    target = await asyncio.to_thread(self._worktrees.current_target)
+            else:
+                target = await asyncio.to_thread(self._worktrees.current_target) if has_baseline else None
             run = _Run(plan, ancestors, self._board.init_plan_board(plan), target)
             for step in self._board.get_plan_snapshot(plan.plan_id):
                 self._on_step(step)

@@ -77,6 +77,7 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 - **沿用宿主 Shell 加命令词拦截**。这种做法容易访问宿主依赖。工作区同样运行应用，要把命令限制在快照和资源边界内，因此复用本机 Docker 引擎。内置镜像覆盖 Python 标准库，其他项目运行环境需要单独提供。
 - **A2A Agent Card 配合目录服务**。适合与异构代理互操作。当前设计需要同一空间观察实绩和定向协作，Redis Streams 让两类事件共用已有的存储、租约和恢复机制。房间使用 Human Agent 的消息契约。 [A2A Agent Discovery](https://a2a-protocol.org/latest/topics/agent-discovery/) · [Redis Streams](https://redis.io/docs/latest/develop/use-cases/streaming/redis-py/)
 - **由宿主机 cron 调用复盘接口**。部署简单，难以读取应用是否空闲和跟踪两项作业的状态。应用内用 APScheduler 触发，SQLite 保留应用回执。 [APScheduler](https://apscheduler.readthedocs.io/en/3.x/userguide.html)
+- **在非 Git 目录自建临时目录拷贝与覆盖回写机制**。对未建仓目录无需创建 `.git` 即可落盘单次改动，但无法复用 Git 提交链表达小脑串行接力、并行三方合并与冲突定位，也难以与原子引用锁快进合并统一。写与验收流程改为经脊髓审批引导建立本地 Git 基线提交，在 `.git/info/exclude` 隔离敏感与运行态路径后统一走 `WorktreeManager`。
 
 ## Consequences
 
@@ -96,22 +97,22 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 - **入口**。工作台和终端对话照常输入需求。模型通过 `dispatch_organ` 派给单个专员，通过 `dispatch_plan` 提交有依赖或并行的多专员工单。三只外部专员由 `bootstrap/app.py` 装配独立驱动，并登记各自的器官节点。原有代码和检索专员仍通过 LangGraph 执行。编排中的检索步骤使用前序提交的只读工作树，并关闭文件写入和执行命令工具。
 - **本机 CLI**。驱动先检查可运行的绝对路径。可用 `HUMAN_AGENT_<CODEX|CLAUDE|OPENCODE>_BIN` 指定路径，并用同一前缀的 `MODEL`、`BASE_URL`、`API_KEY` 指定模型和本机网关。默认复用项目的 `OPENAI_*` 配置。Claude 守卫依赖 2.1.295 起支持的 `onFailure: block`，OpenCode 驱动使用 2.x 命令和协议。
 - **进程边界**。macOS 外层沙箱为 CLI 进程树限制文件读取、工作树写入和回环端口。Codex 由这个边界承担权限约束，避免本机版本再次应用内层 Seatbelt 策略时失败。Claude 的私有配置加载 `PreToolUse`，在实际工具调用前使用应用生成的脊髓规则，并在 Hook 故障时拦截。OpenCode 在专属回环端口运行带认证的本地服务。原始流写入 `data/logs/<task_id>_cli.jsonl`，任务卡接收简短步骤。
-- **Git 与验收**。写操作在 `.human-agent-worktrees/` 下的任务分支落盘。Git 操作禁用仓库 Hook，并拒绝配置了外部过滤器、合并驱动或配置包含的仓库。程序在提交时检查工单范围，使用确定提交的干净快照运行既有 Docker 验收。审批看到分工、修改文件、提交号和退出码，也可以在审批前预览补丁。主分支只在明确批准后快进。程序锁定当前 Git 引用和索引，再检查目标提交、操作者的修改和同名忽略文件。
+- **Git 与验收**。`WorktreeManagerPort` 提供 `has_baseline`、`inspect_baseline_bootstrap` 与 `bootstrap_baseline`。单 CLI 写工单（`CliSubAgentRuntime`）和含修改或验收命令的编排（`CerebellumOrchestrator`）在缺少基线提交时，先用临时 `GIT_DIR` 无损预检工作区候选文件，再经 `SpinalGuard` 的 `init_git_baseline` 规则挂起等待批准；批准后在锁内初始化 `main` 分支（或沿用已有空分支）、向 `.git/info/exclude` 写入运行态与敏感目录排除规则、创建初始基线提交（支持空目录 `--allow-empty` 及无索引快进），随后当场创建工作树继续执行。写操作在 `.human-agent-worktrees/` 下的任务分支落盘。Git 操作禁用仓库 Hook，并拒绝配置了外部过滤器、合并驱动或配置包含的仓库。程序在提交时检查工单范围，使用确定提交的干净快照运行既有 Docker 验收。审批看到分工、修改文件、提交号和退出码，也可以在审批前预览补丁。主分支只在明确批准后快进。程序锁定当前 Git 引用和索引，再检查目标提交、操作者的修改和同名忽略文件。
 - **协作编排**。`CerebellumOrchestrator` 按依赖校验和分批派单。下游工作树继承上游提交，分支汇合时在临时工作树集成。冲突可交给参与的写专员解决，再以工作树和验收结果判断。验收失败可回打上游的工作树和 CLI 会话，并按上限重跑受影响的步骤。SQLite 保存步骤状态，`.human-agent/collab/<plan_id>/board.md` 是原子刷新的简报。各步骤通过专属备忘文件更新简报，工作台显示状态、范围、备忘和补丁。
 - **战绩与画像**。SQLite 保存执行退出码、测试结果、合并决定、耗时和步骤领域。手动复盘与 APScheduler 共用同一入口。统计、画像、突触与已处理回执在同一 SQLite 事务内写入。经过验收的串行组合连续成功三次才进入模型的复用上下文。规则以“以后前端都优先给 OpenCode”这样的明确指令写入，可按领域覆盖派单并锁定画像。修改器官 `SKILL.md` 后，启动、下一轮对话或夜间同步会更新并锁定其画像。聊天中的明确派单偏好单独保存。
 
 ### 失败行为与旧库
 
-- 缺少 CLI、模型配置或本机沙箱时，任务返回对应的检查提示。非 Git 工作区支持隔离只读检查，写任务需要带基线提交的仓库。超时会终止任务进程组，隔离失败、未通过验收、拒绝审批或分支变化会留下可检查的任务分支。
+- 缺少 CLI、模型配置或本机沙箱时，任务返回对应的检查提示。非 Git 工作区及尚无提交的空 Git 仓库均支持只读快照检查；写与验收任务在拒绝 `init_git_baseline` 时不落盘 `.git`、不扣减专员客观战绩并将任务标为 `cancelled`，后续重试可再次发起审批。位于上层 Git 仓库子目录、游离 `HEAD`、含非忽略嵌套 `.git` 仓库或超出候选文件上限的目录直接返回可操作错误。超时会终止任务进程组，隔离失败、未通过验收、拒绝合并审批或分支变化会留下可检查的任务分支。
 - 单专员请求材料时保存会话和工作树。同一话题补充材料后可继续。编排步骤缺少材料时保留现场，并提示补齐后重新提交编排。服务重启把未完成的运行和审批标为中断，保留回执和已完成的步骤。
-- SQLite 使用幂等建表。旧会话和工单靠新增字段默认值恢复。复制实际旧库验收时，11 个节点、9 条突触、13 轮对话和 1 个会话的计数一致，`PRAGMA integrity_check` 返回 `ok`。
+- SQLite 使用幂等建表。`OrganResult` 与 `SubAgentRunOutput` 的 `baseline_approved` 带默认值 `None`，`ChatApproval` 沿用既有表结构持久化双阶段审批记录。复制实际旧库验收时，节点、突触、对话与会话计数一致，`PRAGMA integrity_check` 返回 `ok`。
 
 ### 实测证据
 
 - Phase 1 在独立临时 Git 仓库，用 Codex 0.174.0-alpha.17、Claude Code 2.1.337 和 OpenCode 2.4.5 实测编辑、流式进度、日志卸载、Docker 验收、拒绝与批准。拒绝时目标提交保持原值，批准后目标分支指向已验收提交。另用真实 Claude 验证了 `PreToolUse` 拦截。
 - Phase 2 用真实 Claude Code 与 OpenCode 分别跑通并行和串行。并行步骤写入协作备忘，统一验收退出码为 0，从网页批准合并并刷新核对。串行测试第一次失败后，原 Claude 会话续修、OpenCode 重新验收，统一审批后合并。
 - Phase 3 用真实模型和两只 CLI 连续取得三次成功回执，手动复盘后协作链路转为启用。拒绝一次合并后，Claude Code 的前端突触权重从 0.8875 降为 0.71。OpenCode 的手工画像跨定时复盘和同夜重启保留，未点名的后续前端任务实际派给了 OpenCode。临时工作区的定时复盘在北京时间 14:54:19 触发，SQLite 只写一次成功回执。
-- 复核命令为 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`，覆盖原有案例、丢失材料、跨话题、架构门禁、Git 合并保护和 SQLite 续跑。附加验收启用真实 Docker 和临时 Redis。网页在独立本机端口核对执行步骤、审批和刷新，`workspace-ui` 使用 `npm run build` 检查类型及产物。
+- 复核命令为 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`，全量 200 项通过（跳过 13 项可选外部服务实测），覆盖原有案例、非 Git / 空目录 / 空分支基线引导、拒绝重试、嵌套仓库拦截、丢失材料、跨话题、架构门禁、Git 合并保护和旧 SQLite 续跑。另在全新非 Git 临时工作区（含 `.env`、`left.py`、`right.py`）通过实际本机端口与配置的 GLM 模型复验：首轮拒绝 `init_git_baseline` 后 `.git` 未落盘且任务标为 `cancelled`；次轮批准初始化后自动排除 `.env` 与 `data/` 建立基线，真实 Codex 与 OpenCode 并行修改、通过刷新核对双阶段审批状态，批准合并后主分支快进且 `git status` 干净。`web/` 使用 `npm --prefix web run build` 通过类型与产物构建。
 
 ## 2026-12-06 专员精选上下文包（TaskContextPack）
 

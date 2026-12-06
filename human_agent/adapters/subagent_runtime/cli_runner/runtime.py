@@ -30,6 +30,7 @@ _KEY = re.compile(r"[A-Za-z0-9_-]{1,96}")
 _MAX_LOG_BYTES = 24 * 1024 * 1024
 _MAX_DRAFT_CHARS = 32_000
 _MERGE = "merge_worktree_changes"
+_INIT_BASELINE = "init_git_baseline"
 _TOOL_TITLES = {
     "action": "使用工具", "command": "执行命令", "read": "读取文件", "search": "搜索内容",
     "web": "读取网页", "write": "更新文件",
@@ -176,15 +177,28 @@ class CliSubAgentRuntime:
     async def _run(self, ticket: OrganTicket, skill: str, key: str, result: SubAgentRunOutput) -> None:
         read_only = ticket.read_only or ticket.expected_result not in ("code_change", "file", "engineering")
         spec = ticket.worktree
-        has_git = await asyncio.to_thread(self.worktrees.is_git_repo)
-        if not has_git and not read_only:
-            result.one_line_summary = "写任务需要 Git 仓库根目录。请指定已有提交的仓库，或先初始化并提交基线。"
-            return
-        if spec is None and has_git:
-            spec = await asyncio.to_thread(
-                self.worktrees.create_worktree, key, ticket.worktree_branch or f"ha/{key}/task",
-                ticket.worktree_base_ref, read_only,
-            )
+        if spec is None:
+            has_baseline = await asyncio.to_thread(self.worktrees.has_baseline)
+            if not has_baseline and not read_only:
+                proposal = await asyncio.to_thread(self.worktrees.inspect_baseline_bootstrap)
+                if proposal is not None:
+                    if self.on_tool_action is None:
+                        result.one_line_summary = "写任务需要 Git 仓库根目录。请指定已有提交的仓库，或先初始化并提交基线。"
+                        return
+                    if not await self.on_tool_action(
+                        ticket.task_id, ticket.organ_id, proposal, rule=_INIT_BASELINE,
+                    ):
+                        result.baseline_approved = False
+                        result.one_line_summary = "未批准初始化 Git 基线，任务未修改当前目录。"
+                        return
+                    await asyncio.to_thread(self.worktrees.bootstrap_baseline)
+                    self._progress(ticket, "已建立 Git 初始基线，正在创建隔离工作树")
+                has_baseline = True
+            if has_baseline:
+                spec = await asyncio.to_thread(
+                    self.worktrees.create_worktree, key, ticket.worktree_branch or f"ha/{key}/task",
+                    ticket.worktree_base_ref, read_only,
+                )
         result.worktree = spec
         result.branch_name = spec.branch_name if spec else None
         self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)

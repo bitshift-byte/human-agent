@@ -103,8 +103,11 @@ def assemble_system(
     )
 
     logs = workspace / "data" / "logs"
+    artifacts = workspace / "data" / "artifacts"
     db_sidecars = tuple(Path(f"{path}{suffix}") for path in database_paths for suffix in ("-wal", "-shm", "-journal"))
-    worktrees = WorktreeManager(workspace, managed_paths=(logs, workspace / ".human-agent", *protected_paths, *db_sidecars))
+    worktrees = WorktreeManager(
+        workspace, managed_paths=(logs, artifacts, workspace / ".human-agent", *protected_paths, *db_sidecars),
+    )
     native_sandbox = NativeCliSandbox()
     cli_runtimes = {}
     for folder, driver in (
