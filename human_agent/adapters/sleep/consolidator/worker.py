@@ -1,0 +1,309 @@
+"""Letta + Reflexion + A-MEM inspired sleep consolidator: LLM episodic distillation + graph pruning."""
+
+from __future__ import annotations
+
+from human_agent.adapters.sleep import OrganProfileDistiller
+from human_agent.contracts import CLI_PROFILE_EDGE_PREFIXES
+
+import asyncio
+import hashlib
+import json
+import os
+import re
+from collections import defaultdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from typing import Annotated
+
+import httpx
+from openai import APIError, AsyncOpenAI
+from pydantic import BaseModel, Field, StringConstraints, ValidationError
+
+from human_agent.contracts import (
+    EventKind,
+    LearnedHabitSpec,
+    NeuralEvent,
+    NeuronType,
+    PEER_EDGE_ID_PREFIX,
+    SignalLamp,
+    SleepReport,
+    SynapseStatus,
+    utc_now_iso,
+)
+from human_agent.core.bus import NerveBus
+from human_agent.core.plasticity import SynapticPlasticity
+from human_agent.ports import GraphStore
+
+
+NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
+
+
+class DistilledHabitItem(BaseModel):
+    topic_key: NonBlank = Field(description="英文简短主题标识，如 code_style 或 report_tone")
+    title: NonBlank = Field(description="10字以内的神经元标题")
+    trigger_cues: list[NonBlank] = Field(min_length=1, description="5~8个丰富的同义触发词与场景短语（A-MEM语义扩展）")
+    core_summary: NonBlank = Field(description="一句话精炼偏好或防坑经验规则")
+    anchor_concept_id: NonBlank | None = Field(default=None, description="关联的已有概念节点ID（若有）")
+    linked_organ_id: NonBlank | None = Field(default=None, description="关联的手脚专员ID（若有）")
+
+
+class SleepDistillationBatch(BaseModel):
+    habits: list[DistilledHabitItem]
+
+
+SLEEP_SYSTEM_PROMPT = """你是类脑智能体的「夜间睡眠复盘器（Reflexion & Sleep-Time Consolidator）」。
+请阅读白天发生的对话、专员执行反馈与用户纠正记录，提炼出值得跨天记住的【用户隐含偏好、高频习惯或踩坑教训】。
+要求：
+1. 如果记录里只是普通寒暄或没有任何新偏好/新教训，返回 `{"habits": []}`，绝不强行编造噪音！
+2. 每条新经验必须补充 5~8 个丰富的中文同义触发词（`trigger_cues`），方便日后不同说法都能点亮。
+3. 严格只输出一个符合以下结构的 JSON 对象：
+{"habits": [{"topic_key": "...", "title": "...", "trigger_cues": ["..."], "core_summary": "...", "anchor_concept_id": null, "linked_organ_id": null}]}
+"""
+
+
+def _save_cursor(path: Path, line_number: int) -> None:
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete_on_close=False) as tmp:
+        tmp.write(str(line_number))
+        tmp.close()
+        os.replace(tmp.name, path)
+
+
+class SleepConsolidator:
+    """Runs during idle/night windows: distills episodic logs via LLM + merges & prunes synapses."""
+
+    DECAY_FACTOR = 0.85
+    PRUNE_WEIGHT_CUTOFF = 0.48
+
+    def __init__(
+        self,
+        store: GraphStore,
+        bus: NerveBus | None = None,
+        logs_dir: Path | None = None,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        sleep_model: str | None = None,
+        organ_distiller: OrganProfileDistiller | None = None,
+    ) -> None:
+        self._sleep_lock = asyncio.Lock()
+        self._store = store
+        self._bus = bus
+        self._logs_dir = logs_dir
+        self._plasticity = SynapticPlasticity()
+        self._organ_distiller = organ_distiller
+        self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
+        self._base_url = (
+            base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+        ).rstrip("/")
+        self._model = (
+            sleep_model
+            if sleep_model is not None
+            else (os.getenv("OPENAI_SLEEP_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
+        ).strip()
+
+    async def run_sleep_cycle_async(self, *, scheduled_night: str | None = None) -> SleepReport:
+        """Full async sleep cycle: LLM Reflexion episodic distillation + structural graph pruning."""
+        async with self._sleep_lock:
+            changes = await asyncio.to_thread(self._organ_distiller.run) if self._organ_distiller else []
+            try:
+                new_habit_ids = await self._distill_from_episodic_logs(scheduled_night=scheduled_night)
+            except (APIError, ValidationError, IndexError) as exc:
+                report = SleepReport(
+                    merged_count=0,
+                    decayed_count=0,
+                    pruned_count=0,
+                    summary=f"模型复盘失败（{type(exc).__name__}），本批对话记录将在下次睡眠时重试。",
+                    success=False,
+                    organ_profile_changes=changes,
+                )
+                return self._publish_report(report, SignalLamp.YELLOW)
+            return self._run_structural_hygiene(new_habit_ids, scheduled_night=scheduled_night, organ_changes=changes)
+
+    def run_sleep_cycle(self) -> SleepReport:
+        """Synchronous structural graph hygiene (deterministic unit-test & offline entry)."""
+        changes = self._organ_distiller.run() if self._organ_distiller else []
+        return self._run_structural_hygiene(set(), organ_changes=changes)
+
+    async def _distill_from_episodic_logs(self, *, scheduled_night: str | None = None) -> set[str]:
+        if not self._api_key or self._logs_dir is None:
+            return set()
+
+        jsonl_path = self._logs_dir / "neural_events.jsonl"
+        cursor_path = self._logs_dir / ".sleep_cursor"
+        if not jsonl_path.is_file():
+            return set()
+
+        all_lines = jsonl_path.read_text(encoding="utf-8").splitlines()
+        try:
+            start_idx = int(cursor_path.read_bytes())
+        except (FileNotFoundError, ValueError):
+            start_idx = 0
+        if not 0 <= start_idx <= len(all_lines):
+            start_idx = 0
+        if start_idx == len(all_lines):
+            return set()
+
+        # Process the oldest pending episodes first so a busy day spans multiple cycles.
+        digest_lines: list[str] = []
+        end_idx = start_idx
+        for end_idx, raw in enumerate(all_lines[start_idx:], start=start_idx + 1):
+            try:
+                ev = json.loads(raw)
+            except json.JSONDecodeError:
+                continue
+            kind = ev.get("kind")
+            p = ev.get("payload", {})
+            if kind == "user_message":
+                digest_lines.append(f"用户说：{p.get('text', '')}")
+            elif (kind == "organ_result" and isinstance(p.get("learning_outcome"), bool)
+                  and not str(p.get("organ_id", "")).startswith("peer_")):
+                outcome = "已验证通过" if p["learning_outcome"] else "已验证失败"
+                digest_lines.append(f"专员({p.get('organ_id')})结果[{outcome}]：{p.get('one_line_summary')}")
+            elif kind == "spinal_hold":
+                digest_lines.append(f"脊髓安全拦截：{p.get('instruction')} ({p.get('reason')})")
+
+            if len(digest_lines) == 80:
+                break
+
+        if not digest_lines:
+            _save_cursor(cursor_path, end_idx)
+            return set()
+
+        digest = hashlib.sha256("\n".join(all_lines[start_idx:end_idx]).encode("utf-8")).hexdigest()
+        batch_key = f"{start_idx}:{end_idx}:{digest}"
+        checkpoint = self._store.get_sleep_checkpoint(batch_key)
+        if checkpoint is not None:
+            _save_cursor(cursor_path, end_idx)
+            return checkpoint
+
+        neurons = self._store.list_neurons()
+        existing_concepts = [
+            f"{n.neuron_id}({n.title})"
+            for n in neurons
+            if n.neuron_type in (NeuronType.CONCEPT, NeuronType.ORGAN)
+        ]
+        habits = [n for n in neurons if n.neuron_type == NeuronType.HABIT]
+        known_summaries = {n.core_summary for n in habits}
+
+        prompt_body = (
+            f"已有概念与专员节点：{', '.join(existing_concepts)}\n"
+            f"已记录的偏好（含历史条目，不要复建或覆盖）：{sorted(known_summaries)[:15]}\n\n"
+            f"本次待复盘的白天情景记录：\n" + "\n".join(digest_lines)
+        )
+
+        async with httpx.AsyncClient(
+            trust_env=False, timeout=30.0, headers={"User-Agent": "HumanAgent/2.0"}
+        ) as http_cli:
+            client = AsyncOpenAI(api_key=self._api_key, base_url=self._base_url, http_client=http_cli)
+            resp = await client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {"role": "system", "content": SLEEP_SYSTEM_PROMPT},
+                    {"role": "user", "content": prompt_body},
+                ],
+                temperature=0.1,
+            )
+            raw_text = str(resp.choices[0].message.content or "")
+            cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
+            m = re.search(r"(\{.*\})", cleaned, re.DOTALL)
+            parsed = SleepDistillationBatch.model_validate_json(m.group(1) if m else cleaned)
+
+        proposals = [
+            (
+                LearnedHabitSpec(
+                    topic_key=item.topic_key,
+                    title=item.title,
+                    trigger_cues=item.trigger_cues,
+                    core_summary=item.core_summary,
+                    linked_organ_id=item.linked_organ_id,
+                ),
+                item.anchor_concept_id,
+            )
+            for item in parsed.habits[:3]
+        ]
+        new_habit_ids = self._plasticity.insert_distilled_habits(
+            self._store, proposals, batch_key, scheduled_night=scheduled_night,
+        )
+        _save_cursor(cursor_path, end_idx)
+        return new_habit_ids
+
+    def _run_structural_hygiene(
+        self, new_habit_ids: set[str], *, scheduled_night: str | None = None,
+        organ_changes: list[str] | None = None,
+    ) -> SleepReport:
+        distilled_count = len(new_habit_ids)
+        now = utc_now_iso()
+        merged_count = 0
+        decayed_count = 0
+        pruned_count = 0
+
+        # 1. Decay unverified trial synapses & prune cobwebs BEFORE merging live habits
+        for syn in self._store.list_synapses(include_expired=False):
+            if syn.edge_id.startswith((PEER_EDGE_ID_PREFIX, *CLI_PROFILE_EDGE_PREFIXES)):
+                continue
+            if scheduled_night is not None and syn.last_decay_night is not None and scheduled_night <= syn.last_decay_night:
+                continue
+            if syn.status == SynapseStatus.TRIAL and syn.success_streak == 0:
+                if syn.from_id in new_habit_ids or syn.to_id in new_habit_ids:
+                    continue
+                syn.weight = round(syn.weight * self.DECAY_FACTOR, 4)
+                if scheduled_night is not None:
+                    syn.last_decay_night = scheduled_night
+                decayed_count += 1
+                if syn.weight < self.PRUNE_WEIGHT_CUTOFF:
+                    syn.status = SynapseStatus.EXPIRED
+                    syn.valid_until = now
+                    pruned_count += 1
+                self._store.upsert_synapse(syn)
+
+        # 2. Consolidate duplicate LIVE HABIT neurons sharing the same topic_key
+        live_synapses = self._store.list_synapses(include_expired=False)
+        live_connected_ids = {s.from_id for s in live_synapses} | {s.to_id for s in live_synapses}
+
+        by_topic: dict[str, list] = defaultdict(list)
+        for n in self._store.list_neurons():
+            if n.neuron_type == NeuronType.HABIT and n.retired_at is None and n.topic_key and n.neuron_id in live_connected_ids:
+                by_topic[n.topic_key].append(n)
+
+        for topic_key, group in by_topic.items():
+            if len(group) <= 1:
+                continue
+            group.sort(key=lambda item: (item.activation_count, item.last_activated_at or ""), reverse=True)
+            winner = group[0]
+            merged_cues = list(winner.trigger_cues)
+            for loser in group[1:]:
+                for cue in loser.trigger_cues:
+                    if cue not in merged_cues:
+                        merged_cues.append(cue)
+                merged_count += 1
+            winner.trigger_cues = merged_cues
+            self._store.upsert_neuron(winner)
+            expired = self._store.expire_topic_habits(topic_key, except_neuron_id=winner.neuron_id, expired_at=now)
+            pruned_count += len(expired)
+
+        summary = (
+            f"夜间深度睡眠整理完成：从白天日志复盘提炼新试用期经验 {distilled_count} 条，"
+            f"合并同类习惯 {merged_count} 项，衰减未验证细虚线 {decayed_count} 根，剪除废线 {pruned_count} 根。"
+        )
+        if organ_changes:
+            summary += f"已整理 {len(organ_changes)} 项专员战绩与协作记录。"
+        report = SleepReport(
+            merged_count=merged_count,
+            decayed_count=decayed_count,
+            pruned_count=pruned_count,
+            summary=summary,
+            distilled_count=distilled_count,
+            organ_profile_changes=list(organ_changes or []),
+        )
+        return self._publish_report(report, SignalLamp.GREEN)
+
+    def _publish_report(self, report: SleepReport, lamp: SignalLamp) -> SleepReport:
+        if self._bus is not None:
+            self._bus.emit_nowait(
+                NeuralEvent(
+                    kind=EventKind.SLEEP_REPORT,
+                    lamp=lamp,
+                    source="sleep_consolidator",
+                    payload=report.to_dict(),
+                )
+            )
+        return report

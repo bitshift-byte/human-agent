@@ -1,0 +1,1104 @@
+import { create } from "zustand";
+import type {
+  ActivationTrace,
+  ActiveTaskItem,
+  ConversationTurn,
+  DesktopSnapshot,
+  FullStateSnapshot,
+  HeldApproval,
+  NeuralEvent,
+  Neuron,
+  OrganStreamPayload,
+  PlasticityNotice,
+  RegisteredOrgan,
+  SleepReport,
+  Synapse,
+  WorkspaceApproval,
+  WorkspacePage,
+  WorkspaceSession,
+  WorkspaceSnapshot,
+  WorkspaceTurn,
+} from "@/types/neural";
+
+type ActivePage = "chat" | "neurons";
+type ThemeMode = "light" | "dark";
+type RightPanelTab = "specialist" | "memory";
+type TaskDrafts = Record<string, Record<string, string>>;
+
+const VALID_SESSION_ID = /^[a-zA-Z0-9_-]{1,64}$/;
+const SEEN_EVENT_IDS = new Set<string>();
+
+function readInitialRoute(): {
+  sessionId: string | null;
+  page: ActivePage;
+  node: string | null;
+} {
+  if (typeof window === "undefined") {
+    return { sessionId: null, page: "chat", node: null };
+  }
+  const query = new URLSearchParams(window.location.search);
+  const rawSession = query.get("session");
+  return {
+    sessionId:
+      rawSession && VALID_SESSION_ID.test(rawSession) ? rawSession : null,
+    page: query.get("view") === "neurons" ? "neurons" : "chat",
+    node: query.get("node"),
+  };
+}
+
+function syncRouteUrl(
+  sessionId: string | null,
+  page: ActivePage,
+  node: string | null
+) {
+  if (typeof window === "undefined") return;
+  const query = new URLSearchParams();
+  if (sessionId) query.set("session", sessionId);
+  if (page === "neurons") query.set("view", "neurons");
+  if (page === "neurons" && node) query.set("node", node);
+  const qs = query.toString();
+  const nextUrl = window.location.pathname + (qs ? `?${qs}` : "");
+  if (nextUrl !== window.location.pathname + window.location.search) {
+    window.history.replaceState(null, "", nextUrl);
+  }
+}
+
+function getInitialTheme(): ThemeMode {
+  if (typeof window === "undefined") return "dark";
+  const saved = window.localStorage.getItem("ha-theme");
+  if (saved === "light" || saved === "dark") return saved;
+  return window.matchMedia("(prefers-color-scheme: dark)").matches
+    ? "dark"
+    : "light";
+}
+
+function applyThemeClass(theme: ThemeMode) {
+  if (typeof document === "undefined") return;
+  document.documentElement.classList.toggle("dark", theme === "dark");
+  window.localStorage.setItem("ha-theme", theme);
+}
+
+function getInitialLeftSidebarOpen(): boolean {
+  if (typeof window === "undefined") return true;
+  return window.innerWidth >= 1024;
+}
+
+function getInitialRightInspectorOpen(): boolean {
+  if (typeof window === "undefined") return false;
+  return window.localStorage.getItem("ha-right-inspector") === "1";
+}
+
+function readDismissedTasks(): Set<string> {
+  try {
+    const stored: unknown = JSON.parse(window.sessionStorage.getItem("ha-dismissed-specialist-tasks") ?? "[]");
+    return new Set(Array.isArray(stored) ? stored.filter((id): id is string => typeof id === "string") : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function upsertNeuronList(list: Neuron[], incoming: Neuron): Neuron[] {
+  const idx = list.findIndex((n) => n.neuron_id === incoming.neuron_id);
+  if (idx === -1) return [...list, incoming];
+  const next = [...list];
+  next[idx] = { ...next[idx], ...incoming };
+  return next;
+}
+
+function upsertSynapseList(list: Synapse[], incoming: Synapse[]): Synapse[] {
+  if (!incoming.length) return list;
+  const map = new Map(list.map((s) => [s.edge_id, s]));
+  for (const syn of incoming) {
+    map.set(syn.edge_id, { ...(map.get(syn.edge_id) ?? syn), ...syn });
+  }
+  return Array.from(map.values());
+}
+
+function upsertWorkspaceSession(
+  sessions: WorkspaceSession[],
+  incoming: WorkspaceSession
+): WorkspaceSession[] {
+  return [
+    incoming,
+    ...sessions.filter((s) => s.session_id !== incoming.session_id),
+  ].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+}
+
+function toHeldApproval(approval: WorkspaceApproval): HeldApproval {
+  return {
+    task_id: approval.task_id,
+    parent_task_id: approval.parent_task_id,
+    organ_name: approval.organ_name,
+    user_request: approval.user_request,
+    instruction: approval.instruction,
+    reason: approval.reason,
+    status: approval.status,
+    resolved: approval.status === "pending" ? null : approval.status,
+  };
+}
+
+function projectWorkspaceTurn(
+  turn: WorkspaceTurn,
+  existing?: ConversationTurn
+): ConversationTurn {
+  const firstReply = turn.replies[0];
+  const extraReplies = turn.replies.slice(1);
+  const approvals = turn.approvals.map(toHeldApproval);
+  const isPending = turn.status === "pending" && !firstReply;
+
+  return {
+    id: `turn_${turn.session_id}_${turn.sequence}`,
+    sequence: turn.sequence,
+    sessionId: turn.session_id,
+    requestId: turn.request_id,
+    userText: turn.user_text,
+    userCreatedAt: turn.created_at,
+    replyText: firstReply?.text,
+    replyPreviewText: firstReply?.preview_text,
+    replyTaskId: firstReply?.task_id,
+    streamingText: isPending ? existing?.streamingText : undefined,
+    replyLamp: firstReply?.lamp,
+    replyCreatedAt: firstReply?.created_at,
+    extraReplies: extraReplies.length > 0 ? extraReplies : undefined,
+    pending: isPending,
+    error: turn.error,
+    trace: turn.activation ?? existing?.trace,
+    desktop: existing?.desktop,
+    plasticity: existing?.plasticity,
+    dispatchedTaskId: turn.tasks[0]?.task_id ?? existing?.dispatchedTaskId,
+    tasks: turn.tasks,
+    heldApproval: approvals[0],
+    approvals,
+  };
+}
+
+function mergeTurnList(
+  current: ConversationTurn[],
+  incoming: WorkspaceTurn
+): ConversationTurn[] {
+  const existingIdx = current.findIndex(
+    (item) =>
+      (item.sequence !== undefined && item.sequence === incoming.sequence) ||
+      (item.requestId !== undefined && item.requestId === incoming.request_id)
+  );
+  const projected = projectWorkspaceTurn(
+    incoming,
+    existingIdx !== -1 ? current[existingIdx] : undefined
+  );
+  if (existingIdx === -1) {
+    return [...current, projected].sort(
+      (a, b) => (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER)
+    );
+  }
+  const next = [...current];
+  next[existingIdx] = projected;
+  return next.sort(
+    (a, b) => (a.sequence ?? Number.MAX_SAFE_INTEGER) - (b.sequence ?? Number.MAX_SAFE_INTEGER)
+  );
+}
+
+function collectTasksFromTurns(
+  turns: ConversationTurn[],
+  base: Record<string, ActiveTaskItem>
+): Record<string, ActiveTaskItem> {
+  const next = { ...base };
+  for (const turn of turns) {
+    for (const task of turn.tasks ?? []) {
+      next[task.task_id] = task;
+    }
+  }
+  return next;
+}
+
+function collectPendingApprovals(turns: ConversationTurn[]): HeldApproval[] {
+  const pending: HeldApproval[] = [];
+  for (const turn of turns) {
+    for (const approval of turn.approvals ?? []) {
+      if (!approval.resolved && approval.status === "pending") {
+        pending.push(approval);
+      }
+    }
+  }
+  return pending;
+}
+
+function focusNewRunningTask(state: NeuralStoreState, tasks: ActiveTaskItem[]): Partial<NeuralStoreState> {
+  const started = tasks.filter((task) => task.status === "running" && !state.seenRunningTaskIds.has(task.task_id));
+  if (!started.length) return {};
+  const seenRunningTaskIds = new Set([...state.seenRunningTaskIds, ...started.map((task) => task.task_id)]);
+  const task = started.filter((item) => !state.dismissedTaskIds.has(item.task_id)).at(-1);
+  return task ? {
+    seenRunningTaskIds,
+    focusedTaskId: task.task_id,
+    focusedArtifactIndex: null,
+    rightPanelTab: "specialist",
+    rightInspectorOpen: true,
+  } : { seenRunningTaskIds };
+}
+
+function retainRunningDrafts(drafts: TaskDrafts, tasks: ActiveTaskItem[]): TaskDrafts {
+  const next = { ...drafts };
+  let changed = false;
+  for (const task of tasks) {
+    if (!next[task.task_id]) continue;
+    const entries = Object.entries(next[task.task_id]);
+    const runningSteps = new Set(task.step_details?.filter((step) => step.status === "running").map((step) => step.step_id));
+    const current = task.status === "running" || task.status === "held"
+      ? entries.filter(([step]) => !step || runningSteps.has(step))
+      : [];
+    if (current.length === entries.length) continue;
+    if (current.length) next[task.task_id] = Object.fromEntries(current);
+    else delete next[task.task_id];
+    changed = true;
+  }
+  return changed ? next : drafts;
+}
+
+function resetTaskFocus(state: NeuralStoreState): Partial<NeuralStoreState> {
+  return {
+    focusedTaskId: null,
+    focusedArtifactIndex: null,
+    rightInspectorOpen: state.rightPanelTab === "memory" && state.rightInspectorOpen,
+    rightPanelTab: "memory",
+    tasksById: {},
+    taskDrafts: {},
+  };
+}
+
+function describeError(err: unknown, fallback: string): string {
+  return err instanceof Error && err.message ? err.message : fallback;
+}
+
+async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(url, { cache: "no-store", ...init });
+  const body = await res.json().catch(() => null);
+  if (!res.ok || !body) {
+    throw new Error(body?.error || `请求失败 (${res.status})`);
+  }
+  return body as T;
+}
+
+let workspaceEventSource: EventSource | null = null;
+let workspaceRetryTimer: number | null = null;
+let historyAbortController: AbortController | null = null;
+let autoSelectedFirstSession = false;
+
+interface NeuralStoreState {
+  // Connection & Runtime
+  connectionState: "connecting" | "connected" | "reconnecting" | "offline";
+  sessionReady: boolean;
+  storageError: string | null;
+  llmProvider: string;
+  focusDndMode: boolean;
+  deferredYellow: string[];
+  isSleeping: boolean;
+  latestSleepReport: SleepReport | null;
+  errorBanner: string | null;
+
+  // Core Brain & Body Data
+  neurons: Neuron[];
+  synapses: Synapse[];
+  registeredOrgans: RegisteredOrgan[];
+  tasksById: Record<string, ActiveTaskItem>;
+  taskDrafts: TaskDrafts;
+  heldApprovals: HeldApproval[];
+  recentEvents: NeuralEvent[];
+  plasticityFeed: PlasticityNotice[];
+
+  // Live Cognition Context
+  latestTrace: ActivationTrace | null;
+  latestDesktop: DesktopSnapshot | null;
+
+  // Durable Multi-Session Conversation State
+  turns: ConversationTurn[];
+  sessions: WorkspaceSession[];
+  activeSession: WorkspaceSession | null;
+  activeSessionId: string | null;
+  historyBefore: number | null;
+  loadingHistory: boolean;
+  creatingSession: boolean;
+
+  // UI Shell State
+  activePage: ActivePage;
+  selectedNeuronId: string | null;
+  leftSidebarOpen: boolean;
+  rightInspectorOpen: boolean;
+  rightPanelTab: RightPanelTab;
+  focusedTaskId: string | null;
+  focusedArtifactIndex: number | null;
+  dismissedTaskIds: Set<string>;
+  seenRunningTaskIds: Set<string>;
+  commandPaletteOpen: boolean;
+  theme: ThemeMode;
+
+  // Actions
+  connectSSE: () => () => void;
+  refreshState: () => Promise<void>;
+  sendMessage: (text: string) => Promise<void>;
+  resolveApproval: (taskId: string, approved: boolean) => Promise<void>;
+  toggleDnd: () => Promise<void>;
+  runSleepCycle: () => Promise<SleepReport | null>;
+  dismissSleepReport: () => void;
+  clearError: () => void;
+
+  // Session & History Actions
+  startNewSession: () => Promise<void>;
+  selectSession: (sessionId: string) => void;
+  loadOlderHistory: () => Promise<void>;
+
+  // Navigation & UI Actions
+  setActivePage: (page: ActivePage) => void;
+  selectNeuron: (neuronId: string | null, jumpToAtlas?: boolean) => void;
+  setLeftSidebarOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+  setRightInspectorOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
+  setRightPanelTab: (tab: RightPanelTab) => void;
+  openSpecialistTask: (taskId: string, artifactIndex?: number) => void;
+  clearFocusedArtifact: () => void;
+  setCommandPaletteOpen: (open: boolean) => void;
+  toggleTheme: () => void;
+}
+
+const initialRoute = readInitialRoute();
+const initialTheme = getInitialTheme();
+applyThemeClass(initialTheme);
+
+export const useNeuralStore = create<NeuralStoreState>((set, get) => {
+  const connectWorkspaceStream = (sessionId: string | null) => {
+    if (workspaceRetryTimer !== null) {
+      window.clearTimeout(workspaceRetryTimer);
+      workspaceRetryTimer = null;
+    }
+    workspaceEventSource?.close();
+    workspaceEventSource = null;
+    historyAbortController?.abort();
+    historyAbortController = null;
+
+    set({ sessionReady: false, loadingHistory: false });
+
+    const url =
+      "/api/workspace/events" +
+      (sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "");
+    const es = new EventSource(url);
+    workspaceEventSource = es;
+
+    const isCurrent = () => workspaceEventSource === es;
+
+    es.addEventListener("snapshot", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const snap = JSON.parse((msg as MessageEvent).data) as WorkspaceSnapshot;
+        if (
+          !autoSelectedFirstSession &&
+          !sessionId &&
+          !get().creatingSession &&
+          snap.sessions.length > 0
+        ) {
+          autoSelectedFirstSession = true;
+          const firstId = snap.sessions[0].session_id;
+          syncRouteUrl(firstId, get().activePage, get().selectedNeuronId);
+          set({
+            sessions: snap.sessions,
+            neurons: snap.neurons.length ? snap.neurons : get().neurons,
+            synapses: snap.synapses.length ? snap.synapses : get().synapses,
+            activeSessionId: firstId,
+          });
+          connectWorkspaceStream(firstId);
+          return;
+        }
+        autoSelectedFirstSession = true;
+
+        set((prev) => {
+          const existingByReq = new Map(
+            prev.turns
+              .filter((t) => t.requestId)
+              .map((t) => [t.requestId!, t])
+          );
+          const projectedTurns = snap.turns.map((t) => {
+            const turn = projectWorkspaceTurn(t, existingByReq.get(t.request_id));
+            if (turn.pending && snap.reply_drafts) turn.streamingText = snap.reply_drafts[t.request_id];
+            return turn;
+          });
+          const persistedRequests = new Set(snap.turns.map((turn) => turn.request_id));
+          const optimistic = prev.turns.filter((turn) => turn.sessionId === sessionId && turn.sequence === undefined &&
+            turn.requestId && !persistedRequests.has(turn.requestId));
+          const tasksById = collectTasksFromTurns(projectedTurns, prev.tasksById);
+          const lastTrace =
+            [...projectedTurns].reverse().find((t) => t.trace)?.trace ??
+            prev.latestTrace;
+          const sessionPending = collectPendingApprovals(projectedTurns);
+
+          return {
+            ...focusNewRunningTask(prev, snap.turns.flatMap((turn) => turn.tasks)),
+            connectionState: snap.storage_error ? "offline" : "connected",
+            sessionReady: true,
+            storageError: snap.storage_error,
+            activeSession: snap.session,
+            sessions: snap.sessions,
+            turns: [...projectedTurns, ...optimistic],
+            historyBefore: snap.before,
+            neurons: snap.neurons.length ? snap.neurons : prev.neurons,
+            synapses: snap.synapses.length ? snap.synapses : prev.synapses,
+            tasksById,
+            taskDrafts: snap.task_drafts ?? {},
+            heldApprovals: sessionPending,
+            latestTrace: lastTrace,
+          };
+        });
+      } catch (err) {
+        console.error("Failed to parse workspace snapshot", err);
+      }
+    });
+
+    es.addEventListener("session", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const incoming = JSON.parse((msg as MessageEvent).data) as WorkspaceSession;
+        set((prev) => ({
+          activeSession:
+            incoming.session_id === prev.activeSessionId
+              ? incoming
+              : prev.activeSession,
+          sessions: upsertWorkspaceSession(prev.sessions, incoming),
+        }));
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
+    es.addEventListener("turn", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const incoming = JSON.parse((msg as MessageEvent).data) as WorkspaceTurn;
+        if (incoming.session_id !== get().activeSessionId) return;
+        set((prev) => {
+          if (
+            prev.historyBefore !== null &&
+            incoming.sequence < prev.historyBefore &&
+            !prev.turns.some((item) => item.sequence === incoming.sequence)
+          ) {
+            return prev;
+          }
+          const turns = mergeTurnList(prev.turns, incoming);
+          const tasksById = collectTasksFromTurns(turns, prev.tasksById);
+          const latestTrace = incoming.activation ?? prev.latestTrace;
+          return {
+            ...focusNewRunningTask(prev, incoming.tasks),
+            turns,
+            tasksById,
+            taskDrafts: retainRunningDrafts(prev.taskDrafts, incoming.tasks),
+            latestTrace,
+            heldApprovals: collectPendingApprovals(turns),
+          };
+        });
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
+    es.addEventListener("brain_reply_delta", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const { payload } = JSON.parse((msg as MessageEvent).data) as NeuralEvent;
+        if (payload.session_id !== sessionId || typeof payload.request_id !== "string") return;
+        const text = typeof payload.text === "string" ? payload.text : "";
+        const reset = payload.reset === true;
+        if (!text && !reset) return;
+        set((state) => {
+          const index = state.turns.findIndex((turn) => turn.requestId === payload.request_id && turn.pending);
+          if (index < 0) return state;
+          const turns = [...state.turns];
+          turns[index] = { ...turns[index], streamingText: reset ? undefined : ((turns[index].streamingText ?? "") + text).slice(0, 32000) };
+          return { turns };
+        });
+      } catch (err) {
+        console.error("Failed to parse workspace reply delta", err);
+      }
+    });
+
+    es.addEventListener("organ_stream", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const { payload } = JSON.parse((msg as MessageEvent).data) as { payload: OrganStreamPayload };
+        if (payload.session_id !== sessionId) return;
+        set((state) => {
+          const task = state.tasksById[payload.task_id];
+          if (!task || (task.status !== "running" && task.status !== "held")) return state;
+          if (payload.kind === "tool_start" || payload.kind === "tool_end") {
+            const entry = payload.feed_item;
+            const feed = [...(task.feed ?? [])];
+            const index = feed.findIndex((item) => item.id === entry.id);
+            if (index < 0) feed.push(entry);
+            else feed[index] = entry;
+            const updated = { ...task, feed: feed.slice(-40) };
+            return {
+              tasksById: { ...state.tasksById, [task.task_id]: updated },
+              turns: state.turns.map((turn) => turn.requestId === payload.request_id ? {
+                ...turn,
+                tasks: turn.tasks?.map((item) => item.task_id === task.task_id ? updated : item),
+              } : turn),
+            };
+          }
+
+          if (payload.kind !== "message" && payload.kind !== "text_delta") return state;
+          const step = payload.step_id ?? "";
+          const drafts = state.taskDrafts[task.task_id] ?? {};
+          const prefix = payload.kind === "text_delta" && !payload.reset ? drafts[step] ?? "" : "";
+          const text = payload.kind === "message" ? payload.text : (prefix + payload.delta).slice(0, 32000);
+          return { taskDrafts: { ...state.taskDrafts, [task.task_id]: { ...drafts, [step]: text } } };
+        });
+      } catch (err) {
+        console.error("Failed to parse specialist stream", err);
+      }
+    });
+
+    es.addEventListener("graph", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const graph = JSON.parse((msg as MessageEvent).data) as {
+          neurons: Neuron[];
+          synapses: Synapse[];
+        };
+        set({ neurons: graph.neurons, synapses: graph.synapses });
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
+    es.addEventListener("neurons", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const { neurons } = JSON.parse((msg as MessageEvent).data) as {
+          neurons: Neuron[];
+        };
+        const changed = new Map(neurons.map((n) => [n.neuron_id, n]));
+        set((prev) => ({
+          neurons: prev.neurons.map((n) => changed.get(n.neuron_id) ?? n),
+        }));
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
+    es.addEventListener("storage", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const { error } = JSON.parse((msg as MessageEvent).data) as {
+          error: string;
+        };
+        set({ storageError: error, connectionState: "offline" });
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
+    es.onerror = () => {
+      if (!isCurrent()) return;
+      set({ connectionState: "reconnecting" });
+    };
+  };
+
+  return {
+    connectionState: "connecting",
+    sessionReady: false,
+    storageError: null,
+    llmProvider: "连接中...",
+    focusDndMode: false,
+    deferredYellow: [],
+    isSleeping: false,
+    latestSleepReport: null,
+    errorBanner: null,
+
+    neurons: [],
+    synapses: [],
+    registeredOrgans: [],
+    tasksById: {},
+    taskDrafts: {},
+    heldApprovals: [],
+    recentEvents: [],
+    plasticityFeed: [],
+
+    latestTrace: null,
+    latestDesktop: null,
+
+    turns: [],
+    sessions: [],
+    activeSession: null,
+    activeSessionId: initialRoute.sessionId,
+    historyBefore: null,
+    loadingHistory: false,
+    creatingSession: false,
+
+    activePage: initialRoute.page,
+    selectedNeuronId: initialRoute.node,
+    leftSidebarOpen: getInitialLeftSidebarOpen(),
+    rightInspectorOpen: getInitialRightInspectorOpen(),
+    rightPanelTab: "memory",
+    focusedTaskId: null,
+    focusedArtifactIndex: null,
+    dismissedTaskIds: readDismissedTasks(),
+    seenRunningTaskIds: new Set(),
+    commandPaletteOpen: false,
+    theme: initialTheme,
+
+    connectSSE: () => {
+      let disposed = false;
+      let es: EventSource | null = null;
+      let retryTimer: number | null = null;
+
+      // 1. Connect durable workspace session stream
+      connectWorkspaceStream(get().activeSessionId);
+
+      // 2. Connect the global nerve bus for runtime status, graph and legacy dashboard events.
+      const applyStatusSnapshot = (snap: FullStateSnapshot) => {
+        const tasksMap: Record<string, ActiveTaskItem> = {};
+        for (const t of snap.status.recent_tasks ?? []) tasksMap[t.task_id] = t;
+        for (const t of snap.status.active_tasks ?? []) tasksMap[t.task_id] = t;
+
+        for (const ev of snap.recent_events ?? []) {
+          SEEN_EVENT_IDS.add(ev.event_id);
+        }
+
+        set((prev) => ({
+          connectionState: prev.storageError ? "offline" : "connected",
+          neurons: prev.neurons.length ? prev.neurons : snap.neurons ?? [],
+          synapses: prev.synapses.length ? prev.synapses : snap.synapses ?? [],
+          llmProvider: snap.status.llm_provider,
+          focusDndMode: snap.status.focus_dnd_mode,
+          deferredYellow: snap.status.deferred_yellow ?? [],
+          registeredOrgans: snap.status.registered_organs ?? [],
+          tasksById: { ...tasksMap, ...prev.tasksById },
+          recentEvents: (snap.recent_events ?? []).slice(-120),
+        }));
+      };
+
+      const handleLiveEvent = (ev: NeuralEvent) => {
+        if (ev.kind === "brain_reply_delta" || ev.kind === "organ_stream") return;
+        if (SEEN_EVENT_IDS.has(ev.event_id)) return;
+        SEEN_EVENT_IDS.add(ev.event_id);
+
+        set((state) => {
+          const recentEvents = [...state.recentEvents, ev].slice(-120);
+          const evSession =
+            typeof ev.payload.session_id === "string"
+              ? ev.payload.session_id
+              : null;
+          const matchesSession =
+            !evSession || evSession === state.activeSessionId;
+
+          if (ev.kind === "desktop_assembled" && matchesSession) {
+            const desktop = ev.payload as unknown as DesktopSnapshot;
+            const nextTurns = [...state.turns];
+            for (let i = nextTurns.length - 1; i >= 0; i--) {
+              if (!nextTurns[i].desktop) {
+                nextTurns[i] = { ...nextTurns[i], desktop };
+                break;
+              }
+            }
+            return { recentEvents, latestDesktop: desktop, turns: nextTurns };
+          }
+
+          if (ev.kind === "synapse_updated") {
+            let neurons = state.neurons;
+            let synapses = state.synapses;
+            const newNeuron = ev.payload.new_neuron as Neuron | undefined;
+            const forgottenNeuron = ev.payload.forgotten_neuron as
+              | Neuron
+              | undefined;
+            if (newNeuron) neurons = upsertNeuronList(neurons, newNeuron);
+            const newSyns = (ev.payload.new_synapses ?? []) as Synapse[];
+            const updatedSyns = (ev.payload.updated_synapses ?? []) as Synapse[];
+            const expiredSyns = (ev.payload.expired_synapses ?? []) as Synapse[];
+            synapses = upsertSynapseList(synapses, [
+              ...newSyns,
+              ...updatedSyns,
+              ...expiredSyns,
+            ]);
+
+            const notice: PlasticityNotice = {
+              id: ev.event_id,
+              reason: String(ev.payload.reason ?? "updated"),
+              newNeuron,
+              forgottenNeuron,
+              newSynapses: newSyns,
+              updatedSynapses: updatedSyns,
+              expiredSynapses: expiredSyns,
+              createdAt: ev.created_at,
+            };
+            const plasticityFeed = [...state.plasticityFeed, notice].slice(-30);
+            const nextTurns = [...state.turns];
+            if (nextTurns.length > 0 && matchesSession) {
+              const last = nextTurns[nextTurns.length - 1];
+              nextTurns[nextTurns.length - 1] = {
+                ...last,
+                plasticity: [...(last.plasticity ?? []), notice],
+              };
+            }
+            return { recentEvents, neurons, synapses, plasticityFeed, turns: nextTurns };
+          }
+
+          if (ev.kind === "sleep_report") {
+            const report = ev.payload as unknown as SleepReport;
+            void get().refreshState();
+            return { recentEvents, latestSleepReport: report };
+          }
+
+          return { recentEvents };
+        });
+      };
+
+      const connectGlobal = () => {
+        if (disposed) return;
+        es = new EventSource("/api/events");
+
+        es.addEventListener("snapshot", (msg) => {
+          try {
+            const snap = JSON.parse((msg as MessageEvent).data) as FullStateSnapshot;
+            applyStatusSnapshot(snap);
+          } catch (err) {
+            console.error("Failed to parse global SSE snapshot", err);
+          }
+        });
+
+        es.onmessage = (msg) => {
+          try {
+            const ev = JSON.parse(msg.data) as NeuralEvent;
+            handleLiveEvent(ev);
+          } catch (err) {
+            console.error("Failed to parse global SSE event", err);
+          }
+        };
+
+        es.onerror = () => {
+          es?.close();
+          if (disposed) return;
+          retryTimer = window.setTimeout(connectGlobal, 2500);
+        };
+      };
+
+      connectGlobal();
+
+      return () => {
+        disposed = true;
+        if (retryTimer !== null) window.clearTimeout(retryTimer);
+        if (workspaceRetryTimer !== null) window.clearTimeout(workspaceRetryTimer);
+        es?.close();
+        workspaceEventSource?.close();
+        workspaceEventSource = null;
+        historyAbortController?.abort();
+        historyAbortController = null;
+      };
+    },
+
+    refreshState: async () => {
+      try {
+        const snap = await fetchJson<FullStateSnapshot>("/api/state");
+        const tasksMap: Record<string, ActiveTaskItem> = {};
+        for (const t of snap.status.recent_tasks ?? []) tasksMap[t.task_id] = t;
+        for (const t of snap.status.active_tasks ?? []) tasksMap[t.task_id] = t;
+
+        set((prev) => ({
+          neurons: snap.neurons ?? prev.neurons,
+          synapses: snap.synapses ?? prev.synapses,
+          llmProvider: snap.status.llm_provider,
+          focusDndMode: snap.status.focus_dnd_mode,
+          deferredYellow: snap.status.deferred_yellow ?? [],
+          registeredOrgans: snap.status.registered_organs ?? [],
+          tasksById: { ...tasksMap, ...prev.tasksById },
+        }));
+      } catch {
+        // Gracefully handled by SSE reconnect state
+      }
+    },
+
+    startNewSession: async () => {
+      if (get().creatingSession) return;
+      set({ creatingSession: true, errorBanner: null });
+      const id = crypto.randomUUID();
+      try {
+        const { session } = await fetchJson<{ session: WorkspaceSession }>(
+          "/api/sessions",
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ session_id: id }),
+          }
+        );
+        syncRouteUrl(id, "chat", null);
+        set((prev) => ({
+          ...resetTaskFocus(prev),
+          sessions: upsertWorkspaceSession(prev.sessions, session),
+          activeSession: session,
+          activeSessionId: id,
+          turns: [],
+          historyBefore: null,
+          heldApprovals: [],
+          latestTrace: null,
+          latestDesktop: null,
+          activePage: "chat",
+        }));
+        connectWorkspaceStream(id);
+      } catch (err) {
+        set({ errorBanner: describeError(err, "新建对话失败") });
+      } finally {
+        set({ creatingSession: false });
+      }
+    },
+
+    selectSession: (sessionId: string) => {
+      const prevId = get().activeSessionId;
+      syncRouteUrl(sessionId, "chat", null);
+      const closeMobileDrawer =
+        typeof window !== "undefined" && window.innerWidth < 1024;
+      set((prev) => ({
+        ...(prevId !== sessionId ? {
+          ...resetTaskFocus(prev),
+          activeSession: null,
+          turns: [],
+          historyBefore: null,
+          heldApprovals: [],
+          latestTrace: null,
+          latestDesktop: null,
+        } : {}),
+        activeSessionId: sessionId,
+        activePage: "chat",
+        errorBanner: null,
+        leftSidebarOpen: closeMobileDrawer ? false : prev.leftSidebarOpen,
+      }));
+      if (prevId !== sessionId) {
+        connectWorkspaceStream(sessionId);
+      }
+    },
+
+    loadOlderHistory: async () => {
+      const { activeSessionId, historyBefore, loadingHistory } = get();
+      if (!activeSessionId || historyBefore === null || loadingHistory) return;
+      historyAbortController?.abort();
+      const controller = new AbortController();
+      historyAbortController = controller;
+      set({ loadingHistory: true, errorBanner: null });
+      try {
+        const page = await fetchJson<WorkspacePage>(
+          `/api/sessions/${encodeURIComponent(activeSessionId)}?before=${historyBefore}`,
+          { signal: controller.signal }
+        );
+        if (controller.signal.aborted || get().activeSessionId !== activeSessionId) {
+          return;
+        }
+        set((prev) => {
+          const seen = new Set(prev.turns.map((t) => t.sequence));
+          const older = page.turns
+            .filter((t) => !seen.has(t.sequence))
+            .map((t) => projectWorkspaceTurn(t));
+          const turns = [...older, ...prev.turns].sort(
+            (a, b) => (a.sequence ?? 0) - (b.sequence ?? 0)
+          );
+          return {
+            turns,
+            historyBefore: page.before,
+            tasksById: collectTasksFromTurns(turns, prev.tasksById),
+          };
+        });
+      } catch (err) {
+        if (!controller.signal.aborted) {
+          set({ errorBanner: describeError(err, "加载更早消息失败") });
+        }
+      } finally {
+        if (historyAbortController === controller) {
+          historyAbortController = null;
+          set({ loadingHistory: false });
+        }
+      }
+    },
+
+    sendMessage: async (rawText: string) => {
+      const text = rawText.trim();
+      if (!text) return;
+
+      const requestId = crypto.randomUUID();
+      let sessionId = get().activeSessionId;
+      const needsCreate = !sessionId;
+      if (!sessionId) {
+        sessionId = crypto.randomUUID();
+      }
+
+      set((state) => ({
+        turns: [
+          ...state.turns,
+          {
+            id: requestId,
+            sessionId: sessionId!,
+            requestId,
+            userText: text,
+            userCreatedAt: new Date().toISOString(),
+            pending: true,
+          },
+        ],
+        activePage: "chat",
+        errorBanner: null,
+      }));
+
+      try {
+        if (needsCreate) {
+          const { session } = await fetchJson<{ session: WorkspaceSession }>(
+            "/api/sessions",
+            {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ session_id: sessionId }),
+            }
+          );
+          syncRouteUrl(sessionId, "chat", null);
+          set((prev) => ({
+            sessions: upsertWorkspaceSession(prev.sessions, session),
+            activeSession: session,
+            activeSessionId: sessionId,
+          }));
+          connectWorkspaceStream(sessionId);
+        }
+
+        const { turn } = await fetchJson<{ turn: WorkspaceTurn }>("/api/chat", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            session_id: sessionId,
+            request_id: requestId,
+            text,
+          }),
+        });
+
+        set((prev) => {
+          if (prev.activeSessionId !== sessionId || prev.turns.some((item) => item.requestId === requestId && item.sequence !== undefined)) {
+            return prev;
+          }
+          return { turns: mergeTurnList(prev.turns, turn) };
+        });
+      } catch (err) {
+        set((state) => ({
+          errorBanner: describeError(err, "发送消息失败"),
+          turns: state.turns.map((t) =>
+            t.requestId === requestId ? { ...t, pending: false } : t
+          ),
+        }));
+      }
+    },
+
+    resolveApproval: async (taskId: string, approved: boolean) => {
+      const sessionId = get().activeSessionId;
+      try {
+        await fetchJson<{ ok: boolean }>("/api/approve", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            ...(sessionId ? { session_id: sessionId } : {}),
+            task_id: taskId,
+            approved,
+          }),
+        });
+      } catch (err) {
+        set({
+          errorBanner: describeError(err, "提交审批决定失败"),
+        });
+      }
+    },
+
+    toggleDnd: async () => {
+      const nextEnabled = !get().focusDndMode;
+      set({ focusDndMode: nextEnabled });
+      try {
+        const data = await fetchJson<{ focus_dnd_mode: boolean }>("/api/dnd", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ enabled: nextEnabled }),
+        });
+        set({
+          focusDndMode: Boolean(data.focus_dnd_mode),
+          deferredYellow: nextEnabled ? get().deferredYellow : [],
+        });
+      } catch (err) {
+        set({
+          focusDndMode: !nextEnabled,
+          errorBanner: describeError(err, "切换免打扰失败"),
+        });
+      }
+    },
+
+    runSleepCycle: async () => {
+      if (get().isSleeping) return null;
+      set({ isSleeping: true, errorBanner: null });
+      try {
+        const data = await fetchJson<{ report: SleepReport }>("/api/sleep", {
+          method: "POST",
+        });
+        await get().refreshState();
+        set({ isSleeping: false, latestSleepReport: data.report });
+        return data.report;
+      } catch (err) {
+        set({
+          isSleeping: false,
+          errorBanner: describeError(err, "夜间睡眠整理失败"),
+        });
+        return null;
+      }
+    },
+
+    dismissSleepReport: () => set({ latestSleepReport: null }),
+    clearError: () => set({ errorBanner: null }),
+
+    setActivePage: (page) => {
+      syncRouteUrl(get().activeSessionId, page, page === "neurons" ? get().selectedNeuronId : null);
+      const closeMobileDrawer =
+        typeof window !== "undefined" && window.innerWidth < 1024;
+      set((state) => ({
+        activePage: page,
+        leftSidebarOpen: closeMobileDrawer ? false : state.leftSidebarOpen,
+      }));
+    },
+
+    selectNeuron: (neuronId, jumpToAtlas = false) =>
+      set((state) => {
+        const nextPage = jumpToAtlas ? "neurons" : state.activePage;
+        syncRouteUrl(state.activeSessionId, nextPage, nextPage === "neurons" ? neuronId : null);
+        return { selectedNeuronId: neuronId, activePage: nextPage };
+      }),
+
+    setLeftSidebarOpen: (open) =>
+      set((state) => ({
+        leftSidebarOpen:
+          typeof open === "function" ? open(state.leftSidebarOpen) : open,
+      })),
+
+    setRightInspectorOpen: (open) =>
+      set((state) => {
+        const next =
+          typeof open === "function" ? open(state.rightInspectorOpen) : open;
+        const task = state.focusedTaskId ? state.tasksById[state.focusedTaskId] : undefined;
+        const dismissed = !next && task && (task.status === "running" || task.status === "held");
+        const dismissedTaskIds = dismissed ? new Set([...state.dismissedTaskIds, task.task_id].slice(-128)) : state.dismissedTaskIds;
+        if (typeof window !== "undefined") {
+          window.localStorage.setItem("ha-right-inspector", next && state.rightPanelTab === "memory" ? "1" : "0");
+          if (dismissed) window.sessionStorage.setItem("ha-dismissed-specialist-tasks", JSON.stringify([...dismissedTaskIds]));
+        }
+        return { rightInspectorOpen: next, dismissedTaskIds };
+      }),
+
+    setRightPanelTab: (tab) => set({ rightPanelTab: tab }),
+
+    openSpecialistTask: (taskId, artifactIndex) => set({
+      focusedTaskId: taskId,
+      focusedArtifactIndex: artifactIndex ?? null,
+      rightPanelTab: "specialist",
+      rightInspectorOpen: true,
+    }),
+
+    clearFocusedArtifact: () => set({ focusedArtifactIndex: null }),
+
+    setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
+
+    toggleTheme: () =>
+      set((state) => {
+        const next: ThemeMode = state.theme === "dark" ? "light" : "dark";
+        applyThemeClass(next);
+        return { theme: next };
+      }),
+  };
+});

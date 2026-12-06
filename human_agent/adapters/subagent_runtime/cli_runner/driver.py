@@ -1,0 +1,195 @@
+"""Launch configuration and the small event vocabulary shared by the CLI drivers."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+from dataclasses import dataclass
+from functools import lru_cache
+from pathlib import Path
+from typing import Protocol
+from urllib.parse import urlsplit
+
+SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_:-]{7,127}")
+
+
+@dataclass(frozen=True, slots=True)
+class CliSettings:
+    executable: str | None
+    model: str
+    base_url: str
+    token: str
+
+    @property
+    def gateway_port(self) -> int:
+        url = urlsplit(self.base_url)
+        if (
+            url.scheme not in {"http", "https"} or url.hostname != "127.0.0.1" or not url.port
+            or url.username is not None or url.password is not None or url.query or url.fragment
+        ):
+            raise ValueError("请配置带端口的本机模型网关地址，例如 http://127.0.0.1:3425/v1。")
+        return url.port
+
+
+@dataclass(frozen=True, slots=True)
+class CliInvocation:
+    cwd: Path
+    state_dir: Path
+    prompt: str
+    read_only: bool
+    session_id: str | None = None
+    board_path: Path | None = None
+    service_port: int | None = None
+    notes_path: Path | None = None
+
+
+@dataclass(slots=True)
+class StreamEvent:
+    progress: str = ""
+    session_id: str | None = None
+    text: str | None = None
+    finished: bool = False
+    failed: bool = False
+    tool: str = ""
+    detail: str | tuple[str, ...] = ""
+    tool_done: bool = False
+    tool_id: str | None = None
+    tool_error: bool = False
+    text_delta: str = ""
+    text_reset: bool = False
+
+
+class CliDriver(Protocol):
+    cli_name: str
+    settings: CliSettings
+
+    def is_available(self) -> tuple[bool, str]: ...
+
+    def build_command(self, run: CliInvocation) -> list[str]: ...
+
+    def prepare(self, run: CliInvocation) -> dict[str, str]: ...
+
+    def parse_stream_line(self, line: str) -> StreamEvent | list[StreamEvent] | None: ...
+
+
+def _version_sort(path: Path) -> tuple[int, ...]:
+    if re.fullmatch(r"\d+(?:\.\d+)*", path.name):
+        return tuple(map(int, path.name.split(".")))
+    return ()
+
+
+def _installed_candidates(name: str) -> list[Path]:
+    home = Path.home()
+    match name:
+        case "codex":
+            return [Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")]
+        case "claude":
+            managed = home / "Library/Application Support/orca/agent-runtimes/claude"
+            local = home / ".local/share/claude/versions"
+            return [*(p / "claude" for p in sorted(managed.glob("*"), key=_version_sort, reverse=True)),
+                    home / ".local/bin/claude", *sorted(local.glob("*"), key=_version_sort, reverse=True)]
+        case "opencode":
+            return [Path("/Applications/OpenCode.app/Contents/Resources/opencode-cli"), home / ".opencode/bin/opencode"]
+        case _:
+            return []
+
+
+@lru_cache(maxsize=24)
+def _version(executable: str) -> str:
+    try:
+        result = subprocess.run(
+            [executable, "--version"], capture_output=True, text=True, errors="replace",
+            timeout=4, stdin=subprocess.DEVNULL, check=False,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return ""
+    return result.stdout.strip().splitlines()[0][:120] if result.returncode == 0 and result.stdout.strip() else ""
+
+
+def _supported_version(name: str, version: str) -> bool:
+    if name == "opencode":
+        return bool(re.match(r"(?:opencode\s+v?)?2\.\d+\.\d+", version, re.I))
+    if name == "claude":
+        match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
+        return bool(match and tuple(map(int, match.groups())) >= (2, 1, 295))
+    return bool(version)
+
+
+def cli_settings(name: str) -> CliSettings:
+    prefix = f"HUMAN_AGENT_{name.upper()}_"
+    configured = os.getenv(prefix + "BIN")
+    from_path = shutil.which(name)
+    candidates = [Path(configured).expanduser()] if configured else [
+        *([Path(from_path)] if from_path else []), *_installed_candidates(name),
+    ]
+    binary = next((
+        str(path.resolve()) for path in candidates
+        if path.is_absolute() and path.is_file() and os.access(path, os.X_OK)
+        and _supported_version(name, _version(str(path.resolve())))
+    ), None)
+    return CliSettings(
+        binary, os.getenv(prefix + "MODEL") or os.getenv("OPENAI_MODEL", ""),
+        (os.getenv(prefix + "BASE_URL") or os.getenv("OPENAI_BASE_URL", "")).rstrip("/"),
+        os.getenv(prefix + "API_KEY") or os.getenv("OPENAI_API_KEY", ""),
+    )
+
+
+def object_event(line: str) -> dict | None:
+    try:
+        value = json.loads(line)
+    except (ValueError, RecursionError):
+        return None
+    return value if isinstance(value, dict) else None
+
+
+def event_field(value: dict, key: str) -> str | None:
+    field = value.get(key)
+    return field if isinstance(field, str) else None
+
+
+def event_object(value: dict, key: str) -> dict:
+    field = value.get(key)
+    return field if isinstance(field, dict) else {}
+
+
+class ConfiguredDriver:
+    cli_name: str
+
+    def __init__(self, settings: CliSettings | None = None) -> None:
+        self.settings = settings if settings is not None else cli_settings(self.cli_name)
+
+    @staticmethod
+    def state_directory(parent: Path, name: str) -> Path:
+        path = parent / name
+        if path.is_symlink():
+            raise ValueError("CLI 会话目录包含无效的符号链接。")
+        path.mkdir(mode=0o700, exist_ok=True)
+        return path
+
+    @staticmethod
+    def save_settings(path: Path, settings: dict) -> None:
+        ConfiguredDriver.save_private_file(path, json.dumps(settings))
+
+    @staticmethod
+    def save_private_file(path: Path, content: str) -> None:
+        path.unlink(missing_ok=True)
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as target:
+            target.write(content)
+
+    def is_available(self) -> tuple[bool, str]:
+        name = self.cli_name
+        prefix = f"HUMAN_AGENT_{name.upper()}_"
+        if not self.settings.executable or not Path(self.settings.executable).is_file():
+            version = {"opencode": " 2.x", "claude": " 2.1.295 或更新版本"}.get(name, "")
+            return False, f"{name}{version} 无法启动。请安装可用的 CLI，或设置 {prefix}BIN 为可执行文件的绝对路径。"
+        if not self.settings.model or not self.settings.token:
+            return False, f"请为 {name} 配置模型和网关凭证（{prefix}MODEL / {prefix}API_KEY）。"
+        try:
+            self.settings.gateway_port
+        except ValueError:
+            return False, f"{name} 缺少隔离运行所需的本机模型网关。请设置 {prefix}BASE_URL。"
+        return True, _version(self.settings.executable)

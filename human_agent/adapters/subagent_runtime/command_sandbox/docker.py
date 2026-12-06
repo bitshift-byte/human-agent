@@ -1,0 +1,155 @@
+"""Run a single shell command in a short-lived, isolated Linux container."""
+
+from __future__ import annotations
+
+import os
+import selectors
+import shutil
+import subprocess
+import time
+from pathlib import Path
+from typing import TypedDict
+from uuid import uuid4
+
+from .workspace import WorkspaceBoundaryError, WorkspaceFiles
+
+IMAGE = "docker.io/library/python:3.13-slim"
+NAME_PREFIX = "human-agent-command-"
+COMMAND_TIMEOUT = 15
+_DOCKER_TIMEOUT = 5
+_MAX_CAPTURE_BYTES = 16 * 1024
+_MAX_COMMAND_CHARS = 8000
+_DOCKER_FEATURES = (
+    "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}} {{json .SecurityOptions}}"
+)
+_PROXY_VARIABLES = tuple(
+    name for key in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY")
+    for name in (key, key.lower())
+)
+_ENTRYPOINT = 'printf "%s\n" "$1"; exec /usr/bin/timeout -k 1s "${2}s" /bin/sh -c "$3"'
+
+
+class CommandArtifact(TypedDict):
+    executed: bool
+    exit_code: int | None
+    command: str
+
+
+def command_refusal(command: str, message: str) -> tuple[str, CommandArtifact]:
+    return message, {"executed": False, "exit_code": None, "command": command}
+
+
+def _docker_query(docker: str, *arguments: str) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [docker, *arguments], stdin=subprocess.DEVNULL, capture_output=True,
+        text=True, errors="replace", timeout=_DOCKER_TIMEOUT,
+    )
+
+
+def _docker_ready(docker: str) -> bool:
+    endpoint = os.environ.get("DOCKER_HOST", "") if not os.environ.get("DOCKER_CONTEXT") else ""
+    if not endpoint:
+        context = _docker_query(docker, "context", "inspect", "--format", "{{.Endpoints.docker.Host}}")
+        if context.returncode:
+            return False
+        endpoint = context.stdout.strip()
+    if not endpoint.startswith("unix:///"):
+        return False
+    info = _docker_query(docker, "info", "--format", _DOCKER_FEATURES)
+    if info.returncode or not info.stdout.startswith("linux true true true true "):
+        return False
+    if '"name=seccomp,profile=builtin"' not in info.stdout:
+        return False
+    return _docker_query(docker, "image", "inspect", "--format", "{{.Id}}", IMAGE).returncode == 0
+
+
+def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: str) -> list[str]:
+    return [
+        docker, "run", "--rm", "--name", name, "--pull=never", "--init",
+        "--network=none", "--ipc=none", "--cgroupns=private", "--read-only", "--user=65534:65534",
+        "--cap-drop=ALL", "--security-opt=no-new-privileges=true", "--no-healthcheck",
+        "--cpus=1", "--memory=256m", "--memory-swap=256m", "--pids-limit=64",
+        "--ulimit", "nofile=256:256", "--ulimit", "core=0:0", "--log-driver=none",
+        "--tmpfs", "/tmp:rw,nodev,nosuid,noexec,size=32m,mode=1777",
+        "--mount", f"type=bind,source={snapshot},target=/workspace,readonly",
+        "--workdir=/workspace", "--env", "HOME=/tmp", "--env", "PYTHONDONTWRITEBYTECODE=1",
+        # Docker's client otherwise injects proxy credentials from its configuration.
+        *(arg for key in _PROXY_VARIABLES for arg in ("--env", f"{key}=")),
+        "--entrypoint=/bin/sh", IMAGE, "-c", _ENTRYPOINT, "human-agent", marker, str(COMMAND_TIMEOUT), command,
+    ]
+
+
+def _read_output(arguments: list[str]) -> tuple[int | None, bytes]:
+    deadline = time.monotonic() + COMMAND_TIMEOUT + _DOCKER_TIMEOUT
+    output = bytearray()
+    exit_code: int | None = None
+    with subprocess.Popen(
+        arguments, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+    ) as proc:
+        try:
+            assert proc.stdout is not None
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while (remaining := deadline - time.monotonic()) > 0 and selector.select(remaining):
+                    chunk = os.read(proc.stdout.fileno(), 8192)
+                    if not chunk:
+                        exit_code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+                        break
+                    output.extend(chunk[:_MAX_CAPTURE_BYTES - len(output)])
+        except subprocess.TimeoutExpired:
+            pass
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    return exit_code, bytes(output)
+
+
+def _remove_container(docker: str, name: str) -> bool:
+    for _ in range(2):
+        try:
+            result = _docker_query(docker, "rm", "--force", "--volumes", name)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if result.returncode == 0 or "no such container" in result.stderr.casefold():
+            return True
+    return False
+
+
+def execute_workspace_command(workspace: WorkspaceFiles, command: str) -> tuple[str, CommandArtifact]:
+    if not command.strip() or "\0" in command or len(command) > _MAX_COMMAND_CHARS:
+        return command_refusal(command, "命令为空、包含无效字符或超过长度限制。")
+
+    docker = shutil.which("docker")
+    unavailable = "Docker 隔离不可用。请检查本机 Linux Docker 引擎和 python:3.13-slim 镜像。"
+    if docker is None or Path(docker).resolve().is_relative_to(workspace.root):
+        return command_refusal(command, unavailable)
+    try:
+        if not _docker_ready(docker):
+            return command_refusal(command, unavailable)
+    except (OSError, subprocess.TimeoutExpired):
+        return command_refusal(command, unavailable)
+
+    run_id = uuid4().hex
+    name = NAME_PREFIX + run_id
+    marker = f"human-agent-started-{run_id}"
+    try:
+        with workspace.snapshot() as snapshot:
+            try:
+                exit_code, raw = _read_output(_invocation(docker, name, snapshot, marker, command))
+            finally:
+                removed = _remove_container(docker, name)
+    except WorkspaceBoundaryError as exc:
+        return command_refusal(command, str(exc))
+    except OSError:
+        return command_refusal(command, "无法准备工作区快照或启动 Docker 隔离。")
+
+    output = raw.decode("utf-8", errors="replace")
+    _, started, stdout = output.partition(marker + "\n")
+    if not removed:
+        return f"Docker 未确认清理容器 {name}。", {"executed": bool(started), "exit_code": None, "command": command}
+    if not started:
+        return command_refusal(command, unavailable)
+    artifact: CommandArtifact = {"executed": True, "exit_code": exit_code, "command": command}
+    if exit_code is None:
+        return "容器命令超时，已清理容器。", artifact
+    return f"[exit_code={exit_code}]\n{stdout.strip()[:3500]}", artifact

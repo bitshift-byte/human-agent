@@ -1,0 +1,205 @@
+import asyncio
+import tempfile
+import unittest
+from dataclasses import replace
+from pathlib import Path
+
+from human_agent.adapters.storage.sqlite import SQLiteGraphStore
+from human_agent.adapters.subagent_runtime import WorktreeManager
+from human_agent.contracts import ActiveTaskItem, ChatTurn, LimbPlan, LimbStepSpec, OrganResult, SignalLamp
+from human_agent.core.orchestration import CerebellumOrchestrator
+from test_worktree_manager import git
+
+
+class CerebellumTest(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name).resolve()
+        self.repo = root / "repo"
+        self.repo.mkdir()
+        git(self.repo, "init", "-b", "main")
+        for path in ("left.txt", "right.txt"):
+            (self.repo / path).write_text("initial\n")
+        git(self.repo, "add", ".")
+        git(self.repo, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-m", "init")
+        self.original = git(self.repo, "rev-parse", "HEAD")
+        self.manager = WorktreeManager(self.repo, (self.repo / ".human-agent",))
+        self.graph = SQLiteGraphStore(root / "old-brain.db")
+        self.addCleanup(self.graph.close)
+        self.board = self.graph.open_proprioception(self.repo)
+        self.active = set()
+        self.concurrent = False
+        self.approvals = []
+        self.tickets = []
+        self.progress = []
+        self.approve = True
+
+        async def approval(*args, **kwargs):
+            if "rule" not in kwargs:
+                return True
+            self.approvals.append((args, kwargs, git(self.repo, "rev-parse", "HEAD")))
+            return self.approve
+
+        async def verify(spec, command, commit=None):
+            text = (Path(spec.worktree_path) / "left.txt").read_text()
+            return (0, "ok") if text == command else (7, "unexpected left value")
+
+        async def execute(ticket):
+            self.tickets.append(ticket)
+            self.active.add(ticket.task_id)
+            self.concurrent |= len(self.active) > 1
+            await asyncio.sleep(0.02)
+            self.active.remove(ticket.task_id)
+            self.assertTrue(Path(ticket.collab_board_path).is_file())
+            spec = ticket.worktree
+            self.assertIsNotNone(spec)
+            directory = Path(spec.worktree_path)
+            result = OrganResult(ticket.task_id, ticket.organ_id, True, "completed", worktree=spec,
+                                 cli_session_id="test-session-1")
+            if ticket.verify_command:
+                result.verification_exit_code, result.one_line_summary = await verify(spec, ticket.verify_command)
+                result.verification_passed = result.verification_exit_code == 0
+                result.success = result.verification_passed
+            if ticket.expected_result == "code_change":
+                name = ticket.scope_paths[0] if ticket.scope_paths else "left.txt"
+                content = "fixed" if ticket.cli_session_id else ticket.instruction
+                (directory / name).write_text(content)
+                result.commit_sha, result.changed_files, _ = self.manager.inspect_changes(spec)
+                result.branch_name = spec.branch_name
+            return result
+
+        self.execute = execute
+        self.cerebellum = CerebellumOrchestrator(
+            self.manager, self.board, execute_step=execute, authorize=approval,
+            verify=verify, on_step=lambda record: self.progress.append(record),
+            organ_ids={"organ_codex", "organ_opencode"},
+        )
+
+    async def test_read_only_completion_gives_each_specialist_a_summary(self):
+        async def inspect(ticket):
+            result = await self.execute(ticket)
+            result.one_line_summary = (
+                "已核对 README 工作台入口。" + "较长的说明。" * 100 if ticket.step_id == "entry"
+                else "已整理 AGENTS 工作台验收要点。"
+            )
+            return result
+
+        self.cerebellum._execute_step = inspect
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_inspect", "读取项目说明", [
+            LimbStepSpec("entry", "organ_codex", "读取 README", expected_result="inspect", read_only=True),
+            LimbStepSpec("check", "organ_opencode", "读取 AGENTS", depends_on=["entry"],
+                         expected_result="inspect", read_only=True),
+        ]))
+
+        self.assertTrue(result.success)
+        self.assertIn("README 工作台入口", result.one_line_summary)
+        self.assertIn("AGENTS 工作台验收要点", result.one_line_summary)
+        self.assertIn("Codex 专员", result.one_line_summary)
+        self.assertIn("OpenCode 专员", result.one_line_summary)
+        self.assertLess(len(result.one_line_summary), 360)
+        self.assertEqual(self.approvals, [])
+
+    async def test_parallel_share_board_integrate_then_ask_once(self):
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_ab", "write both", [
+            LimbStepSpec("left", "organ_codex", "left", scope_paths=["left.txt"]),
+            LimbStepSpec("right", "organ_opencode", "right", scope_paths=["right.txt"]),
+        ], verify_command="left"))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertTrue(self.concurrent)
+        self.assertEqual(len({t.collab_board_path for t in self.tickets}), 1)
+        self.assertTrue(all(t.defer_merge_approval for t in self.tickets))
+        self.assertEqual([step.status for step in self.board.get_plan_snapshot("plan_ab")], ["completed", "completed"])
+        self.assertEqual(len(self.approvals), 1)
+        self.assertEqual(self.approvals[0][1]["rule"], "merge_worktree_changes")
+        self.assertEqual(self.approvals[0][2], self.original)
+        self.assertEqual((self.repo / "right.txt").read_text(), "right")
+
+    async def test_serial_inherits_sha_and_failed_verify_retries_on_same_worktree(self):
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_retry", "write and test", [
+            LimbStepSpec("write", "organ_codex", "bad", scope_paths=["left.txt"]),
+            LimbStepSpec("test", "organ_opencode", "verify", depends_on=["write"],
+                         expected_result="verify", verify_command="fixed", on_failure_retry_step="write"),
+        ]))
+        self.assertTrue(result.success, result.one_line_summary)
+        first, test, retry, retest = self.tickets
+        self.assertEqual(test.worktree_base_ref, test.handoff_packets[0].commit_sha)
+        self.assertEqual(first.worktree, retry.worktree)
+        self.assertEqual(retry.cli_session_id, "test-session-1")
+        self.assertIn("unexpected left value", retry.handoff_packets[-1].failure_summary)
+        self.assertNotEqual(test.worktree_base_ref, retest.worktree_base_ref)
+        self.assertEqual((self.repo / "left.txt").read_text(), "fixed")
+
+    async def test_exhausted_retry_stops_and_preserves_main(self):
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_fail", "write and test", [
+            LimbStepSpec("write", "organ_codex", "bad", scope_paths=["left.txt"]),
+            LimbStepSpec("test", "organ_opencode", "verify", depends_on=["write"],
+                         expected_result="verify", verify_command="never", on_failure_retry_step="write"),
+        ]))
+        self.assertFalse(result.success)
+        self.assertEqual(result.lamp, SignalLamp.RED)
+        self.assertEqual(len(self.tickets), 4)
+        self.assertFalse(self.approvals)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.original)
+        self.assertTrue(Path(self.tickets[0].worktree.worktree_path).exists())
+
+    async def test_rejected_plan_approval_does_not_move_target(self):
+        self.approve = False
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_reject", "change", [
+            LimbStepSpec("write", "organ_codex", "left", scope_paths=["left.txt"]),
+        ]))
+        self.assertFalse(result.merge_approved)
+        self.assertFalse(result.success)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.original)
+
+    async def test_rejects_cycles_and_overlapping_parallel_scopes(self):
+        invalid = [
+            [LimbStepSpec("a", "organ_codex", "do", depends_on=["b"]),
+             LimbStepSpec("b", "organ_opencode", "do", depends_on=["a"])],
+            [LimbStepSpec("a", "organ_codex", "do", scope_paths=["src"]),
+             LimbStepSpec("b", "organ_opencode", "do", scope_paths=["src/file.py"])],
+        ]
+        for index, steps in enumerate(invalid):
+            result = await self.cerebellum.execute_plan(LimbPlan(f"plan_invalid{index}", "bad plan", steps))
+            self.assertFalse(result.success)
+        self.assertEqual(self.tickets, [])
+
+    async def test_integration_conflict_is_resolved_in_temporary_checkout(self):
+        # Simulate an older writer whose committed changes predate scope enforcement.
+        async def write_conflict(ticket):
+            return await self.execute(replace(ticket, scope_paths=["left.txt"]))
+
+        self.cerebellum._execute_step = write_conflict
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_conflict", "merge both", [
+            LimbStepSpec("a", "organ_codex", "first", scope_paths=["left.txt"]),
+            LimbStepSpec("b", "organ_opencode", "second", scope_paths=["right.txt"]),
+        ]))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertTrue(any(ticket.step_id.startswith("_resolve") for ticket in self.tickets))
+        self.assertEqual(self.approvals[0][2], self.original)
+        self.assertNotIn("<<<<<<<", (self.repo / "left.txt").read_text())
+
+    async def test_merge_approval_alone_does_not_train_a_serial_combo(self):
+        receipts = self.graph.open_organ_records()
+        self.cerebellum._organ_records = receipts
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_no_tests", "write both", [
+            LimbStepSpec("first", "organ_codex", "left", scope_paths=["left.txt"]),
+            LimbStepSpec("second", "organ_opencode", "right", depends_on=["first"], scope_paths=["right.txt"]),
+        ]))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertEqual(len(receipts.list_unprocessed_records()), 2)
+        self.assertTrue(all(record.combo_success is None for record in receipts.list_unprocessed_records()))
+
+    async def test_restarting_an_interrupted_chat_keeps_completed_step_state(self):
+        history = self.graph.open_conversations()
+        history.create_session("session")
+        turn, _ = history.add_turn(ChatTurn("session", "request", "run"))
+        turn.tasks.append(ActiveTaskItem("plan_case", "organ_cerebellum", "多专员任务", "run", step_details=[
+            {"step_id": "first", "status": "completed"}, {"step_id": "second", "status": "running"},
+            {"step_id": "third", "status": "pending"},
+        ]))
+        history.save_turn(turn)
+        history.interrupt_unfinished()
+        task = history.get_turn("session", "request").tasks[0]
+        self.assertEqual(task.status, "interrupted")
+        self.assertEqual([step["status"] for step in task.step_details], ["completed", "interrupted", "interrupted"])

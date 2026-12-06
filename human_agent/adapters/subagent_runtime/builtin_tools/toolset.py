@@ -1,0 +1,179 @@
+"""Built-in LangChain tools with workspace and network boundaries."""
+
+from __future__ import annotations
+
+import os
+import shutil
+import stat
+import subprocess
+import sys
+from collections.abc import Callable, Collection
+from pathlib import Path
+from typing import Any
+
+from langchain_core.tools import ToolException, tool
+
+from ..command_sandbox import (
+    CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, command_refusal, execute_workspace_command,
+)
+from .web_reader import explicit_web_urls, read_public_webpage
+
+_MAX_READ_BYTES = 4 * 1024 * 1024
+_PYTHON_SEARCH = """
+import re
+import sys
+from pathlib import Path
+
+pattern = re.compile(sys.argv[1], re.IGNORECASE)
+target = Path(sys.argv[2])
+files = [target] if target.is_file() else sorted(target.rglob("*"))
+hits = 0
+for path in files:
+    if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
+        continue
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError):
+        continue
+    for number, line in enumerate(lines, 1):
+        if pattern.search(line):
+            print(f"{path}:{number}: {line[:240]}")
+            hits += 1
+            if hits >= 30:
+                sys.exit(0)
+sys.exit(0 if hits else 1)
+"""
+
+
+def _search_snapshot(workspace: WorkspaceFiles, snapshot: Path, relative: Path, pattern: str) -> str:
+    rg = shutil.which("rg")
+    if rg and not Path(rg).resolve().is_relative_to(workspace.root):
+        arguments = [
+            str(Path(rg).resolve()), "--no-config", "--no-ignore", "--color=never", "-n", "--max-count=30",
+            "--max-filesize=2M", "--max-columns=240", "--max-columns-preview", "-e", pattern, "--", str(relative),
+        ]
+    else:
+        # Keep fallback regex evaluation in a fixed helper process with a deadline.
+        arguments = [sys.executable, "-I", "-c", _PYTHON_SEARCH, pattern, str(relative)]
+    try:
+        proc = subprocess.run(
+            arguments, cwd=snapshot, capture_output=True, text=True, errors="replace", timeout=8,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise ToolException("文件搜索超时，请缩小目录范围或简化搜索表达式。") from exc
+    if proc.returncode not in {0, 1}:
+        raise ToolException("无法完成文件搜索，请检查搜索表达式和路径。")
+    return proc.stdout.strip()[:3500] or f"未匹配到 '{pattern}'"
+
+
+def build_workspace_tools(
+    workspace_dir: Path,
+    toolset_kind: str = "research",
+    can_write: Callable[[], bool] | None = None,
+    *,
+    can_run_command: Callable[[str], bool | str] | None = None,
+    allowed_web_urls: Collection[str] = (),
+    protected_paths: Collection[Path] = (),
+    write_roots: Collection[Path] | None = None,
+) -> list[Any]:
+    """Bind tools to a workspace and the current ticket's capability checks."""
+    workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots)
+    web_urls = explicit_web_urls(allowed_web_urls)
+
+    @tool
+    def list_workspace_dir(rel_path: str = ".") -> str:
+        """列出工作区子目录中的可访问文件和文件夹。"""
+        try:
+            relative = workspace.relative_path(rel_path)
+            try:
+                entries = workspace.entries(relative)
+            except NotADirectoryError:
+                with workspace.open_file(relative) as stream:
+                    return f"{rel_path} 是单个文件（{os.fstat(stream.fileno()).st_size} bytes）"
+        except WorkspaceBoundaryError as exc:
+            raise ToolException(str(exc)) from exc
+        except FileNotFoundError:
+            return f"目录不存在: {rel_path}"
+        except OSError as exc:
+            raise ToolException("无法访问指定工作区目录。") from exc
+        rows = [f"[{'DIR ' if stat.S_ISDIR(info.st_mode) else 'FILE'}] {path}" for path, info in entries[:120]]
+        return "\n".join(rows) or "（空目录）"
+
+    @tool
+    def rg_search(pattern: str, rel_path: str = ".") -> str:
+        """在工作区可访问的代码或文档中搜索文本。"""
+        if not pattern or "\0" in pattern or len(pattern) > 4000:
+            raise ToolException("搜索表达式为空、包含无效字符或超过长度限制。")
+        try:
+            relative = workspace.relative_path(rel_path)
+            with workspace.snapshot(relative) as snapshot:
+                return _search_snapshot(workspace, snapshot, relative, pattern)
+        except WorkspaceBoundaryError as exc:
+            raise ToolException(str(exc)) from exc
+        except OSError as exc:
+            raise ToolException("无法搜索指定工作区路径。") from exc
+
+    @tool
+    def read_file_slice(rel_path: str, start_line: int = 1, end_line: int = 120) -> str:
+        """读取工作区内文本文件的指定行范围（默认 1~120 行）。"""
+        try:
+            relative = workspace.relative_path(rel_path)
+            with workspace.open_file(relative) as stream:
+                raw = stream.read(_MAX_READ_BYTES + 1)
+            if len(raw) > _MAX_READ_BYTES:
+                raise ToolException("该文件超过文本读取上限，请提供较小的文本文件。")
+            lines = raw.decode("utf-8").splitlines()
+        except WorkspaceBoundaryError as exc:
+            raise ToolException(str(exc)) from exc
+        except UnicodeDecodeError as exc:
+            raise ToolException(f"无法读取这个文件的文本。请提供可读文本或粘贴相关内容：{rel_path}") from exc
+        except OSError as exc:
+            raise ToolException(f"无法访问文件：{rel_path}") from exc
+        start = max(1, start_line)
+        end = min(len(lines), max(start, end_line))
+        selected = lines[start - 1:end]
+        if not any(line.strip() for line in selected):
+            raise ToolException(f"指定行范围没有可读内容：{rel_path}")
+        body = "\n".join(f"{i}: {line}" for i, line in enumerate(selected, start))
+        return f"[{rel_path} 共 {len(lines)} 行，当前显示 {start}~{end} 行]\n{body}"[:4000]
+
+    @tool
+    def write_workspace_file(rel_path: str, content: str) -> str:
+        """在工作区内创建或覆盖保存文件（例如生成报告、笔记或代码脚本）。"""
+        if can_write is not None and not can_write():
+            raise ToolException("请先读取任务所需的原文。找不到时请告诉用户需要提供什么。")
+        try:
+            relative = workspace.relative_path(rel_path)
+            workspace.write_text(relative, content)
+        except WorkspaceBoundaryError as exc:
+            raise ToolException(str(exc)) from exc
+        except (OSError, UnicodeError) as exc:
+            raise ToolException("无法写入指定工作区文件。") from exc
+        return f"已成功写入文件: {relative} ({len(content)} 字符)"
+
+    @tool
+    def fetch_webpage_text(url: str) -> str:
+        """读取用户在工单里明确提供的公开 HTTP(S) 网页正文。"""
+        return read_public_webpage(url, web_urls)
+
+    @tool(response_format="content_and_artifact")
+    def run_workspace_command(command: str) -> tuple[str, CommandArtifact]:
+        """在无网络的只读工作区快照中执行命令（如 python3、wc），返回退出码与输出。"""
+        if can_run_command is not None:
+            try:
+                allowed = can_run_command(command)
+            except ToolException as exc:
+                return command_refusal(command, str(exc))
+            if allowed is not True:
+                message = allowed if isinstance(allowed, str) and allowed else "本工单未授权执行此命令。"
+                return command_refusal(command, message)
+        return execute_workspace_command(workspace, command)
+
+    file_tools = [list_workspace_dir, rg_search, read_file_slice, write_workspace_file]
+    for workspace_tool in [*file_tools, fetch_webpage_text]:
+        workspace_tool.handle_tool_error = True
+    if toolset_kind == "peer":
+        return [list_workspace_dir, rg_search, read_file_slice]
+    if toolset_kind == "engineering":
+        return [*file_tools, run_workspace_command]
+    return [*file_tools, fetch_webpage_text]

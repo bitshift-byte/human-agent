@@ -1,0 +1,63 @@
+"""SearchEyes organ backed by isolated LangGraph ReAct SubAgentRuntime."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from human_agent.contracts import OrganResult, OrganTicket, SignalLamp
+from human_agent.ports import SubAgentRuntime
+
+
+class SearchEyesOrgan:
+    def __init__(self, workspace_dir: Path, runtime: SubAgentRuntime) -> None:
+        self._workspace = workspace_dir
+        self._runtime = runtime
+        self._skill_path = Path(__file__).parent / "SKILL.md"
+
+    @property
+    def organ_id(self) -> str:
+        return "organ_search_eyes"
+
+    @property
+    def display_name(self) -> str:
+        return "检索专员"
+
+    @property
+    def trigger_cues(self) -> list[str]:
+        return ["检索", "查找", "周报", "总结", "复盘", "汇报", "整理", "调研", "网页", "文档"]
+
+    @property
+    def core_summary(self) -> str:
+        return "在工作区查找和阅读资料，整理报告与摘要"
+
+    @property
+    def skill_doc_path(self) -> str | None:
+        return str(self._skill_path)
+
+    async def execute(self, ticket: OrganTicket) -> OrganResult:
+        skill_md = self._skill_path.read_text(encoding="utf-8") if self._skill_path.exists() else ""
+        out = await self._runtime.run_task(
+            task_id=ticket.task_id,
+            organ_id=self.organ_id,
+            system_skill_md=skill_md,
+            instruction=ticket.instruction,
+            toolset_kind="research",
+            source_needed=ticket.source_needed,
+            expected_result=ticket.expected_result,
+            user_request=ticket.user_request,
+            context_pack=ticket.context_pack,
+            **({"force_read_only": True, "workspace_override": ticket.worktree.worktree_path if ticket.worktree else None}
+               if ticket.defer_merge_approval else {}),
+        )
+        return OrganResult(
+            task_id=ticket.task_id,
+            organ_id=self.organ_id,
+            success=out.success,
+            one_line_summary=out.one_line_summary,
+            detail_file_path=out.trace_file_path,
+            lamp=SignalLamp.YELLOW if out.success or out.needs_input else SignalLamp.RED,
+            used_edge_ids=list(ticket.used_edge_ids),
+            needs_input=out.needs_input,
+            artifact_paths=out.artifact_paths,
+            learning_outcome=out.learning_outcome,
+        )

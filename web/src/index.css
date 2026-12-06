@@ -1,0 +1,189 @@
+@import "tailwindcss";
+@import "@xyflow/react/dist/style.css";
+@import "streamdown/styles.css";
+@source "../node_modules/streamdown/dist/*.js";
+
+@theme inline {
+  --color-background: var(--bg-app);
+  --color-foreground: var(--fg-primary);
+  --color-muted: var(--bg-elevated);
+  --color-muted-foreground: var(--fg-muted);
+  --color-border: var(--border-subtle);
+  --color-sidebar: var(--bg-sidebar);
+  --color-primary: var(--accent-primary);
+  --color-primary-foreground: var(--accent-primary-fg);
+}
+
+:root {
+  --bg-app: oklch(0.985 0.003 85);
+  --bg-sidebar: oklch(0.966 0.004 85);
+  --bg-surface: oklch(1 0 0);
+  --bg-elevated: oklch(0.952 0.005 85);
+  --bg-hover: oklch(0.94 0.006 85);
+
+  --fg-primary: oklch(0.19 0.01 260);
+  --fg-secondary: oklch(0.44 0.012 260);
+  --fg-muted: oklch(0.58 0.01 260);
+
+  --border-subtle: oklch(0.91 0.005 85);
+  --border-strong: oklch(0.84 0.008 85);
+
+  --accent-neural: oklch(0.66 0.155 68);
+  --accent-neural-soft: oklch(0.95 0.04 75);
+  --accent-primary: oklch(0.23 0.012 260);
+  --accent-primary-fg: oklch(0.99 0 0);
+
+  --status-ok: oklch(0.58 0.15 152);
+  --status-warn: oklch(0.66 0.155 68);
+  --status-danger: oklch(0.57 0.2 26);
+  --status-danger-soft: oklch(0.96 0.025 25);
+}
+
+.dark {
+  --bg-app: oklch(0.145 0.006 265);
+  --bg-sidebar: oklch(0.125 0.006 265);
+  --bg-surface: oklch(0.175 0.007 265);
+  --bg-elevated: oklch(0.205 0.008 265);
+  --bg-hover: oklch(0.225 0.009 265);
+
+  --fg-primary: oklch(0.94 0.004 260);
+  --fg-secondary: oklch(0.71 0.008 260);
+  --fg-muted: oklch(0.53 0.01 260);
+
+  --border-subtle: oklch(0.235 0.008 265);
+  --border-strong: oklch(0.305 0.01 265);
+
+  --accent-neural: oklch(0.76 0.145 74);
+  --accent-neural-soft: oklch(0.24 0.038 74);
+  --accent-primary: oklch(0.93 0.004 260);
+  --accent-primary-fg: oklch(0.14 0.006 265);
+
+  --status-ok: oklch(0.69 0.15 154);
+  --status-warn: oklch(0.76 0.145 74);
+  --status-danger: oklch(0.65 0.19 25);
+  --status-danger-soft: oklch(0.22 0.045 25);
+}
+
+@layer base {
+  * {
+    box-sizing: border-box;
+    border-color: var(--border-subtle);
+  }
+
+  html,
+  body,
+  #root {
+    height: 100%;
+    margin: 0;
+    padding: 0;
+    background-color: var(--bg-app);
+    color: var(--fg-primary);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "PingFang SC",
+      "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+    -webkit-font-smoothing: antialiased;
+    -moz-osx-font-smoothing: grayscale;
+  }
+
+  code,
+  pre,
+  .font-mono {
+    font-family: "JetBrains Mono", "SF Mono", "Menlo", "Monaco", "Consolas",
+      monospace;
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+/* Custom subtle scrollbars */
+::-webkit-scrollbar {
+  width: 6px;
+  height: 6px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background: var(--border-strong);
+  border-radius: 9999px;
+}
+
+/* React Flow minimalist overrides */
+.react-flow__attribution {
+  display: none !important;
+}
+
+.react-flow__controls {
+  box-shadow: none !important;
+  border: 1px solid var(--border-subtle) !important;
+  border-radius: 0.625rem !important;
+  overflow: hidden;
+  background: var(--bg-surface) !important;
+}
+
+.react-flow__controls-button {
+  background: var(--bg-surface) !important;
+  border-bottom: 1px solid var(--border-subtle) !important;
+  fill: var(--fg-secondary) !important;
+  color: var(--fg-secondary) !important;
+}
+
+.react-flow__controls-button:hover {
+  background: var(--bg-hover) !important;
+  fill: var(--fg-primary) !important;
+}
+
+@keyframes synapseDash {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+
+.synapse-animated-dash {
+  stroke-dasharray: 6 6;
+  animation: synapseDash 1.1s linear infinite;
+}
+
+/* Text Shimmer + Breathing Synaptic Dot (Claude Code / Codex style) */
+@keyframes textShimmer {
+  0% {
+    background-position: 120% 0;
+  }
+  100% {
+    background-position: -120% 0;
+  }
+}
+
+@keyframes synapticBreathe {
+  0%,
+  100% {
+    transform: scale(0.88);
+    opacity: 0.55;
+    box-shadow: 0 0 0 0 transparent;
+  }
+  50% {
+    transform: scale(1.12);
+    opacity: 1;
+    box-shadow: 0 0 8px 1px color-mix(in oklch, var(--accent-neural) 45%, transparent);
+  }
+}
+
+.synaptic-dot-breathe {
+  animation: synapticBreathe 1.8s cubic-bezier(0.4, 0, 0.2, 1) infinite;
+}
+
+.text-shimmer {
+  background: linear-gradient(
+    90deg,
+    var(--fg-muted) 0%,
+    var(--fg-muted) 38%,
+    var(--fg-primary) 50%,
+    var(--fg-muted) 62%,
+    var(--fg-muted) 100%
+  );
+  background-size: 220% 100%;
+  -webkit-background-clip: text;
+  background-clip: text;
+  color: transparent;
+  animation: textShimmer 2.1s linear infinite;
+}

@@ -1,0 +1,1 @@
+"""Telemetry adapter namespace."""

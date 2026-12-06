@@ -1,0 +1,158 @@
+"""SQLite collaboration state with an atomically refreshed Markdown projection."""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import sqlite3
+import stat
+from dataclasses import asdict
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import RLock
+
+from human_agent.contracts import LimbPlan, LimbStatusRecord, utc_now_iso
+
+_COMPONENT = re.compile(r"[A-Za-z0-9_-]{1,96}")
+_MAX_NOTE_BYTES = 1024
+
+
+def _clean(value: str, limit: int = 240) -> str:
+    return " ".join("".join(ch for ch in value if ch.isprintable() or ch.isspace()).split())[:limit]
+
+
+def _cell(value: str) -> str:
+    return _clean(value).replace("|", "\\|").replace("<", "&lt;").replace(">", "&gt;")
+
+
+class SQLiteProprioceptionStore:
+    def __init__(self, conn: sqlite3.Connection, lock: RLock, workspace: Path) -> None:
+        self._conn = conn
+        self._lock = lock
+        self._root = workspace.resolve() / ".human-agent" / "collab"
+
+    def _directory(self, plan_id: str) -> Path:
+        if not _COMPONENT.fullmatch(plan_id):
+            raise ValueError("编排标识无效。")
+        chosen = self._root / plan_id
+        if chosen.resolve() != chosen:
+            raise ValueError("看板路径包含符号链接。")
+        return chosen
+
+    def init_plan_board(self, plan: LimbPlan) -> str:
+        folder = self._directory(plan.plan_id)
+        with self._lock:
+            folder.mkdir(mode=0o700, parents=True)
+            (folder / "notes").mkdir(mode=0o700)
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO limb_plans (plan_id, status, state_json, updated_at) VALUES (?, ?, ?, ?)",
+                    (plan.plan_id, "running", json.dumps(asdict(plan), ensure_ascii=False), utc_now_iso()),
+                )
+                for position, step in enumerate(plan.steps):
+                    record = LimbStatusRecord(plan.plan_id, step.step_id, step.organ_id, "pending",
+                                              scope_paths=list(step.scope_paths))
+                    self._conn.execute(
+                        "INSERT INTO limb_step_states VALUES (?, ?, ?, ?)",
+                        (plan.plan_id, step.step_id, position, json.dumps(asdict(record), ensure_ascii=False)),
+                    )
+            self._render(plan.plan_id)
+        return str(folder / "board.md")
+
+    def update_step_status(self, record: LimbStatusRecord) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    """INSERT INTO limb_step_states VALUES (?, ?, (
+                           SELECT COALESCE(MAX(position) + 1, 0) FROM limb_step_states WHERE plan_id = ?
+                       ), ?) ON CONFLICT (plan_id, step_id) DO UPDATE SET state_json = excluded.state_json""",
+                    (record.plan_id, record.step_id, record.plan_id, json.dumps(asdict(record), ensure_ascii=False)),
+                )
+            self._render(record.plan_id)
+
+    def get_plan_snapshot(self, plan_id: str) -> list[LimbStatusRecord]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT state_json FROM limb_step_states WHERE plan_id = ? ORDER BY position", (plan_id,),
+            ).fetchall()
+            return [LimbStatusRecord(**json.loads(row["state_json"])) for row in rows]
+
+    def append_note(self, plan_id: str, organ_id: str, note: str) -> None:
+        note = _clean(note)
+        if not note:
+            return
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "INSERT INTO limb_plan_notes (plan_id, organ_id, note) VALUES (?, ?, ?)",
+                    (plan_id, organ_id, note),
+                )
+            self._render(plan_id)
+
+    def note_path(self, plan_id: str, step_id: str) -> str:
+        if not _COMPONENT.fullmatch(step_id):
+            raise ValueError("步骤标识无效。")
+        path = self._directory(plan_id) / "notes" / f"{step_id}.txt"
+        if not path.exists():
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            os.close(fd)
+        return str(path)
+
+    def collect_note(self, plan_id: str, step_id: str) -> str:
+        path = self._directory(plan_id) / "notes" / f"{step_id}.txt"
+        try:
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            return ""
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return ""
+            return _clean(source.read(_MAX_NOTE_BYTES).decode("utf-8", "replace"))
+
+    def finish_plan(self, plan_id: str, status: str) -> None:
+        with self._lock:
+            with self._conn:
+                self._conn.execute(
+                    "UPDATE limb_plans SET status = ?, updated_at = ? WHERE plan_id = ?",
+                    (status, utc_now_iso(), plan_id),
+                )
+            self._render(plan_id)
+
+    def interrupt_unfinished(self) -> None:
+        with self._lock:
+            plan_ids = [row["plan_id"] for row in self._conn.execute(
+                "SELECT plan_id FROM limb_plans WHERE status IN ('running', 'waiting_approval')",
+            )]
+            for plan_id in plan_ids:
+                self._directory(plan_id).mkdir(mode=0o700, parents=True, exist_ok=True)
+                for record in self.get_plan_snapshot(plan_id):
+                    if record.status in {"running", "pending"}:
+                        record.status = "interrupted"
+                        record.detail = "服务重启后已中断"
+                        record.updated_at = utc_now_iso()
+                        self.update_step_status(record)
+                self.finish_plan(plan_id, "interrupted")
+
+    def _render(self, plan_id: str) -> None:
+        folder = self._directory(plan_id)
+        records = self.get_plan_snapshot(plan_id)
+        status = self._conn.execute("SELECT status FROM limb_plans WHERE plan_id = ?", (plan_id,)).fetchone()
+        notes = self._conn.execute(
+            "SELECT organ_id, note FROM limb_plan_notes WHERE plan_id = ? ORDER BY seq DESC LIMIT 12", (plan_id,),
+        )
+        lines = [f"# 协作状态 · {plan_id}", "", f"编排状态　{status['status']}", "",
+                 "| 步骤 | 专员 | 负责范围 | 状态 | 备忘 |", "| --- | --- | --- | --- | --- |"]
+        for record in records:
+            cells = (record.step_id, record.organ_id, "、".join(record.scope_paths), record.status,
+                     record.milestone_note or record.detail)
+            lines.append("| " + " | ".join(map(_cell, cells)) + " |")
+        lines.extend(f"- {_cell(row['organ_id'])} · {_cell(row['note'])}" for row in notes)
+        target = NamedTemporaryFile(mode="w", encoding="utf-8", dir=folder, delete=False)
+        try:
+            with target:
+                target.write("\n".join(lines) + "\n")
+            os.replace(target.name, folder / "board.md")
+        finally:
+            Path(target.name).unlink(missing_ok=True)

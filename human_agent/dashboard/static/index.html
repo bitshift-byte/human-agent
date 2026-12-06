@@ -1,0 +1,76 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Human Agent</title>
+  <link rel="icon" href="data:," />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <h1>Human Agent</h1>
+    <span id="connection-status" class="connection-status" role="status">正在连接</span>
+  </header>
+
+  <main class="layout">
+    <section class="card chat-card" aria-labelledby="chat-heading">
+      <header class="chat-heading">
+        <h2 id="chat-heading">对话</h2>
+        <a id="task-preview" href="#tasks" aria-live="polite" hidden></a>
+      </header>
+      <div id="spinal-banner" class="approval-list" hidden></div>
+      <div id="chat-messages" class="chat-messages" role="log" aria-label="对话记录" tabindex="0">
+        <div id="empty-chat">
+          <p>今天想做什么？</p>
+          <div class="suggestions">
+            <button type="button" data-prompt="扫描统计一下当前项目代码结构">查看项目结构</button>
+            <button type="button" data-prompt="帮我整理一下本周周报">整理本周周报</button>
+          </div>
+        </div>
+      </div>
+      <div id="reply-status" class="reply-status" role="status" hidden></div>
+
+      <form id="chat-form" class="chat-input-row">
+        <textarea id="chat-input" rows="2" aria-label="消息" placeholder="发消息给 Human Agent"></textarea>
+        <button type="submit" class="btn btn-primary">发送</button>
+      </form>
+    </section>
+
+    <aside class="activity-pane">
+      <section id="tasks" class="card task-panel" aria-labelledby="task-heading">
+        <h2 id="task-heading">专员任务</h2>
+        <p id="empty-tasks" class="muted">暂无任务</p>
+        <div id="task-board-list"></div>
+      </section>
+
+      <details id="diagnostics" class="card diagnostics">
+        <summary>运行详情</summary>
+        <div class="diagnostic-body">
+          <p id="provider-pill" class="muted"></p>
+          <div class="toolbar">
+            <button id="btn-dnd" class="btn" aria-pressed="false">免打扰</button>
+            <button id="btn-sleep" class="btn">整理记忆</button>
+            <button id="btn-patrol-ok" class="btn">模拟巡检</button>
+            <button id="btn-patrol-err" class="btn">模拟告警</button>
+          </div>
+          <p id="control-note" class="muted" role="status" hidden></p>
+          <div class="graph-heading">
+            <h3>神经元图谱</h3>
+            <span id="activation-stat" class="muted"></span>
+          </div>
+          <div class="canvas-wrap">
+            <canvas id="neural-canvas" role="img" aria-label="神经元图谱"></canvas>
+          </div>
+          <p id="node-inspector" class="muted">点击图中的节点查看详情。</p>
+          <div id="lit-notes-list" class="diagnostic-list"></div>
+          <h3>事件日志</h3>
+          <div id="event-stream-list" class="diagnostic-list"></div>
+        </div>
+      </details>
+    </aside>
+  </main>
+
+  <script src="/graph_app.js"></script>
+</body>
+</html>

@@ -1,0 +1,41 @@
+"""Spinal reflex middleware: holds risky tickets and resumes only upon human approval."""
+
+from __future__ import annotations
+
+from human_agent.contracts import OrganTicket, SafetyVerdict
+from human_agent.ports import SpinalPolicy
+
+from .rules import DefaultSpinalPolicy
+
+
+class SpinalGuard:
+    def __init__(self, policy: SpinalPolicy | None = None) -> None:
+        self._policy: SpinalPolicy = policy or DefaultSpinalPolicy()
+        self._held_tickets: dict[str, tuple[OrganTicket, SafetyVerdict]] = {}
+
+    def check_or_hold(self, ticket: OrganTicket, *, rule: str | None = None) -> SafetyVerdict:
+        verdict = self._policy.inspect(ticket)
+        if rule == "merge_worktree_changes":
+            verdict = SafetyVerdict(False, "批准后会把已验收的改动合并到工单的目标分支。", rule)
+        elif verdict.allowed and ticket.peer_capability is not None:
+            verdict = SafetyVerdict(False, "批准后会把下方工单发送给共享空间里的同伴。", "peer_consultation")
+        if not verdict.allowed:
+            self._held_tickets[ticket.task_id] = (ticket, verdict)
+        return verdict
+
+    def pop_held_ticket(self, task_id: str) -> tuple[OrganTicket, SafetyVerdict] | None:
+        return self._held_tickets.pop(task_id, None)
+
+    def list_held(self) -> list[dict[str, str]]:
+        return [
+            {
+                "task_id": tid,
+                "organ_id": ticket.organ_id,
+                "user_request": ticket.user_request,
+                "instruction": ticket.approval_instruction,
+                "reason": verdict.reason,
+                "matched_rule": verdict.matched_rule,
+                **({"session_id": ticket.session_id} if ticket.session_id else {}),
+            }
+            for tid, (ticket, verdict) in self._held_tickets.items()
+        ]

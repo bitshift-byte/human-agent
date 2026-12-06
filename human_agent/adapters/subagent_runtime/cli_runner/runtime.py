@@ -1,0 +1,525 @@
+"""Stream one isolated CLI turn and evaluate its results with Git and Docker."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import re
+import secrets
+import signal
+import socket
+import time
+from collections.abc import Awaitable, Callable, Collection
+from contextlib import asynccontextmanager, nullcontext, suppress
+from dataclasses import replace
+from pathlib import Path
+from typing import TextIO
+
+from human_agent.contracts import (
+    OrganTicket, SubAgentRunOutput, TaskContextPack, TaskTextFilter, WorktreeSpec,
+    display_command_summary, display_tool_path, visible_task_text,
+)
+from human_agent.ports import WorktreeError, WorktreeManagerPort
+
+from ..command_sandbox import CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command
+from .driver import SESSION_ID, CliDriver, CliInvocation, StreamEvent
+from .sandbox import NativeCliSandbox
+
+_KEY = re.compile(r"[A-Za-z0-9_-]{1,96}")
+_MAX_LOG_BYTES = 24 * 1024 * 1024
+_MAX_DRAFT_CHARS = 32_000
+_MERGE = "merge_worktree_changes"
+_TOOL_TITLES = {
+    "action": "使用工具", "command": "执行命令", "read": "读取文件", "search": "搜索内容",
+    "web": "读取网页", "write": "更新文件",
+}
+
+
+def _clean_line(text: str, limit: int = 280) -> str:
+    return " ".join("".join(ch for ch in text if ch.isprintable() or ch.isspace()).split())[:limit]
+
+
+def _open_log(path: Path) -> TextIO:
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    return os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace")
+
+
+def _display_detail(event: StreamEvent, cwd: Path) -> str:
+    if event.tool == "command" and isinstance(event.detail, str):
+        return display_command_summary(event.detail)
+    if event.tool not in {"read", "write"}:
+        return ""
+    targets = (event.detail,) if isinstance(event.detail, str) else event.detail
+    paths: list[str] = []
+    for target in targets:
+        if (path := display_tool_path(target, cwd)) and path not in paths:
+            if len("、".join([*paths, path])) > 120:
+                break
+            paths.append(path)
+    return "、".join(paths)
+
+
+def save_worktree_patch(
+    worktrees: WorktreeManagerPort, workspace: Path, logs_dir: Path, task_id: str,
+    spec: WorktreeSpec, base_ref: str, commit_sha: str,
+) -> str | None:
+    patch = worktrees.diff(spec, base_ref, head_ref=commit_sha)
+    patch_path = logs_dir / f"{task_id}_changes.patch"
+    with _open_log(patch_path) as stream:
+        stream.write(patch)
+    return patch_path.relative_to(workspace).as_posix() if patch_path.is_relative_to(workspace) else None
+
+
+async def _stop_group(process: asyncio.subprocess.Process) -> None:
+    try:
+        os.killpg(process.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        await asyncio.wait_for(process.wait(), timeout=0.5)
+    except TimeoutError:
+        pass
+    finally:
+        with suppress(ProcessLookupError):
+            os.killpg(process.pid, signal.SIGKILL)
+        async def discard(stream: asyncio.StreamReader | None) -> None:
+            if stream is not None:
+                while await stream.read(65536):
+                    pass
+
+        try:
+            async with asyncio.timeout(0.5):
+                await asyncio.gather(process.wait(), discard(process.stdout), discard(process.stderr))
+        except TimeoutError:
+            # asyncio exposes no public close for process-owned pipe transports.
+            process._transport.close()
+
+
+class CliSubAgentRuntime:
+    def __init__(
+        self, workspace: Path, logs_dir: Path, driver: CliDriver, worktrees: WorktreeManagerPort, *,
+        sandbox: NativeCliSandbox,
+        on_progress: Callable[[str, str, str], None] | None = None,
+        on_tool_action: Callable[..., Awaitable[bool]] | None = None,
+        on_artifacts: Callable[[str, list[str]], None] | None = None,
+        on_stream: Callable[[str, str, dict], None] | None = None,
+        verify: Callable[[WorkspaceFiles, str], tuple[str, CommandArtifact]] = execute_workspace_command,
+        protected_paths: Collection[Path] = (),
+        timeout: float = 600,
+    ) -> None:
+        self.workspace = workspace.resolve()
+        self.logs_dir = logs_dir.resolve()
+        self.driver = driver
+        self.worktrees = worktrees
+        self.sandbox = sandbox
+        self.on_progress = on_progress
+        self.on_tool_action = on_tool_action
+        self.on_artifacts = on_artifacts
+        self.on_stream = on_stream
+        self.verify = verify
+        self.protected_paths = tuple(protected_paths)
+        self.timeout = timeout
+        self._running: set[str] = set()
+
+    def availability(self) -> tuple[bool, str]:
+        if not self.sandbox.is_available():
+            return False, "本机 CLI 隔离不可用。请在支持 macOS sandbox-exec 的环境运行。"
+        return self.driver.is_available()
+
+    def _progress(self, ticket: OrganTicket, text: str) -> None:
+        if self.on_progress:
+            self.on_progress(ticket.task_id, ticket.organ_id, text)
+
+    def _stream_entry(self, ticket: OrganTicket, entry: dict) -> None:
+        if self.on_stream:
+            self.on_stream(ticket.task_id, ticket.organ_id, entry)
+
+    async def run_task(
+        self, *, task_id: str, organ_id: str, system_skill_md: str, instruction: str,
+        toolset_kind: str = "engineering", source_needed: str | None = None,
+        expected_result: str = "inspect", user_request: str = "",
+        workspace_override: str | None = None, force_read_only: bool = False,
+        context_pack: TaskContextPack | None = None,
+    ) -> SubAgentRunOutput:
+        ticket = OrganTicket(
+            task_id, organ_id, instruction, expected_result=expected_result,
+            user_request=user_request, source_needed=source_needed, read_only=force_read_only,
+            context_pack=context_pack,
+        )
+        return await self.run_ticket(ticket, system_skill_md)
+
+    async def run_ticket(self, ticket: OrganTicket, system_skill_md: str = "") -> SubAgentRunOutput:
+        start = time.monotonic()
+        result = SubAgentRunOutput(False, "", exit_code=-1)
+        available, reason = self.availability()
+        if not available:
+            result.one_line_summary = reason
+            return result
+        key = ticket.worktree_key or ticket.task_id
+        if not _KEY.fullmatch(ticket.task_id) or not _KEY.fullmatch(key) or key in self._running:
+            result.one_line_summary = "任务标识无效，或该工作树仍有执行中的任务。"
+            return result
+        if ticket.cli_session_id and not SESSION_ID.fullmatch(ticket.cli_session_id):
+            result.one_line_summary = "CLI 会话标识无效，无法继续该任务。"
+            return result
+        self._running.add(key)
+        try:
+            await self._run(ticket, system_skill_md, key, result)
+        except (OSError, ValueError, WorktreeError, WorkspaceBoundaryError) as exc:
+            result.one_line_summary = f"{self.driver.cli_name}执行未完成。{_clean_line(str(exc))}"
+        finally:
+            self._running.remove(key)
+            result.duration_ms = int((time.monotonic() - start) * 1000)
+        return result
+
+    async def _run(self, ticket: OrganTicket, skill: str, key: str, result: SubAgentRunOutput) -> None:
+        read_only = ticket.read_only or ticket.expected_result not in ("code_change", "file", "engineering")
+        spec = ticket.worktree
+        has_git = await asyncio.to_thread(self.worktrees.is_git_repo)
+        if not has_git and not read_only:
+            result.one_line_summary = "写任务需要 Git 仓库根目录。请指定已有提交的仓库，或先初始化并提交基线。"
+            return
+        if spec is None and has_git:
+            spec = await asyncio.to_thread(
+                self.worktrees.create_worktree, key, ticket.worktree_branch or f"ha/{key}/task",
+                ticket.worktree_base_ref, read_only,
+            )
+        result.worktree = spec
+        result.branch_name = spec.branch_name if spec else None
+        self.logs_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        state = self.logs_dir / ".cli-state" / self.driver.cli_name / key
+        state.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if not state.resolve().is_relative_to(self.logs_dir):
+            raise ValueError("任务会话目录无效。")
+        (state / "hook_denials.jsonl").unlink(missing_ok=True)
+        log_path = self.logs_dir / f"{ticket.task_id}_cli.jsonl"
+        snapshot = nullcontext(Path(spec.worktree_path)) if spec else WorkspaceFiles(
+            self.workspace, self.protected_paths,
+        ).snapshot()
+        try:
+            with snapshot as cwd, _open_log(log_path) as log:
+                result.trace_file_path = str(log_path)
+                await self._run_in_checkout(ticket, skill, spec, cwd, state, log, result, read_only)
+        finally:
+            if spec and spec.read_only and not ticket.defer_merge_approval and not result.needs_input:
+                await self._cleanup(spec)
+
+    async def _run_in_checkout(
+        self, ticket: OrganTicket, skill: str, spec: WorktreeSpec | None, cwd: Path,
+        state: Path, log: TextIO, result: SubAgentRunOutput, read_only: bool,
+    ) -> None:
+        invocation = CliInvocation(
+            cwd, state, self._prompt(ticket, skill, read_only), read_only, ticket.cli_session_id,
+            Path(ticket.collab_board_path).resolve() if ticket.collab_board_path else None,
+            notes_path=Path(ticket.notes_path) if ticket.notes_path else None,
+        )
+        async with self._launch(invocation, log) as (command, env):
+            finished, cli_failed, text = await self._stream(command, env, cwd, ticket, log, result)
+        if (state / "hook_denials.jsonl").exists():
+            self._progress(ticket, "已拦截高危工具操作")
+            result.one_line_summary = "脊髓规则已拦截高危工具操作。请调整工单后重试。"
+            return
+        if not finished or cli_failed or result.exit_code:
+            if not result.one_line_summary:
+                result.one_line_summary = f"{self.driver.cli_name}未完成本次工单。请检查模型网关、CLI 凭证和运行日志。"
+            return
+        if question := re.search(r"(?:^|\n)HA_NEEDS_INPUT:\s*([^\n]+)", text):
+            result.needs_input = True
+            result.one_line_summary = _clean_line(question.group(1)) or "请提供完成任务所需的材料。"
+            return
+        if spec and not read_only:
+            result.commit_sha, result.changed_files, diff_summary = await asyncio.to_thread(
+                self.worktrees.inspect_changes, spec, scope_paths=ticket.scope_paths,
+            )
+        else:
+            diff_summary = ""
+        if ticket.verify_command:
+            if self.on_tool_action and not await self.on_tool_action(
+                ticket.task_id, ticket.organ_id, ticket.verify_command,
+            ):
+                result.verification_passed = False
+                result.one_line_summary = "验收命令未获批准，任务改动已保留。"
+                return
+            self._progress(ticket, "正在隔离容器中执行验收")
+            verify_id = f"verify_{ticket.task_id}"
+            self._stream_entry(ticket, {
+                "kind": "tool_start", "id": verify_id, "tool": "verify",
+                "title": "隔离验收", "detail": display_command_summary(ticket.verify_command), "status": "running",
+            })
+            output, evidence = await asyncio.to_thread(
+                self._verify_snapshot, cwd, (result.commit_sha or spec.base_ref) if spec else None, ticket.verify_command,
+            )
+            self._log(log, "verification", output)
+            result.verification_exit_code = evidence["exit_code"]
+            result.verification_passed = evidence["executed"] and evidence["exit_code"] == 0
+            self._stream_entry(ticket, {
+                "kind": "tool_end", "id": verify_id, "tool": "verify",
+                "title": "隔离验收", "detail": f"退出码 {evidence['exit_code']}",
+                "status": "done" if result.verification_passed else "error",
+            })
+            result.verification_message = _clean_line(output, 320)
+            if not result.verification_passed:
+                message = _clean_line(output, 180) if not evidence["executed"] else f"验收未通过（退出码 {evidence['exit_code']}）。"
+                result.one_line_summary = message
+                return
+        if not spec or read_only:
+            result.success = result.verification_passed is True or bool(text)
+            result.one_line_summary = (
+                "验收通过（退出码 0）。" if result.verification_passed else
+                _clean_line(text) or "CLI 未返回检查结果。"
+            )
+        elif result.changed_files:
+            await self._complete_write(ticket, spec, diff_summary, result)
+        else:
+            result.one_line_summary = "未检测到可验收的文件变更。"
+
+    def _verify_snapshot(self, cwd: Path, commit: str | None, command: str) -> tuple[str, CommandArtifact]:
+        snapshot = self.worktrees.snapshot_commit(commit) if commit else nullcontext(cwd)
+        with snapshot as verified:
+            return self.verify(WorkspaceFiles(verified), command)
+
+    async def _complete_write(
+        self, ticket: OrganTicket, spec: WorktreeSpec, diff_summary: str, result: SubAgentRunOutput,
+    ) -> None:
+        result.one_line_summary = f"已修改 {len(result.changed_files)} 个文件。"
+        if ticket.defer_merge_approval:
+            result.success = True
+            return
+        result.commit_sha, result.changed_files, diff_summary = await asyncio.to_thread(
+            self.worktrees.summarize, spec, spec.target_commit, head_ref=result.commit_sha,
+        )
+        artifact = await asyncio.to_thread(
+            save_worktree_patch, self.worktrees, self.workspace, self.logs_dir, ticket.task_id, spec, spec.target_commit,
+            result.commit_sha,
+        )
+        if artifact:
+            result.artifact_paths.append(artifact)
+            if self.on_artifacts:
+                self.on_artifacts(ticket.task_id, result.artifact_paths)
+        test_status = f"退出码 {result.verification_exit_code}" if ticket.verify_command else "未指定验收命令"
+        summary = (
+            f"合并 {ticket.organ_id} 的改动\n分支 {spec.branch_name}\n提交 {result.commit_sha}\n"
+            f"文件 {'、'.join(result.changed_files)[:800]}\n{diff_summary}\n验收 {test_status}"
+        )
+        result.merge_approved = bool(self.on_tool_action and await self.on_tool_action(
+            ticket.task_id, ticket.organ_id, summary, rule=_MERGE,
+        ))
+        if not result.merge_approved:
+            result.success = False
+            result.one_line_summary = f"合并未获批准。改动保留在 {spec.branch_name}。"
+            return
+        result.success = await asyncio.to_thread(
+            self.worktrees.merge_to_main, spec.branch_name, f"Human Agent: {ticket.task_id}",
+            expected_commit=result.commit_sha, expected_target=(spec.target_ref, spec.target_commit),
+        )
+        if result.success:
+            result.one_line_summary = f"已合并 {len(result.changed_files)} 个文件的改动。"
+            await self._cleanup(spec)
+        else:
+            result.one_line_summary = f"目标分支或工作区有变动，合并未执行。改动保留在 {spec.branch_name}。"
+
+    async def _cleanup(self, spec: WorktreeSpec) -> None:
+        try:
+            await asyncio.to_thread(self.worktrees.cleanup_worktree, spec, delete_branch=True)
+        except (OSError, WorktreeError):
+            # Local inspection can keep a worktree busy. Its branch is still recoverable.
+            return
+
+    @asynccontextmanager
+    async def _launch(self, invocation: CliInvocation, log: TextIO):
+        env = self.driver.prepare(invocation)
+        build_service = getattr(self.driver, "build_service", None)
+        if build_service is None:
+            yield self.sandbox.build_launch(self.driver.build_command(invocation), invocation, self.driver.settings, env)
+            return
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
+            reservation.bind(("127.0.0.1", 0))
+            port = reservation.getsockname()[1]
+        invocation = replace(invocation, service_port=port)
+        env["OPENCODE_SERVER_PASSWORD"] = secrets.token_urlsafe(24)
+        command, service_env = self.sandbox.build_launch(build_service(port), invocation, self.driver.settings, env)
+        service = await asyncio.create_subprocess_exec(
+            *command, cwd=invocation.cwd, env=service_env, stdin=asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+        )
+        assert service.stdout is not None
+        reader = None
+        try:
+            async with asyncio.timeout(min(self.timeout, 20)):
+                while line := await service.stdout.readline():
+                    decoded = line.decode("utf-8", "replace").rstrip()
+                    self._log(log, "service", decoded)
+                    if decoded == f"server listening on http://127.0.0.1:{port}":
+                        break
+                else:
+                    raise ValueError("OpenCode 隔离服务无法启动。请检查运行日志。")
+
+            async def read_service() -> None:
+                while line := await service.stdout.readline():
+                    self._log(log, "service", line.decode("utf-8", "replace").rstrip())
+
+            reader = asyncio.create_task(read_service())
+            yield self.sandbox.build_launch(self.driver.build_command(invocation), invocation, self.driver.settings, env)
+        except TimeoutError as exc:
+            raise ValueError("OpenCode 隔离服务启动超时。") from exc
+        finally:
+            if reader is not None:
+                reader.cancel()
+                await asyncio.gather(reader, return_exceptions=True)
+            await _stop_group(service)
+
+    async def _stream(
+        self, args: list[str], env: dict[str, str], cwd: Path,
+        ticket: OrganTicket, log: TextIO, result: SubAgentRunOutput,
+    ) -> tuple[bool, bool, str]:
+        proc = await asyncio.create_subprocess_exec(
+            *args, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=2 * 1024 * 1024,
+        )
+        finished, failed, text, output_size = False, False, "", 0
+        active_tools: dict[tuple[bool, str], dict[str, str]] = {}
+        tool_seq = 0
+        text_filter = TaskTextFilter()
+        draft_length = 0
+        completed_text = ""
+
+        def reset_draft() -> None:
+            nonlocal draft_length
+            text_filter.reset()
+            if draft_length:
+                self._stream_entry(ticket, {"kind": "text_delta", "delta": "", "reset": True})
+                draft_length = 0
+
+        def emit_tool(event: StreamEvent) -> None:
+            nonlocal tool_seq
+            kind = event.tool if event.tool in _TOOL_TITLES else "action"
+            key = (event.tool_id is not None, event.tool_id or kind)
+            current = active_tools.pop(key, None) if event.tool_done else active_tools.get(key)
+            if current and not event.tool_done:
+                return
+            detail = _display_detail(event, cwd)
+            if current is None:
+                tool_seq += 1
+                current = {"id": f"{ticket.task_id}_cli_tool_{tool_seq}", "tool": kind,
+                           "title": _TOOL_TITLES[kind], "detail": detail}
+            elif detail:
+                current["detail"] = detail
+            if not event.tool_done:
+                active_tools[key] = current
+            status = "running" if not event.tool_done else "error" if event.tool_error else "done"
+            self._stream_entry(ticket, {
+                **current, "kind": "tool_end" if event.tool_done else "tool_start", "status": status,
+            })
+            title = current["title"]
+            progress = f"正在{title}" if status == "running" else f"{title}{'失败' if status == 'error' else '完成'}"
+            self._progress(ticket, progress + (f" · {current['detail']}" if current["detail"] else ""))
+
+        def handle(event: StreamEvent) -> None:
+            nonlocal finished, failed, text, draft_length, completed_text
+            finished |= event.finished
+            failed |= event.failed
+            if event.session_id and SESSION_ID.fullmatch(event.session_id):
+                result.cli_session_id = event.session_id
+            if event.text_reset:
+                reset_draft()
+            if event.text_delta:
+                delta = text_filter.feed(event.text_delta)[:_MAX_DRAFT_CHARS - draft_length]
+                if delta:
+                    self._stream_entry(ticket, {"kind": "text_delta", "delta": delta})
+                    draft_length += len(delta)
+            if event.text and not event.failed and (visible := visible_task_text(event.text)):
+                text = visible[:2000]
+                if visible != completed_text or not draft_length:
+                    draft = visible[:_MAX_DRAFT_CHARS]
+                    self._stream_entry(ticket, {"kind": "text_delta", "delta": draft, "reset": True})
+                    draft_length = len(draft)
+                completed_text = visible
+                text_filter.reset()
+            if event.tool:
+                result.steps_taken += 1
+                emit_tool(event)
+            elif event.progress:
+                result.steps_taken += 1
+                self._progress(ticket, event.progress)
+
+        async def drain(stream: asyncio.StreamReader, label: str) -> None:
+            nonlocal output_size
+            while raw := await stream.readline():
+                output_size += len(raw)
+                if output_size > _MAX_LOG_BYTES:
+                    raise ValueError("CLI 输出达到看门狗上限，已终止执行。")
+                line = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+                self._log(log, label, line)
+                if label != "stdout":
+                    continue
+                events = self.driver.parse_stream_line(line)
+                if isinstance(events, StreamEvent):
+                    handle(events)
+                elif events:
+                    for event in events:
+                        handle(event)
+
+        assert proc.stdout is not None and proc.stderr is not None
+        self._progress(ticket, f"已启动 {self.driver.cli_name} 隔离进程")
+        readers = [asyncio.create_task(drain(proc.stdout, "stdout")), asyncio.create_task(drain(proc.stderr, "stderr"))]
+        try:
+            async with asyncio.timeout(self.timeout):
+                await asyncio.gather(*readers)
+                await proc.wait()
+        except TimeoutError:
+            result.one_line_summary = "CLI 执行超时，已终止。可减少工单范围后重试。"
+        except ValueError as exc:
+            result.one_line_summary = _clean_line(str(exc))
+        finally:
+            for reader in readers:
+                reader.cancel()
+            await asyncio.gather(*readers, return_exceptions=True)
+            await _stop_group(proc)
+            result.exit_code = proc.returncode if proc.returncode is not None else -1
+            for tool in active_tools.values():
+                self._stream_entry(ticket, {**tool, "kind": "tool_end", "status": "error"})
+        if finished and not failed and not result.one_line_summary and result.exit_code == 0 and completed_text:
+            self._stream_entry(ticket, {"kind": "message", "text": completed_text})
+        else:
+            reset_draft()
+        return finished, failed or bool(result.one_line_summary), text
+
+    @staticmethod
+    def _log(log: TextIO, stream: str, line: str) -> None:
+        log.write(json.dumps({"stream": stream, "line": line}, ensure_ascii=False) + "\n")
+        log.flush()
+
+    @staticmethod
+    def _prompt(ticket: OrganTicket, skill: str, read_only: bool) -> str:
+        sections = [
+            "在当前目录的隔离工作树内完成工单。使用工具实际执行。Git 提交和合并由调度器处理，请直接编辑文件后结束。",
+            "禁止推送、切换分支、修改 Git 设置或向外部发送资料。",
+            "缺少必需材料时，最后一条回复以 HA_NEEDS_INPUT: 开头，紧接具体需要的材料。",
+            "只读检查。" if read_only else "仅修改工单需要的文件，结束时给出一句话结果。",
+            skill[:3000], f"工单\n{ticket.instruction}",
+        ]
+        if ticket.context_pack is not None and not ticket.cli_session_id:
+            rendered = ticket.context_pack.render(ticket.instruction)
+            if rendered:
+                sections.append(rendered)
+        if ticket.source_needed:
+            sections.append(f"需要核对的资料\n{ticket.source_needed}")
+        if ticket.scope_paths:
+            sections.append(f"负责范围\n{'、'.join(ticket.scope_paths)}")
+        if ticket.collab_board_path:
+            sections.append(f"协作看板（只读）\n{ticket.collab_board_path}")
+        if ticket.notes_path:
+            sections.append(f"可在此文件留下简短交接备忘\n{ticket.notes_path}")
+        for handoff in ticket.handoff_packets:
+            sections.append(
+                f"步骤 {handoff.from_step_id} 交接\n{handoff.one_line_summary[:260]}\n"
+                f"文件 {'、'.join(handoff.changed_files)[:500]}\n"
+                f"产物位置 {'、'.join(handoff.artifact_paths)[:440]}\n"
+                f"失败提示 {handoff.failure_summary[:260]}"
+            )
+        if any(packet.failure_summary for packet in ticket.handoff_packets):
+            sections.append("这是验收失败后的修复步骤。按失败提示修正此前的改动。")
+        if ticket.verify_command:
+            sections.append("验收命令由调度器放到隔离容器运行。请完成本步骤的工作后直接汇报。")
+        return "\n\n".join(section for section in sections if section)

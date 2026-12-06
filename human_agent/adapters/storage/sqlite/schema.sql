@@ -1,0 +1,148 @@
+CREATE TABLE IF NOT EXISTS neurons (
+    neuron_id TEXT PRIMARY KEY,
+    neuron_type TEXT NOT NULL,
+    title TEXT NOT NULL,
+    trigger_cues_json TEXT NOT NULL,
+    core_summary TEXT NOT NULL,
+    doc_path TEXT,
+    topic_key TEXT,
+    activation_count INTEGER NOT NULL DEFAULT 0,
+    last_activated_at TEXT,
+    embedding_blob BLOB,
+    retired_at TEXT
+);
+
+CREATE INDEX IF NOT EXISTS idx_neurons_topic_key ON neurons(topic_key);
+CREATE INDEX IF NOT EXISTS idx_neurons_habit_summary ON neurons(core_summary) WHERE neuron_type = 'habit';
+
+CREATE TABLE IF NOT EXISTS neuron_search_rows (
+    search_id INTEGER PRIMARY KEY,
+    neuron_id TEXT NOT NULL UNIQUE REFERENCES neurons(neuron_id)
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS neurons_fts USING fts5(
+    search_tokens,
+    single_cues,
+    cluster_tokens
+);
+
+CREATE TABLE IF NOT EXISTS neuron_dendrite_cues (
+    cue_length INTEGER NOT NULL,
+    cue TEXT NOT NULL,
+    neuron_id TEXT NOT NULL REFERENCES neurons(neuron_id),
+    PRIMARY KEY (cue_length, cue, neuron_id)
+) WITHOUT ROWID;
+
+CREATE INDEX IF NOT EXISTS idx_dendrite_cues_neuron ON neuron_dendrite_cues(neuron_id);
+
+CREATE TABLE IF NOT EXISTS sleep_checkpoint (
+    checkpoint_id INTEGER PRIMARY KEY CHECK (checkpoint_id = 1),
+    batch_key TEXT NOT NULL,
+    habit_ids_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS peer_outcomes (
+    peer_id TEXT NOT NULL,
+    observation_id TEXT NOT NULL,
+    capability TEXT NOT NULL,
+    observed_at TEXT NOT NULL,
+    verified INTEGER NOT NULL CHECK (verified IN (0, 1)),
+    PRIMARY KEY (peer_id, observation_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS synapses (
+    edge_id TEXT PRIMARY KEY,
+    from_id TEXT NOT NULL,
+    to_id TEXT NOT NULL,
+    weight REAL NOT NULL DEFAULT 0.55,
+    status TEXT NOT NULL DEFAULT 'trial',
+    success_streak INTEGER NOT NULL DEFAULT 0,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT,
+    last_fired_at TEXT,
+    last_decay_night TEXT,
+    FOREIGN KEY (from_id) REFERENCES neurons(neuron_id),
+    FOREIGN KEY (to_id) REFERENCES neurons(neuron_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_synapses_endpoints ON synapses(from_id, to_id);
+CREATE INDEX IF NOT EXISTS idx_synapses_to_id ON synapses(to_id);
+
+CREATE INDEX IF NOT EXISTS idx_synapses_live_from
+    ON synapses(from_id, weight DESC, edge_id)
+    WHERE status != 'expired' AND valid_until IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_synapses_live_to
+    ON synapses(to_id, weight DESC, edge_id)
+    WHERE status != 'expired' AND valid_until IS NULL;
+
+CREATE TABLE IF NOT EXISTS limb_plans (
+    plan_id TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS limb_step_states (
+    plan_id TEXT NOT NULL REFERENCES limb_plans(plan_id),
+    step_id TEXT NOT NULL,
+    position INTEGER NOT NULL,
+    state_json TEXT NOT NULL,
+    PRIMARY KEY (plan_id, step_id)
+);
+CREATE TABLE IF NOT EXISTS limb_plan_notes (
+    seq INTEGER PRIMARY KEY,
+    plan_id TEXT NOT NULL REFERENCES limb_plans(plan_id),
+    organ_id TEXT NOT NULL,
+    note TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_limb_plan_notes ON limb_plan_notes(plan_id, seq);
+
+CREATE TABLE IF NOT EXISTS organ_execution_records (
+    sequence INTEGER PRIMARY KEY,
+    record_id TEXT NOT NULL UNIQUE,
+    organ_id TEXT NOT NULL,
+    state_json TEXT NOT NULL,
+    processed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS ix_organ_execution_pending ON organ_execution_records(sequence) WHERE processed_at IS NULL;
+
+CREATE TABLE IF NOT EXISTS organ_profile_locks (
+    organ_id TEXT PRIMARY KEY,
+    locked INTEGER NOT NULL,
+    manual_tag TEXT,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS ix_organ_profile_preference ON organ_profile_locks(manual_tag, updated_at DESC) WHERE locked = 1;
+CREATE TABLE IF NOT EXISTS organ_preferences (
+    tag TEXT PRIMARY KEY,
+    organ_id TEXT NOT NULL,
+    edge_id TEXT NOT NULL
+);
+INSERT OR IGNORE INTO organ_preferences(tag, organ_id, edge_id)
+    SELECT locks.manual_tag, locks.organ_id, edge.edge_id
+    FROM organ_profile_locks AS locks
+    JOIN synapses AS edge ON edge.edge_id = 'cli_preferred:' || locks.manual_tag || ':' || locks.organ_id
+    WHERE locks.locked = 1 AND edge.status = 'active' AND edge.valid_until IS NULL
+    ORDER BY locks.updated_at DESC, locks.rowid DESC;
+
+CREATE TABLE IF NOT EXISTS organ_skill_revisions (
+    organ_id TEXT PRIMARY KEY,
+    digest TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS organ_outcome_stats (
+    organ_id TEXT NOT NULL,
+    tag TEXT NOT NULL,
+    successes INTEGER NOT NULL DEFAULT 0,
+    failures INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (organ_id, tag)
+);
+CREATE TABLE IF NOT EXISTS organ_combo_stats (
+    combo_id TEXT PRIMARY KEY,
+    streak INTEGER NOT NULL,
+    total_successes INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS organ_evolution_log (
+    seq INTEGER PRIMARY KEY,
+    message TEXT NOT NULL,
+    created_at TEXT NOT NULL
+);
