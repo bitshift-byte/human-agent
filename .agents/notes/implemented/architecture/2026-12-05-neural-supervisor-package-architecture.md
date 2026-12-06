@@ -31,23 +31,23 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 #### 设计目标
 
-- 《Human Agent 类脑设计图解 2.0》第 1–3 页要求总管按需使用简短上下文，换话题时熄灭旧话题的详细内容。上下文记忆规格补充了误分桶后主动回查、恢复原话题与跨话题引用。 [上下文记忆规格](../../../../docs/SPEC_大脑上下文记忆_话题目录与主动回查机制.md)
+- 《Human Agent 类脑设计图解 2.0》第 1–3 页要求总管按需使用简短上下文，切换话题时收起旧话题的细节，长资料由专员按路径读取。会话记忆规格定义误分桶后的回查与跨会话续聊。第 4–5 页的学习与审批要求仍由可核对的结果和程序门禁承担。 [本会话回查规格](../../../../docs/SPEC_大脑上下文记忆_话题目录与主动回查机制.md) · [跨会话回查规格](../../../../docs/SPEC_跨会话情景记忆与渐进式回查架构.md)
 
 #### 当前实现
 
-- `DesktopBuilder` 在本地路由时优先保留隐式追问的当前话题。首次组装和回查后重建都使用当前桶短窗、最近 5 个其他话题的一行目录，以及当前桶已有的回查笔记。每条目录摘要最多 40 字。每桶最多保留 3 条摘录，每条正文最多 600 字，同来源同标题更新后放入队尾。
-- 模型适配器校验 `recall_conversation` 的查找参数，主管先读本会话内存桶，再经 `ConversationStore` 查询持久化记录。多个关键词可以分布在同轮的用户正文和答复中，完整短语优先。SQLite 按会话索引缩小范围，只查已回复轮次。沿用原表和索引，关键词查询的成本随单会话历史增长。 [SQLite JSON 函数](https://www.sqlite.org/json1.html)
-- 回查命中后，续聊原话题时切回来源桶，跨话题引用时把摘录挂在当前桶。指定切回已知话题时，持久化记录中的命中摘录挂在恢复后的话题中。关键词未命中时仍恢复指定话题，并提示模型缺少指定细节。主管重新组装桌面后再决策，回复和工单都使用最终话题 ID。迟到的专员结果仍回到原工单的会话、话题和请求，回查按请求归并这些结果。
-- 每轮最多查两次，相同的话题 ID 和归一化关键词只查一次。未命中或存储读取失败会关闭本轮后续回查并要求确认缺失材料，主管只接受回复动作。`supervisor.log` 记录桌面的近期对话数、目录条数、挂载笔记数和回查结果。
+- `SupervisorBrain` 在组装 `DesktopSnapshot` 时经 `ConversationStore` 补入 `recent_sessions`。目录最多展示三个其他会话，每条标题和结论分别最多 24 字与 48 字。模型在独立新问题中忽略目录，纯问候时隐藏目录。本会话保留当前话题短窗和最多五个其他话题的摘要。
+- `recall_conversation` 默认先查本会话内存桶，再查本会话 SQLite，最后回查本工作区的其他会话。未指定话题时跳过已显示的短窗内容，持久化查询仍可检索长答复被截去的部分。`scope=session` 限制在本会话，`scope=workspace` 或明确指定其他会话时直接查指定范围。同会话可切回已知话题，其他会话的命中摘录挂在当前话题桶。迟到的专员结果仍归入原任务的会话、话题与请求。
+- SQLite 以 `workspace_turns.sequence` 关联 `workspace_turns_fts.rowid`。索引复用图谱检索的中文双字分词，覆盖用户词项、结论和产物路径。排序考虑完整短语、词元覆盖、任务产物、字段加权 BM25 和轮次时序。页码、日期和带符号的标识符按字面校验，当前输入明确给出的数字编号在工具参数省略时仍生效。索引接收已回复且处理完毕的实质轮次，持久化的专员结论可在聊天汇报前参与回查，纯寒暄、回查道歉和空工单回执被过滤。 [SQLite FTS5](https://www.sqlite.org/fts5.html)
+- 每轮最多回查两次，按范围、来源会话、话题和归一化关键词去重。冷启动的模糊追问可在关键词未命中时展示近期记录供核对。候选仅供当轮参考，命中的条目才持久化并支持接续派单。每个话题保留最多三条笔记，每条摘录最多 600 字，携带来源会话、时间和至多五个产物路径。同一来源会话的不同命中轮次可以同时挂载。
+- 当前话题的回查产物与近期任务产物共用 `TaskContextPack.recent_artifacts` 的五条路径上限。专员按工单权限读取文件，跨实例 `ASK_PEER` 的 `context_pack` 保持 `None`。回查未命中或存储异常时，请用户补充具体材料。用户明确要求查找时，可以放行检索专员的 `inspect` 工单。运行时对该工单移除写文件和命令工具。读取异常记日志并允许下一轮重试，`DESKTOP_ASSEMBLED` 事件记录回查结果。
 
 #### 旧数据与验证
 
-- 新笔记使用原有会话快照保存，旧快照缺少 `recalled_notes` 时恢复为空。旧消息按已有顺序归并，新消息附带记录时间与请求 ID。用实际 `data/brain.db` 的隔离副本验证，11 个节点、9 条突触、20 轮对话和 3 个会话的计数一致，`PRAGMA integrity_check` 返回 `ok`。
-- 回查单测覆盖误分后切回并重启、跨话题挂载和熄灭、短窗外的 SQLite 细节、会话隔离、迟到专员结果、失败重试、回查次数上限及旧快照。架构测试继续校验核心与基础设施的导入边界。 [回查测试](../../../../tests/test_context_recall.py) · [AST 门禁](../../../../tests/test_architecture_guardrails.py)
-- 2026-12-06 使用项目配置的 GLM，在独立临时工作区通过 `/api/chat` 验证。正常流程先由检索专员读取项目概览，再由内置代码专员生成 HTML 文件。实际产物接口返回完整文件。HTML 和小脑追问的近期对话分别为 3 条和 6 条，并沿用同一话题。让模型把 HTML 直接贴在聊天中的复验同样完成，后续小脑追问使用原话题的 5 条近期消息。
-- 强制路由器把 HTML 追问分进空桶后，模型实际调用 `recall_conversation`。`supervisor.log` 中近期对话从 0 恢复到 3 条。关闭服务并重新打开同一个 SQLite 库后，小脑追问沿用同一话题的 5 条近期消息，模型直接回答。
-- 另在 SQLite 中准备一条早期审批记录。真实 GLM 使用组合关键词查到记录，并挂载在培训提纲话题。重启后模型从挂载笔记答出标签。显式进入新话题后，桌面挂载笔记数归零。
-- 复核命令为 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`。按默认环境运行通过 165 项，跳过 13 项可选实测。启用一次性 Redis 7 和 Docker 后，全量 178 项通过，其中包含 24 个回查用例和两项 AST 门禁。
+- SQLite 打开会话库时建表并在事务中回填未索引的合格轮次。后续轮次和索引在同一事务中更新或回滚。回查笔记沿用原会话快照，缺少 `source_session_id` 或 `artifact_paths` 的旧笔记分别恢复为 `None` 和空列表。
+- 2026-12-06 使用 SQLite 只读连接备份实际 `data/brain.db`，在临时副本完成回填。33 轮对话原样保留，29 轮进入索引。第 1、15 轮是寒暄，第 32、33 轮是回查道歉和反问。三组查询 `优化`、`项目优化建议`、`优化任务` 均把第 30 轮报告 `data/logs/task_1f51ed3ebbb44bd5_report.md` 排在首位。重复打开副本后索引一致，`PRAGMA integrity_check` 返回 `ok`。
+- 同日使用项目配置的真实 GLM 通过独立工作区的 `/api/chat` 复验。检索专员生成 `data/logs/optimization_review.md`，新会话调用一次 `recall_conversation` 并答出全量扫描与列表去重两项优化。重启服务后，后续工单通过 `TaskContextPack` 带入原报告路径，专员轨迹记录 `read_file_slice` 实际读取报告和 `catalog.py`。第三个会话直接解释二分查找，事件中回查次数和挂载数均为 0。
+- 在实际端口打开工作台，观察报告生成的在途步骤并预览产物。续聊任务执行期间刷新，页面恢复了任务状态与报告读取步骤。拒绝测试审批后，刷新可见已拒绝和任务取消状态，目标文件未生成。浏览器控制台记录的错误数为 0。
+- 同会话历史复验覆盖 HTML 追问被误分到空桶后切回原话题，以及早期审批记录挂载到培训提纲话题后跨重启恢复。另有自动化用例覆盖范围隔离、事务重试、迟到结果、短窗外细节和只读查找。`env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v` 执行 222 项，默认环境跳过 13 项可选实测，启用一次性 Redis 7 和 Docker 后 222 项全部通过。 [回查测试](../../../../tests/test_context_recall.py) · [AST 门禁](../../../../tests/test_architecture_guardrails.py)
 
 ### 共享协作与排程
 
@@ -72,6 +72,8 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 ## Alternatives considered
 
+- **在新会话预载上一个会话的末轮**。可以直接接上省略主语的追问，每个独立新问题也会继承无关详情。近期目录把历史正文留到主动回查时装入。
+- **为每轮加载远程语义向量**。语义向量适合处理关键词改写，配置的网关当前缺少远程嵌入接口。已有 SQLite 索引可离线完成会话隔离、字面校验和存量回填，近似中文检索由双字切分补足。
 - **按层平铺单文件（如 `adapters/sqlite_graph.py`、`organs/search_eyes.py`） + 顶层集中存放 `skills/`**：初期文件数略少，但一旦单个驱动拆出 `schema.sql`、分词器或重试器，或专员附带专属工具与长篇 `SKILL.md`，文件会跨多个顶层目录散落，卸载或新增专员必须同时改动多处目录。
 - **引入图数据库和 Web 框架作为硬依赖**。图数据库提供丰富的图查询。现阶段只需要少量索引候选和局部邻接，单文件 SQLite 足以表达这些操作。`GraphStore` 保留独立替换存储的入口。
 - **沿用宿主 Shell 加命令词拦截**。这种做法容易访问宿主依赖。工作区同样运行应用，要把命令限制在快照和资源边界内，因此复用本机 Docker 引擎。内置镜像覆盖 Python 标准库，其他项目运行环境需要单独提供。
@@ -81,6 +83,7 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 ## Consequences
 
+- 会话库为每个合格轮次额外保存 FTS5 词项。目录和摘录保持固定上限，术语改写跨度较大时仍需要更具体的关键词或来源会话。
 - **收益**：核心微内核可在纯内存字典桩与假模型下毫秒级完成全链路单测；新增手脚只需往 `organs/` 放入一个新文件夹，更换数据库或模型驱动只需在 `adapters/` 下平级新建子文件夹并修改 `bootstrap/` 一处装配代码；自带零第三方依赖的实时网页脑图看板开箱即跑。
 - **代价**：子包数量比平铺脚本略多，新增跨层能力时需先在 `contracts/` 与 `ports/` 明确数据信封与协议签名，不能图省事跨层硬塞私有字段。
 
@@ -123,7 +126,7 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 ### 当前实现
 
-- **入口与责任边界**。`contracts/` 定义 `HabitContextItem` 与 `TaskContextPack`，挂载于 `OrganTicket.context_pack` 和 `LimbPlan.context_pack`，`ports/subagent_runtime.py` 的 `SubAgentRuntime.run_task` 接收可选 `context_pack`。`SupervisorBrain` 在 `DISPATCH_ORGAN` 与 `DISPATCH_PLAN` 入口由程序从 `DesktopSnapshot`、选中的 `applied_habit_ids`（含本轮刚录入的偏好）及同会话同话题任务记录中确定性组装背景包，零额外模型调用，渲染正文上限 1200 字。`CerebellumOrchestrator` 向子步骤透传 `plan.context_pack`。
+- **入口与责任边界**。`contracts/` 定义 `HabitContextItem` 与 `TaskContextPack`，挂载于 `OrganTicket.context_pack` 和 `LimbPlan.context_pack`，`ports/subagent_runtime.py` 的 `SubAgentRuntime.run_task` 接收可选 `context_pack`。`SupervisorBrain` 在 `DISPATCH_ORGAN` 与 `DISPATCH_PLAN` 入口从 `DesktopSnapshot`、选中的 `applied_habit_ids`、同话题任务记录和已挂载回查笔记组装背景包。组合后的产物路径最多五条，渲染正文上限 1200 字。`CerebellumOrchestrator` 向子步骤透传 `plan.context_pack`。
 - **隔离与权限边界**。跨实例 `ASK_PEER` 工单的 `context_pack` 恒为 `None`，发往共享空间的始终只有经人工审批的 `instruction`。`LangGraphSubAgentRuntime` 在非外援任务的首条用户消息追加只读参考背景段，并写入 `*_react_trace.json`；只读判定、原样命令提取与目标输出路径校验仍仅针对本轮 `user_request` 与工单结构化字段，不扫描历史摘录。`CliSubAgentRuntime` 仅在无 `cli_session_id` 的首次执行中拼入参考背景；携带 `cli_session_id` 续跑（补充材料或小脑验收回打）时跳过重复注入。
 
 ### 失败行为与旧数据迁移

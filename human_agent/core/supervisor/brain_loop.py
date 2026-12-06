@@ -36,7 +36,10 @@ from human_agent.contracts import (
     SynapseStatus,
     TaskContextPack,
     WorktreeSpec,
+    cjk_fts_tokens,
     conversation_keywords,
+    conversation_literal_patterns,
+    conversation_numbered_references,
     explicit_organ_preference,
     organ_task_tags,
     restore_legacy_plan_feedback,
@@ -52,6 +55,16 @@ from human_agent.ports import ConversationStore, GraphStore, LLMClient, OrganPlu
 from .desktop_builder import DesktopBuilder
 
 _CORRECTION = re.compile(r"^(?:刚才(?:那个|的结果)?[，, ]*)?(?:不对|搞错了|做错了|别这样)(?:$|[。！!，,：:\s])")
+_EXPLICIT_LOOKUP = re.compile(
+    r"^(?:那[，, ]*)?(?:(?:请|麻烦|帮我|你|能不能|能否|可以|能|再|先)[，, ]*)*"
+    r"(?:(?:去|在|到|从)[^。！？?，,；;\n]{0,24}?)?"
+    r"(?:找一下|查一下|搜一下|翻一下|找一找|查一查|搜一搜|翻一翻|看看[^。！？?，,；;\n]{0,24}(?:文件|日志))",
+)
+_AFTER_LOOKUP_ACTION = re.compile(
+    r"(?:然后|之后|接着|查到后|找到后|查完后|再|并|顺便)\s*(?:直接|马上|把[^。！？?；;\n]{0,32}?)?"
+    r"(?:修改|改掉|改代码|生成|运行|执行|更新|写入|写文件|删除|提交|部署)",
+)
+_RECENT_QUESTION = re.compile(r"(?:刚才|刚刚|上次|前面|之前)[^。！？?\n]{0,50}(?:记得|想起|忘了|是什么|是哪)")
 MAX_RECALL_STEPS = 2
 logger = logging.getLogger(__name__)
 
@@ -83,7 +96,7 @@ def _recall_excerpt(text: str, limit: int, query: str) -> str:
     folded = text.casefold()
     match = folded.find(query.casefold()) if query else -1
     if match < 0 and query:
-        terms = sorted(conversation_keywords(query), key=len, reverse=True)
+        terms = sorted(conversation_keywords(query), key=len, reverse=True) + cjk_fts_tokens(query)
         match = next((folded.index(term) for term in terms if term in folded), -1)
     if match >= limit // 2:
         start = max(0, min(match - limit // 3, len(text) - limit + 1))
@@ -92,8 +105,8 @@ def _recall_excerpt(text: str, limit: int, query: str) -> str:
     return text[:limit - 1] + "…"
 
 
-def _summarize_recall(turns: list[dict[str, str]], query: str) -> str:
-    budget = 600 // len(turns) - 1
+def _summarize_recall(turns: list[dict[str, Any]], query: str, limit: int = 600) -> str:
+    budget = limit // len(turns) - 1
     excerpts = []
     for turn in turns:
         user = turn["user_text"]
@@ -106,6 +119,32 @@ def _summarize_recall(turns: list[dict[str, str]], query: str) -> str:
         else:
             excerpts.append(_recall_excerpt(answer or user, budget, query))
     return "\n".join(excerpts)
+
+
+def _recall_artifacts(turns: list[dict[str, Any]]) -> list[str]:
+    return list(dict.fromkeys(path for turn in turns for path in turn.get("artifact_paths", [])))[:5]
+
+
+def _undisplayed_turns(
+    turns: list[dict[str, Any]], visible: list[dict[str, str]], query: str,
+) -> list[dict[str, Any]]:
+    by_request = {row["request_id"]: row for row in visible if "request_id" in row}
+    fields = ("user_text", "assistant_reply_summary")
+    legacy = {(row[fields[0]], row[fields[1]]) for row in visible if "request_id" not in row}
+    unseen = []
+    for turn in turns:
+        shown = by_request.get(turn.get("request_id"))
+        if shown is None:
+            if (turn[fields[0]], turn[fields[1]]) not in legacy:
+                unseen.append(turn)
+        elif query and (
+            any(turn[field].strip() not in shown[field] for field in fields)
+            or any(path not in shown[fields[0]] and path not in shown[fields[1]]
+                   for path in turn.get("artifact_paths", []))
+        ):
+            # A query can target content beyond the visible excerpt of this same request.
+            unseen.append(turn)
+    return unseen
 
 
 def _build_context_pack(
@@ -131,22 +170,17 @@ def _build_context_pack(
         habits.append(HabitContextItem(new_habit.title, new_habit.core_summary, new_habit.doc_path))
     habits = habits[:3]
 
-    artifacts: list[str] = []
+    paths = [path for note in reversed(desktop.recalled_notes) for path in note.artifact_paths]
     for item in tasks:
         if item.session_id != session_id:
             continue
         if desktop.topic_id and item.topic_id and item.topic_id != desktop.topic_id:
             continue
-        for path in item.artifact_paths:
-            if path and path not in artifacts:
-                artifacts.append(path)
-                if len(artifacts) >= 5:
-                    break
-        if len(artifacts) >= 5:
-            break
+        paths.extend(item.artifact_paths)
+    artifacts = list(dict.fromkeys(path for path in paths if path))[:5]
 
     digest_lines: list[str] = []
-    for note in desktop.recalled_notes[:2]:
+    for note in list(reversed(desktop.recalled_notes))[:2]:
         summary = " ".join(note.summary.split())[:150]
         if summary:
             digest_lines.append(f"回查[{note.label}]：{summary}")
@@ -621,20 +655,85 @@ class SupervisorBrain:
             {**desktop.to_dict(), **scope, "recall_outcome": recall_outcome},
         ))
 
+    async def _recall_workspace(
+        self, builder: DesktopBuilder, desktop: DesktopSnapshot, session_id: str | None,
+        request: RecallRequest, query: str, limit: int, *, allow_recent_hint: bool = False,
+    ) -> tuple[DesktopSnapshot, str, str]:
+        if self._conversations is None or session_id is None:
+            return desktop, "unavailable", "当前无法读取工作区的会话历史。"
+        used_recent_hint = False
+        try:
+            turns = await asyncio.to_thread(
+                self._conversations.search_workspace_turns, exclude_session_id=session_id,
+                target_session_id=request.session_id, query=query or None, limit=limit,
+            )
+            if not turns and allow_recent_hint and not await asyncio.to_thread(
+                self._conversations.search_session_turns, session_id, limit=1,
+            ):
+                turns = await asyncio.to_thread(
+                    self._conversations.search_workspace_turns, exclude_session_id=session_id, limit=min(2, limit),
+                )
+                used_recent_hint = bool(turns)
+        except Exception:
+            logger.exception("Failed to recall workspace history for session %s", session_id)
+            return desktop, "unavailable", "工作区历史暂时无法读取。"
+        if not turns:
+            return desktop, "miss", "已检索工作区的会话历史，未找到相关记录。请确认用户指的是哪项内容。"
+
+        by_session: dict[str, list[dict[str, Any]]] = {}
+        for turn in turns:
+            by_session.setdefault(turn["session_id"], []).append(turn)
+        # Write the best matches last so FIFO eviction leaves them mounted.
+        notes = []
+        for source_id, matches in reversed(list(by_session.items())[:3]):
+            first = matches[0]
+            title = first["session_title"] or source_id
+            label_prefix = f"跨会话[{first['sequence']} · "
+            label = f"{label_prefix}{title[:31 - len(label_prefix)]}]"
+            paths = _recall_artifacts(matches)
+            prefix = f"记录时间 {first['created_at']}\n"
+            suffix = "\n" + _recall_excerpt(f"关联产物 {'、'.join(paths)}", 120, "") if paths else ""
+            summary = _summarize_recall(matches, query, 600 - len(prefix) - len(suffix))
+            notes.append(RecalledContextItem(
+                None, label, prefix + summary + suffix, source_session_id=source_id, artifact_paths=paths,
+            ))
+        if used_recent_hint:
+            return (replace(desktop, recalled_notes=notes), "recent_hint",
+                    "关键词未命中。已附近期会话记录供核对；可用来源会话 ID 或更具体的关键词再次回查。")
+        for note in notes:
+            builder.pin_recalled_note(note)
+        return builder.refresh_topic(desktop), "pin_note", "已回查到其他会话的记录，相关摘录和文件路径已挂载。"
+
     async def _recall_context(
         self, builder: DesktopBuilder, desktop: DesktopSnapshot, request: RecallRequest, session_id: str | None,
     ) -> tuple[DesktopSnapshot, str, str]:
         query = (request.query or "").strip()
+        specified = conversation_numbered_references(query)
+        additional = [ref for ref in conversation_numbered_references(desktop.current_input) if ref not in specified]
+        if additional:
+            query = " ".join(filter(None, (query, *additional)))
+            request = replace(request, query=query)
+        limit = max(1, min(request.recent_n, 6))
+        other_session = request.session_id is not None and request.session_id != session_id
+        if request.scope == "session" and other_session:
+            return desktop, "miss", "本会话回查范围和指定的来源会话不一致。"
+        if request.scope == "workspace" or other_session:
+            return await self._recall_workspace(builder, desktop, session_id, request, query, limit)
+
         should_switch = request.mode == "switch_topic" or (request.mode == "auto" and not desktop.recent_turns)
         source, turns, label = builder.recall_local(request)
         searched_store = not turns and self._conversations is not None and session_id is not None
         store_failed = False
+        visible = builder.visible_recall_rows() if request.topic_id is None else []
+        already_visible = False
         if searched_store:
             try:
-                turns = await asyncio.to_thread(
+                found = await asyncio.to_thread(
                     self._conversations.search_session_turns, session_id, query=query or None,
-                    limit=max(1, min(request.recent_n, 6)),
+                    limit=limit + len(visible),
                 )
+                turns = _undisplayed_turns(found, visible, query)[:limit]
+                already_visible = bool(found and not turns)
             except Exception:
                 logger.exception("Failed to recall stored turns for session %s", session_id)
                 store_failed = True
@@ -644,7 +743,9 @@ class SupervisorBrain:
             return builder.refresh_topic(desktop), "switch_topic", "已找回原话题的近期对话。"
         if should_switch and request.topic_id and builder.switch_to_topic(request.topic_id):
             if turns:
-                builder.pin_recalled_note(RecalledContextItem(None, label, _summarize_recall(turns, query)))
+                builder.pin_recalled_note(RecalledContextItem(
+                    None, label, _summarize_recall(turns, query), artifact_paths=_recall_artifacts(turns),
+                ))
                 notice = "已切回指定话题，并附上会话持久化历史中符合关键词的摘录。"
             elif store_failed:
                 notice = "已切回指定话题。持久化历史暂时无法读取。"
@@ -654,38 +755,60 @@ class SupervisorBrain:
 
         if store_failed:
             return desktop, "unavailable", "本会话的话题未命中，持久化历史暂时无法读取。"
+        if already_visible:
+            return desktop, "already_visible", "匹配的记录已在本话题的近期对话中。"
+        if not turns and searched_store and request.scope == "auto" and request.topic_id is None and request.session_id is None:
+            allow_recent_hint = bool(
+                query and desktop.recent_sessions and not visible and not desktop.recalled_notes
+                and _RECENT_QUESTION.search(desktop.current_input) and not _EXPLICIT_LOOKUP.match(desktop.current_input)
+                and not conversation_literal_patterns(query) and not conversation_literal_patterns(desktop.current_input)
+            )
+            return await self._recall_workspace(
+                builder, desktop, session_id, request, query, limit, allow_recent_hint=allow_recent_hint,
+            )
         if not turns:
             location = "本会话的话题和持久化历史" if searched_store else "当前可查的话题"
             return desktop, "miss", f"已检索{location}，未找到相关记录。请确认用户指的是哪项内容。"
 
-        builder.pin_recalled_note(RecalledContextItem(source, label, _summarize_recall(turns, query)))
+        builder.pin_recalled_note(RecalledContextItem(
+            source, label, _summarize_recall(turns, query), artifact_paths=_recall_artifacts(turns),
+        ))
         return builder.refresh_topic(desktop), "pin_note", "已回查到记录，相关摘录在挂载的背景上下文中。"
 
     async def _decide_with_recall(
         self, builder: DesktopBuilder, desktop: DesktopSnapshot, session_id: str | None, scope: dict[str, str],
-    ) -> tuple[BrainDecision, DesktopSnapshot]:
+    ) -> tuple[BrainDecision, DesktopSnapshot, bool]:
         desktop = replace(desktop, **scope)
         decision = await self._llm.decide(desktop)
-        seen: set[tuple[str | None, str]] = set()
+        seen: set[tuple[str | None, str | None, str, str]] = set()
+        missing_context = False
         outcome = ""
         while decision.action == ActionType.RECALL_CONVERSATION and desktop.recall_available:
+            if outcome == "recent_hint":
+                desktop = builder.refresh_topic(desktop)
             request = decision.recall_request or RecallRequest()
-            key = (request.topic_id, (request.query or "").strip().casefold())
+            key = (request.topic_id, request.session_id, request.scope, (request.query or "").strip().casefold())
             if key in seen:
                 outcome, notice = "duplicate", "同一项历史已查过。"
             else:
                 seen.add(key)
                 desktop, outcome, notice = await self._recall_context(builder, desktop, request, session_id)
-            can_recall = outcome in {"switch_topic", "pin_note"} and len(seen) < MAX_RECALL_STEPS
+                missing_context = outcome in {"miss", "unavailable", "recent_hint"}
+            can_recall = outcome in {"switch_topic", "pin_note", "recent_hint"} and len(seen) < MAX_RECALL_STEPS
             desktop = replace(desktop, recall_available=can_recall, recall_notice=notice)
             self._emit_desktop(desktop, scope, outcome)
             decision = await self._llm.decide(desktop)
-        missing_context = outcome in {"miss", "unavailable"}
+        changes_habits = bool(decision.learned_habit or decision.forgotten_habit_id)
+        read_only_search = bool(
+            missing_context and decision.action == ActionType.DISPATCH_ORGAN and decision.expected_result == "inspect"
+            and decision.target_organ == "organ_search_eyes" and not changes_habits and not decision.verify_command
+            and _EXPLICIT_LOOKUP.match(desktop.current_input) and not _AFTER_LOOKUP_ACTION.search(desktop.current_input)
+        )
         if decision.action == ActionType.RECALL_CONVERSATION or (missing_context and (
-            decision.action != ActionType.REPLY_NOW or decision.learned_habit or decision.forgotten_habit_id
+            (decision.action != ActionType.REPLY_NOW and not read_only_search) or changes_habits
         )):
             decision = BrainDecision(ActionType.REPLY_NOW, "你指的是哪项内容？给我一个标题或关键词，我可以接着查。")
-        return decision, desktop
+        return decision, desktop, read_only_search
 
     async def _process_user_message(self, event: NeuralEvent) -> None:
         text = str(event.payload.get("text", "")).strip()
@@ -720,6 +843,13 @@ class SupervisorBrain:
             available_peers=self._peers.candidates(text) if self._peers else None,
             route=route,
         )
+        if self._conversations is not None and session_id:
+            try:
+                desktop.recent_sessions = await asyncio.to_thread(
+                    self._conversations.list_recent_session_summaries, exclude_session_id=session_id, limit=3,
+                )
+            except Exception:
+                logger.exception("Failed to read the workspace session directory for %s", session_id)
         if self._plan_organ:
             desktop.plan_organ_ids = sorted(self._plan_organ.cerebellum.organ_ids)
         desktop.active_combo_ids = [
@@ -782,7 +912,7 @@ class SupervisorBrain:
                 )
 
         # Step 3: Lightweight LLM decision
-        decision, desktop = await self._decide_with_recall(context.desktop, desktop, session_id, scope)
+        decision, desktop, read_only_search = await self._decide_with_recall(context.desktop, desktop, session_id, scope)
         used_edges = decision.used_edge_ids
         context.last_used_edges = list(used_edges)
         context.last_topic = desktop.topic_id
@@ -889,6 +1019,7 @@ class SupervisorBrain:
                 peer_id=decision.target_organ if peer_capability else None,
                 session_id=session_id,
                 request_id=reply_to,
+                read_only=read_only_search,
                 context_pack=context_pack,
             )
             self._dispatch_or_hold(organ, ticket, reply_text, saved_habit_summary, reply_to)

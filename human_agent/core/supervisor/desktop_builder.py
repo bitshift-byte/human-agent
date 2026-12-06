@@ -21,6 +21,7 @@ from human_agent.contracts import (
     TopicRouteDecision,
     TopicSummary,
     conversation_keywords,
+    is_substantive_exchange,
 )
 from human_agent.ports import OrganPlugin
 
@@ -42,6 +43,7 @@ _MATERIAL_FOLLOW_UP = re.compile(r"https?://|[\w./-]+\.[A-Za-z]{2,5}\b|^(?:在|�
 _MAX_TOPICS = 12
 _MAX_RECALLED_NOTES = 3
 _MAX_RECALLED_CHARS = 600
+_MAX_RECALLED_ARTIFACTS = 5
 
 
 def _one_line(text: str, limit: int) -> str:
@@ -64,13 +66,14 @@ def _recall_rows(history: deque[dict[str, str]]) -> list[dict[str, str]]:
             rows.append(row)
             if request_id:
                 by_request[request_id] = row
+                row["request_id"] = request_id
         legacy_row = None if request_id else row
         if is_user:
             row["user_text"] = content
         else:
             row["assistant_reply_summary"] = "\n".join(filter(None, (row["assistant_reply_summary"], content)))
         row["recorded_at"] = message.get("recorded_at", "")
-    return [row for row in rows if not _GREETING.fullmatch(row["user_text"])]
+    return [row for row in rows if is_substantive_exchange(row["user_text"], row["assistant_reply_summary"])]
 
 
 class DesktopBuilder:
@@ -127,7 +130,8 @@ class DesktopBuilder:
             if key in self._topics:
                 self._recalled_notes[key] = deque((
                     replace(RecalledContextItem(**item), source_topic_id=_norm(item["source_topic_id"]),
-                            summary=item["summary"][:_MAX_RECALLED_CHARS])
+                            summary=item["summary"][:_MAX_RECALLED_CHARS],
+                            artifact_paths=item.get("artifact_paths", [])[:_MAX_RECALLED_ARTIFACTS])
                     for item in items[-_MAX_RECALLED_NOTES:]
                 ), maxlen=_MAX_RECALLED_NOTES)
 
@@ -160,9 +164,14 @@ class DesktopBuilder:
             return
         self._touch_topic(key)
         notes = self._recalled_notes.setdefault(key, deque(maxlen=_MAX_RECALLED_NOTES))
-        item = replace(item, label=_one_line(item.label, 32), summary=item.summary[:_MAX_RECALLED_CHARS])
+        item = replace(
+            item, label=_one_line(item.label, 32), summary=item.summary[:_MAX_RECALLED_CHARS],
+            artifact_paths=list(dict.fromkeys(item.artifact_paths))[:_MAX_RECALLED_ARTIFACTS],
+        )
         for previous in notes:
-            if (previous.source_topic_id, previous.label) == (item.source_topic_id, item.label):
+            if (previous.source_session_id, previous.source_topic_id, previous.label) == (
+                item.source_session_id, item.source_topic_id, item.label,
+            ):
                 notes.remove(previous)
                 break
         notes.append(item)
@@ -190,7 +199,11 @@ class DesktopBuilder:
         query = (request.query or "").strip().casefold()
         terms = conversation_keywords(query)
         label = "会话近期记录"
-        buckets = {tid: _recall_rows(history) for tid, history in reversed(self._topics.items())}
+        # The active bucket is the same bounded window already on the desktop.
+        buckets = {
+            tid: _recall_rows(history) for tid, history in reversed(self._topics.items())
+            if request.topic_id is not None or tid != self._topic
+        }
         ordered = sorted(
             ((tid, row) for tid, rows in buckets.items() for row in reversed(rows)),
             key=lambda item: item[1]["recorded_at"], reverse=True,
@@ -231,6 +244,10 @@ class DesktopBuilder:
         return source, [
             {key: row[key] for key in ("user_text", "assistant_reply_summary")} for _, row in selected
         ], _one_line(label, 32)
+
+    def visible_recall_rows(self) -> list[dict[str, str]]:
+        """Identify displayed turns so the durable lookup can avoid pinning them again."""
+        return _recall_rows(self._topics.get(self._topic, deque()))
 
     def list_topic_summaries(self) -> list[TopicSummary]:
         summaries: list[TopicSummary] = []

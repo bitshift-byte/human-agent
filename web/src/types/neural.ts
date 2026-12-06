@@ -137,8 +137,17 @@ export interface DesktopSnapshot {
   current_goal?: string;
   recalled_notes?: Array<{
     source_topic_id?: string | null;
+    source_session_id?: string | null;
     label: string;
     summary: string;
+    artifact_paths?: string[];
+  }>;
+  recent_sessions?: Array<{
+    session_id: string;
+    title: string;
+    updated_at: string;
+    last_summary: string;
+    artifact_paths?: string[];
   }>;
   other_topics?: Array<{
     topic_id: string;

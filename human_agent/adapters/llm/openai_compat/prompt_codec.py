@@ -13,7 +13,7 @@ from human_agent.contracts import (
     ActivatedNode, ActionType, BrainDecision, DesktopSnapshot, LearnedHabitSpec, NeuronType,
     LimbStepSpec, validate_limb_steps,
     PEER_CAPABILITY_LABELS, PeerCandidate, PeerCapability, RecallRequest, TopicRelation, TopicRouteDecision, TopicSummary,
-    explicit_habit_rule, is_forget_request, is_remember_request,
+    explicit_habit_rule, is_forget_request, is_remember_request, missing_history_prefix,
 )
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -98,7 +98,11 @@ class RecallArgs(BaseModel):
     recent_n: int = Field(default=3, ge=1, le=6, description="时间回查或检索返回的最大轮数")
     mode: Literal["auto", "switch_topic", "pin_note"] = Field(
         default="auto", description="追问原话题或改成图解时用 switch_topic 或 auto。"
-                                    "用户在已展开的独立话题中引用历史时才用 pin_note。",
+                                    "引用其他会话或在当前话题引用旧资料时用 pin_note。",
+    )
+    session_id: NonBlank | None = Field(default=None, description="指定来源会话时填写近期其他会话目录中的 session_id")
+    scope: Literal["auto", "session", "workspace"] = Field(
+        default="auto", description="auto 先查本会话再查其他会话，session 仅查本会话，workspace 直接查其他会话。",
     )
 
 
@@ -203,7 +207,7 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
             "function": {
                 "name": "recall_conversation",
                 "description": "用户追问‘刚才/上面/这个/详细一点/画图讲解’或引用历史，而当前内容缺少对应背景时，"
-                               "立即单独调用本工具回查本会话的话题或记录。先查档再答复。",
+                               "单独调用此工具，从本会话或工作区其他会话调取记录。先查档再答复。",
                 "parameters": RecallArgs.model_json_schema(),
             },
         })
@@ -313,24 +317,37 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
     if desktop.recall_available and not greeting:
         system += (
             "\n用户指代历史、要求继续讲解或把上文改成图，而近期对话和已挂载背景缺少对应内容时，"
-            "先单独调用 recall_conversation。优先用目录里的话题 ID，也可用关键词，"
-            "指代不明时查本会话最近记录。不要在未调用工具前直接回复‘没有看到之前的对话’。"
+            "先单独调用 recall_conversation。可以用话题 ID、会话 ID 或简短关键词，"
+            "默认先查本会话，再查工作区其他会话。用户追问旧事时，收到摘录再答复。"
             "如果近期对话为空，而且用户只是追问原话题或改用图解等表达方式，回查时用 switch_topic 或省略 mode，"
-            "把本轮接回原话题。只有用户在一个独立进行的话题里引用历史时才用 pin_note。"
+            "把本轮接回本会话的原话题。引用其他会话只挂载摘录。目录正文仅作查找线索。"
             "近期对话或挂载笔记已提供足够的主题和细节时，即使用了‘刚才’或‘再展开’，也直接接续。"
-            "回查工具只读对话；确需打开已知产物文件时使用工作区专员，把路径和必要背景写进工单。"
+            "用户要求详细分析已交付的报告或执行其中一项时，用对应专员读取关联文件或开展任务，把路径和目标写进工单。"
         )
     if desktop.recall_notice:
         system += f"\n\n【本轮回查结果】\n{desktop.recall_notice}"
         if not desktop.recall_available:
-            system += "请根据已有信息完成本轮答复。仍缺少关键材料时，请用户指出具体话题或关键词。"
+            system += ("请根据已有信息处理本轮请求。用户明确要求去工作区找线索时可以派检索专员做只读检查。"
+                       "仍缺少关键材料时，请用户指出具体话题或关键词。")
     history_sections = []
     if desktop.recalled_notes and not greeting:
-        notes = [{"标题": item.label, "摘要": item.summary} for item in desktop.recalled_notes]
+        notes = [
+            {"标题": item.label, "摘要": item.summary, **({"关联文件": item.artifact_paths} if item.artifact_paths else {})}
+            for item in desktop.recalled_notes
+        ]
         history_sections.append("【已回查挂载的背景上下文】\n" + json.dumps(notes, ensure_ascii=False))
     if desktop.other_topics and not greeting:
         directory = "\n".join(f"{item.topic_id} | {item.topic} | {item.last_assistant}" for item in desktop.other_topics)
         history_sections.append("【本会话其他近期话题目录（如需细节请调用 recall_conversation）】\n" + directory)
+    if desktop.recent_sessions and not greeting:
+        sessions = desktop.recent_sessions[:3]
+        preview_budget = 147 // len(sessions)
+        directory = "\n".join(
+            f"{item.session_id} | {item.title[:24]} | {item.updated_at[:16]} | "
+            f"{item.last_summary[:min(48, preview_budget - len(item.title[:24]))]}"
+            for item in sessions
+        )
+        history_sections.append("【工作区近期其他会话目录】\n仅在追问历史时用来定位，独立新问题请忽略。\n" + directory)
     user_payload: dict[str, Any] = {
         "recent_turns": [] if greeting else desktop.recent_turns,
         "current_input": desktop.current_input,
@@ -356,15 +373,6 @@ _PEER_RECEIPT = re.compile(r"^(?:好的[，,。！!\s]*)?(?:我)?已(?:经)?(?:�
 _RECEIPT = re.compile(
     r"^(?:好的[，,。！!\s]*)?(?:我)?(?:已(?:经)?(?:向[^\n。]{1,40}派单|派单|记住|提交工单)|"
     r"(?:工单|任务)已(?:提交|派发|挂起)|I(?:'ve| have) (?:dispatched|queued|saved|remembered)\b)",
-    re.IGNORECASE,
-)
-_HISTORY_MISSING = re.compile(
-    r"^(?:很?抱歉[，,。\s]*)?(?:我(?:这边|这里|目前|现在)?[，,\s]*)?(?:当前|目前|现在|好像|似乎)?"
-    r"(?:没(?:有)?(?:看到|找到|收到)|(?:看|找)不到|无法(?:查看|看到|访问)|不记得)"
-    r"[^。！？\n]{0,24}(?:之前|刚才|刚刚|前面|上面|历史|上一[轮条次]|先前|上文)"
-    r"[^。！？\n]{0,24}(?:对话|内容|话题|上下文|记录|消息)|"
-    r"^(?:sorry[, ]+)?i (?:can't|cannot|don't) (?:see|access|remember) (?:the |our |your )?"
-    r"(?:previous|earlier|prior) (?:conversation|context|messages?)",
     re.IGNORECASE,
 )
 _VERBATIM_OUTPUT = re.compile(r"^(?:请|麻烦|帮我)?\s*(?:原样|逐字)(?:输出|复述|回复|返回)")
@@ -421,10 +429,10 @@ def parse_response(message: ChatCompletionMessage, desktop: DesktopSnapshot) -> 
         content = message.content or getattr(message, "refusal", None)
         if not isinstance(content, str) or not content.strip():
             raise ValueError("模型未返回文本或工具调用")
-        missing_history = _HISTORY_MISSING.match(content.strip())
+        missing_history = missing_history_prefix(content)
         request = desktop.current_input.strip()
         if desktop.recall_available and not desktop.recall_notice and missing_history and not _GREETING.fullmatch(request):
-            is_literal = _VERBATIM_OUTPUT.match(request) and missing_history.group().casefold() in request.casefold()
+            is_literal = _VERBATIM_OUTPUT.match(request) and missing_history.casefold() in request.casefold()
             if not is_literal and not _INLINE_TRANSLATION.match(request):
                 return BrainDecision(ActionType.RECALL_CONVERSATION, "", recall_request=RecallRequest())
         _check_text_receipt(content, desktop)

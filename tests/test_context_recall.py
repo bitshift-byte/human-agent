@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
+from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
@@ -14,8 +16,8 @@ from openai.types.chat import ChatCompletionMessage
 from human_agent.adapters.llm.openai_compat.prompt_codec import build_messages, build_tools, parse_response
 from human_agent.adapters.storage.sqlite import SQLiteGraphStore
 from human_agent.contracts import (
-    ActionType, ActivatedNode, BrainDecision, ChatReply, ChatTurn, DesktopSnapshot, EventKind,
-    NeuralEvent, Neuron, NeuronType, OrganResult, RecallRequest, RecalledContextItem, SignalLamp,
+    ActionType, ActivatedNode, ActiveTaskItem, BrainDecision, ChatReply, ChatTurn, DesktopSnapshot, EventKind,
+    NeuralEvent, Neuron, NeuronType, OrganResult, RecallRequest, RecalledContextItem, SessionSummary, SignalLamp,
     TopicRouteDecision,
 )
 from human_agent.core.bus import NerveBus
@@ -46,6 +48,22 @@ def completion(*calls: tuple[str, dict], text: str | None = None) -> ChatComplet
             "id": f"call_{i}", "type": "function", "function": {"name": name, "arguments": json.dumps(args)},
         } for i, (name, args) in enumerate(calls)],
     })
+
+
+class RecallContractTests(unittest.TestCase):
+    def test_session_directory_and_recall_source_are_serialized(self):
+        from human_agent.contracts import cjk_fts_tokens
+
+        snapshot = build(DesktopBuilder(), "继续")
+        snapshot.recent_sessions = [SessionSummary("old", "优化检查", "2026-12-06T08:00:00Z", "检查完成")]
+        snapshot.recalled_notes = [RecalledContextItem(None, "优化检查", "结论", source_session_id="old",
+                                                       artifact_paths=["data/logs/report.md"])]
+        payload = snapshot.to_dict()
+        self.assertEqual(payload["recent_sessions"][0]["session_id"], "old")
+        self.assertEqual(payload["recalled_notes"][0]["source_session_id"], "old")
+        self.assertEqual(payload["recalled_notes"][0]["artifact_paths"], ["data/logs/report.md"])
+        self.assertEqual((RecallRequest().session_id, RecallRequest().scope), (None, "auto"))
+        self.assertEqual(cjk_fts_tokens("项目优化 V19"), ["项目", "目优", "优化", "v19"])
 
 
 class DesktopRecallTests(unittest.TestCase):
@@ -94,6 +112,7 @@ class DesktopRecallTests(unittest.TestCase):
         builder.append_turn("assistant", "第二份在附件里")
         builder.append_turn("user", "第一份还有什么内容", topic_id=a)
         builder.append_turn("assistant", "第一份另有保险条款", topic_id=a)
+        build(builder, "换个话题，进入新的检查")
 
         source, recent, _ = builder.recall_local(RecallRequest(recent_n=2))
         self.assertIsNone(source)
@@ -113,6 +132,7 @@ class DesktopRecallTests(unittest.TestCase):
         builder.append_turn("user", "你好！", request_id="greeting")
         builder.append_turn("assistant", "你好", request_id="greeting")
         builder.append_turn("assistant", OVERVIEW, topic_id=topic, request_id="work")
+        build(builder, "换个话题，检查依赖")
 
         source, rows, _ = builder.recall_local(RecallRequest(query="小脑"))
         self.assertEqual(source, topic)
@@ -124,6 +144,35 @@ class DesktopRecallTests(unittest.TestCase):
         build(builder, "请定位条款")
         builder.append_turn("assistant", "补充条款写在第20页。")
         self.assertEqual(builder.recall_local(RecallRequest(query="第2页"))[:2], (None, []))
+
+    def test_unnamed_recall_excludes_visible_window_but_named_lookup_can_see_it(self):
+        builder = DesktopBuilder()
+        topic = build(builder, "定位审计记录").topic_id
+        builder.append_turn("user", "审计记录在哪里", request_id="audit")
+        builder.append_turn("assistant", "审计编号是 AUD-7。", request_id="audit")
+        self.assertEqual(builder.recall_local(RecallRequest(query="AUD-7"))[:2], (None, []))
+        source, rows, _ = builder.recall_local(RecallRequest(topic_id=topic, query="AUD-7"))
+        self.assertEqual(source, topic)
+        self.assertIn("AUD-7", rows[0]["assistant_reply_summary"])
+
+    def test_pins_distinguish_sessions_and_restore_artifacts_and_legacy_defaults(self):
+        builder = DesktopBuilder()
+        topic = build(builder, "跟进报告").topic_id
+        builder.pin_recalled_note(RecalledContextItem(None, "旧笔记", "旧结论"))
+        for source in ("older", "old"):
+            builder.pin_recalled_note(RecalledContextItem(
+                None, "同名会话", "检查完成", source_session_id=source,
+                artifact_paths=[f"artifacts/{source}-{n}.md" for n in range(6)],
+            ))
+        state = builder.export_state()
+        old_pin = state["recalled_notes"][topic][0]
+        old_pin.pop("source_session_id")
+        old_pin.pop("artifact_paths")
+        restored = DesktopBuilder()
+        restored.restore_state(state)
+        pins = build(restored, "继续").recalled_notes
+        self.assertEqual([note.source_session_id for note in pins], [None, "older", "old"])
+        self.assertEqual([len(note.artifact_paths) for note in pins], [0, 5, 5])
 
     def test_pins_are_bounded_deduplicated_and_cleared_on_eviction(self):
         builder = DesktopBuilder()
@@ -168,11 +217,31 @@ class RecallToolTests(unittest.TestCase):
         self.assertEqual(decision.reply_text, "")
         self.assertEqual(decision.recall_request, RecallRequest("overview", "小脑", 6, "pin_note"))
         for args in ({"query": "  "}, {"recent_n": 0}, {"recent_n": 7}, {"recent_n": "3"},
-                     {"mode": "write"}, {"session_id": "other"}):
+                     {"mode": "write"}, {"session_id": " "}, {"scope": "global"}):
             with self.subTest(args=args), self.assertRaisesRegex(ValueError, "recall_conversation"):
                 parse_response(completion(("recall_conversation", args)), self.desktop)
         with self.assertRaisesRegex(ValueError, "recall_conversation"):
             parse_response(completion(("recall_conversation", {}), ("dispatch_organ", {})), self.desktop)
+
+    def test_cross_session_tool_args_and_prompt_expose_provenance_on_demand(self):
+        decision = parse_response(completion(("recall_conversation", {
+            "session_id": " other ", "scope": "workspace", "query": "优化",
+        })), self.desktop)
+        self.assertEqual(decision.recall_request, RecallRequest(query="优化", session_id="other", scope="workspace"))
+        path = "data/logs/task_1f51ed3ebbb44bd5_report.md"
+        self.desktop.recent_sessions = [SessionSummary("other", "检查项目", "2026-12-06T08:00:00Z", "完成检查", [path])]
+        prompt = "\n".join(message["content"] for message in build_messages(self.desktop))
+        self.assertIn("【工作区近期其他会话目录】", prompt)
+        self.assertIn("独立新问题请忽略", prompt)
+        self.assertIn("other | 检查项目", prompt)
+        self.assertNotIn(path, prompt)
+        self.desktop.recalled_notes = [RecalledContextItem(None, "检查项目", "首项结论", artifact_paths=[path])]
+        prompt = "\n".join(message["content"] for message in build_messages(self.desktop))
+        self.assertIn(f'"关联文件": ["{path}"]', prompt)
+        self.desktop.current_input = "你好！"
+        prompt = "\n".join(message["content"] for message in build_messages(self.desktop))
+        self.assertNotIn("近期其他会话目录", prompt)
+        self.assertNotIn(path, prompt)
 
     def test_missing_history_claim_triggers_lookup_before_becoming_a_reply(self):
         for text in ("我没有看到你之前想了解的内容。", "抱歉，我好像没看到刚才那段对话。"):
@@ -229,6 +298,19 @@ class OverviewSpecialist:
         return OrganResult(ticket.task_id, self.organ_id, True, OVERVIEW)
 
 
+class SearchSpecialist(OverviewSpecialist):
+    organ_id = "organ_search_eyes"
+
+    def __init__(self):
+        self.tickets = []
+        self.finished = asyncio.Event()
+
+    async def execute(self, ticket):
+        self.tickets.append(ticket)
+        self.finished.set()
+        return await super().execute(ticket)
+
+
 class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         folder = tempfile.TemporaryDirectory()
@@ -262,12 +344,16 @@ class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
         return [event.payload["text"] for event in self.events
                 if event.kind == EventKind.BRAIN_REPLY and event.payload.get("reply_to") == request_id]
 
-    def saved_turn(self, session, request, user, answer):
+    def saved_turn(self, session, request, user, answer, *, artifacts=()):
         self.history.create_session(session)
         turn, _ = self.history.add_turn(ChatTurn(session, request, user))
         turn.status = "replied"
         turn.replies = [ChatReply(request, answer, turn.created_at, "yellow")]
+        if artifacts:
+            turn.tasks = [ActiveTaskItem("report", "overview", "检索专员", "检查完成", status="completed",
+                                         artifact_paths=list(artifacts))]
         self.history.save_turn(turn)
+        return turn
 
     async def test_forced_new_bucket_recalls_switches_and_writes_both_turns_to_original_topic(self):
         def decide(desktop):
@@ -419,6 +505,296 @@ class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
                 rows = self.history.search_session_turns("main", keyword)
                 self.assertEqual([row["user_text"] for row in rows], ["路名是什么"])
 
+    async def test_workspace_bigrams_and_directory_retrieve_only_substantive_replies(self):
+        await self.start(Model(lambda _: reply()))
+        report = "data/logs/task_1f51ed3ebbb44bd5_report.md"
+        self.saved_turn("old", "report", "这个项目有哪些地方可以优化？",
+                        f"优先减少重复查询。见 `{report}` 和 [指标](artifacts/metrics.csv)。", artifacts=[report])
+        self.saved_turn("echo", "miss", "优化任务在哪？", "抱歉，我这边没有查到刚才的优化任务记录。")
+        self.saved_turn("echo", "clarify", "你找一下？", "你指的是哪项内容？给我一个标题或关键词，我可以接着查。")
+        self.saved_turn("echo", "english", "What did we do before?", "Sorry, I cannot see our previous conversation.")
+        self.saved_turn("hello", "hello", "你好！", "你好，有什么可以帮你？")
+        self.history.create_session("pending")
+        self.history.add_turn(ChatTurn("pending", "queued", "项目优化建议"))
+
+        rows = self.history.search_workspace_turns(exclude_session_id="echo", query="项目优化建议")
+        hit, = rows
+        self.assertEqual(hit["session_id"], "old")
+        self.assertEqual(hit["artifact_paths"], [report, "artifacts/metrics.csv"])
+        self.assertIn("重复查询", hit["assistant_reply_summary"])
+        self.assertTrue(hit["created_at"])
+        self.assertEqual(self.history.search_session_turns("old", "优化任务")[0]["artifact_paths"], hit["artifact_paths"])
+        self.assertEqual(self.history.search_workspace_turns(query="metrics.csv")[0]["session_id"], "old")
+        self.assertEqual([row["session_id"] for row in self.history.search_workspace_turns()], ["old"])
+        self.assertEqual(self.history.search_workspace_turns(exclude_session_id="old"), [])
+        self.assertEqual(self.history.search_workspace_turns(target_session_id="echo", query="优化"), [])
+        self.assertEqual(self.history.search_workspace_turns(query="previous conversation"), [])
+        summary, = self.history.list_recent_session_summaries()
+        self.assertEqual((summary.session_id, summary.title), ("old", hit["session_title"]))
+        self.assertLessEqual(len(summary.title), 24)
+        self.assertLessEqual(len(summary.last_summary), 48)
+
+    async def test_workspace_fts_keeps_literal_references_in_mixed_queries(self):
+        await self.start(Model(lambda _: reply()))
+        self.saved_turn("older", "ok", "条款与名字", "检查PDF第2页内容，包含 Straße、scan() 和 Atlas_% 标记。")
+        self.saved_turn("newer", "other", "条款与名字", "第20页包含 Straßen、scan 和 Atlas_X 标记。")
+        for query in ("第2页 条款", "第 2 页 条款", "STRASSE 名字", "Atlas_% 条款", "scan() 条款"):
+            with self.subTest(query=query):
+                rows = self.history.search_workspace_turns(query=query)
+                self.assertEqual([row["session_id"] for row in rows], ["older"])
+        self.saved_turn("older", "date", "架构讨论", "2026-12-05架构讨论记录。")
+        self.saved_turn("newer", "date", "架构讨论", "2026-11-05架构讨论记录。")
+        self.assertEqual([row["session_id"] for row in self.history.search_workspace_turns(query="2026-12-05架构")],
+                         ["older"])
+
+    async def test_weak_local_task_keyword_does_not_block_the_matching_workspace_report(self):
+        model = Model(lambda desk: reply() if desk.recall_notice else recall(query="优化任务"))
+        await self.start(model)
+        self.saved_turn("local", "other", "远程任务失败", "需要重试调度。")
+        self.saved_turn("old", "report", "项目优化任务", "应减少重复查询。")
+        await self.send("刚才优化的是什么？", "recall", "local")
+        note, = model.desktops[-1].recalled_notes
+        self.assertEqual(note.source_session_id, "old")
+        self.assertIn("应减少重复查询", note.summary)
+
+    async def test_replied_ack_is_hidden_until_its_task_finishes(self):
+        await self.start(Model(lambda _: reply()))
+        turn = self.saved_turn("busy", "work", "审计项目", "我去查。")
+        task = ActiveTaskItem("in_progress", "overview", "检索专员", "等待审批", status="held")
+        turn.tasks = [task]
+        self.history.save_turn(turn)
+        self.assertEqual(self.history.search_workspace_turns(query="审计"), [])
+        self.assertEqual(self.history.list_recent_session_summaries(), [])
+        task.status = "completed"
+        task.artifact_paths = ["data/logs/audit.md"]
+        task.final_text = "审计完成，验收号是 KJ-5087。"
+        self.history.save_turn(turn)
+        self.assertEqual(self.history.search_workspace_turns(query="KJ-5087")[0]["artifact_paths"], ["data/logs/audit.md"])
+        self.assertIn("KJ-5087", self.history.list_recent_session_summaries()[0].last_summary)
+
+    async def test_interrupted_task_ack_is_not_indexed_after_restart(self):
+        await self.start(Model(lambda _: reply()))
+        turn = self.saved_turn("unfinished", "work", "扫描项目", "交给检索专员处理。")
+        turn.tasks = [ActiveTaskItem("interrupted", "overview", "检索专员", "正在检查", status="running")]
+        self.history.save_turn(turn)
+        self.history.interrupt_unfinished()
+        self.assertEqual(self.history.search_workspace_turns(query="扫描"), [])
+        self.assertEqual(self.history.list_recent_session_summaries(), [])
+
+    async def test_workspace_ranks_an_optimization_report_ahead_of_a_short_followup(self):
+        await self.start(Model(lambda _: reply()))
+        delivered = self.saved_turn("old", "report", "这个项目有哪些地方可以优化？",
+                                    "减少重复查询，缓存解析结果，缩小传输字段。", artifacts=["data/logs/report.md"])
+        self.saved_turn("old", "followup", "好的，开始优化吧。", "编排未完成，需要指定 Git 仓库。")
+        self.assertEqual(self.history.search_workspace_turns(query="优化")[0]["sequence"], delivered.sequence)
+
+    async def test_legacy_index_backfill_is_idempotent_and_follows_turn_updates(self):
+        await self.start(Model(lambda _: reply()))
+        saved = self.saved_turn("main", "done", "检查测试材料", "报告在 data/logs/old.md。")
+        self.saved_turn("main", "empty", "刚才是什么？", "我没有看到之前的对话。")
+        self.history.add_turn(ChatTurn("main", "pending", "检查仍在运行"))
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("DROP TABLE IF EXISTS workspace_turns_fts")
+        for _ in range(2):
+            store = self.graph.open_conversations()
+            hit, = store.search_workspace_turns()
+            self.assertEqual(hit["artifact_paths"], ["data/logs/old.md"])
+        saved.replies[0].text = "更新后的报告在 data/logs/new.md。"
+        self.history.save_turn(saved)
+        self.assertEqual(store.search_workspace_turns(query="old.md"), [])
+        self.assertEqual(store.search_workspace_turns(query="new.md")[0]["artifact_paths"], ["data/logs/new.md"])
+        saved.replies[0].text = "第三份报告在 data/logs/third.md。"
+        with self.assertRaises(sqlite3.IntegrityError):
+            self.history.save_turn(saved, artifacts=(("task", 0, None, "revision"),))
+        self.assertEqual(store.search_workspace_turns(query="third.md"), [])
+        self.assertEqual(store.search_workspace_turns(query="new.md")[0]["artifact_paths"], ["data/logs/new.md"])
+        saved.status = "failed"
+        self.history.save_turn(saved)
+        self.assertEqual(store.search_workspace_turns(), [])
+        with closing(sqlite3.connect(self.db_path)) as conn:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM workspace_turns").fetchone()[0], 3)
+            self.assertEqual(conn.execute("PRAGMA integrity_check").fetchone()[0], "ok")
+
+    async def test_cross_session_recall_pins_the_report_and_dispatches_with_its_path(self):
+        question = "我刚才要你优化的东西你还记得吗？"
+        analyze = "把刚才报告里提到的第一项再详细分析一下"
+        report = "data/logs/task_1f51ed3ebbb44bd5_report.md"
+
+        def decide(desk):
+            if desk.current_input == question:
+                return reply("第一项是减少重复查询。") if desk.recalled_notes else recall(query="优化任务")
+            if desk.current_input == analyze:
+                return BrainDecision(ActionType.DISPATCH_ORGAN, "去检查。", target_organ="organ_search_eyes",
+                                     organ_instruction="详细分析报告的第一项。")
+            return reply("二分查找每次排除一半候选。")
+
+        model = Model(decide)
+        await self.start(model)
+        search = SearchSpecialist()
+        self.brain.register_organ(search)
+        self.saved_turn("old", "report", "这个项目有哪些地方可以优化？", "第一项是减少重复查询。", artifacts=[report])
+        self.assertEqual(await self.send(question, "recall", "new"), ["第一项是减少重复查询。"])
+        before, after = model.desktops
+        self.assertEqual([item.session_id for item in before.recent_sessions], ["old"])
+        self.assertEqual(before.recalled_notes, [])
+        pin, = after.recalled_notes
+        self.assertEqual((pin.source_session_id, pin.artifact_paths), ("old", [report]))
+        self.assertIn("减少重复查询", pin.summary)
+        self.assertEqual(before.topic_id, after.topic_id)
+        saved = self.history.get_context("new")["desktop"]
+        self.assertEqual(saved["recalled_notes"][after.topic_id][0]["source_session_id"], "old")
+        self.assertIsNone(self.history.get_context("old"))
+
+        await self.stop()
+        restarted = Model(decide)
+        await self.start(restarted)
+        self.brain.register_organ(search)
+        await self.send(analyze, "analyze", "new")
+        await asyncio.wait_for(search.finished.wait(), 3)
+        ticket, = search.tickets
+        self.assertEqual(ticket.context_pack.recent_artifacts, [report])
+        self.assertNotIn(report, ticket.instruction)
+        self.assertEqual(ticket.session_id, "new")
+        await self.send("用一句话解释什么是二分查找", "separate", "clean")
+        self.assertEqual(restarted.desktops[-1].recalled_notes, [])
+
+    async def test_explicit_workspace_scope_pins_even_in_switch_mode(self):
+        model = Model(lambda desk: reply() if desk.recall_notice else recall(
+            scope="workspace", session_id="target", query="V19", mode="switch_topic",
+        ))
+        await self.start(model)
+        self.saved_turn("current", "one", "本会话版本", "本会话用的是 V19 M01。")
+        self.saved_turn("target", "two", "目标会话版本", "目标会话用的是 V19 X02。")
+        self.saved_turn("other", "three", "第三个会话版本", "第三个会话用的是 V19 X03。")
+        await self.send("查另一段会话的版本", "read", "current")
+        before, after = model.desktops
+        self.assertEqual(before.topic_id, after.topic_id)
+        note, = after.recalled_notes
+        self.assertEqual(note.source_session_id, "target")
+        self.assertIn("X02", note.summary)
+        self.assertNotIn("X03", note.summary)
+        self.assertNotIn("M01", note.summary)
+
+    async def test_two_recalls_from_the_same_session_keep_both_reports(self):
+        queries = iter(["ReportA", "ReportB"])
+
+        def decide(desk):
+            if desk.recall_available:
+                return recall(query=next(queries), scope="workspace", session_id="old", recent_n=1)
+            return reply("两份报告已找到。")
+
+        model = Model(decide)
+        await self.start(model)
+        self.saved_turn("old", "a", "ReportA", "报告 A 已完成。", artifacts=["data/logs/a.md"])
+        self.saved_turn("old", "b", "ReportB", "报告 B 已完成。", artifacts=["data/logs/b.md"])
+        await self.send("请对照之前两份报告", "compare", "current")
+        self.assertEqual([note.artifact_paths for note in model.desktops[-1].recalled_notes],
+                         [["data/logs/a.md"], ["data/logs/b.md"]])
+
+    async def test_session_scope_miss_does_not_recall_other_sessions(self):
+        model = Model(lambda desk: reply() if desk.recall_notice else recall(query="T-701", scope="session"))
+        await self.start(model)
+        self.saved_turn("other", "one", "之前的单据号", "单据是 T-701。")
+        await self.send("刚才的单据号是什么？", "read", "current")
+        self.assertEqual(model.desktops[-1].recalled_notes, [])
+        self.assertIn("未找到", model.desktops[-1].recall_notice)
+
+    async def test_cold_vague_recall_offers_recent_candidate_after_a_keyword_miss(self):
+        model = Model(lambda desk: reply() if desk.recall_notice else recall(query="执行方向"))
+        await self.start(model)
+        self.saved_turn("old", "one", "检查进度", "优先减少重复查询。")
+        self.saved_turn("echo", "one", "刚才的执行方向是什么？", "抱歉，没有查到刚才的记录。")
+        self.saved_turn("echo", "two", "还是没想起来吗？", "抱歉，我在当前会话中没查到执行方向的记录。")
+        self.saved_turn("echo", "three", "你再找一下？", "我暂时无法找到此前的记录。")
+        await self.send("刚才讨论的方向还记得吗？", "read", "cold")
+        desk = model.desktops[-1]
+        self.assertIn("核对", desk.recall_notice)
+        self.assertEqual([note.source_session_id for note in desk.recalled_notes], ["old"])
+        self.assertEqual(self.history.get_context("cold")["desktop"]["recalled_notes"], {})
+
+    async def test_cold_fallback_preserves_numbered_references_and_cannot_authorize_changes(self):
+        query = None
+
+        def decide(desk):
+            if not desk.recall_notice:
+                return recall(query=query)
+            return BrainDecision(ActionType.DISPATCH_ORGAN, "我去改。", target_organ="organ_search_eyes",
+                                 expected_result="code_change")
+
+        model = Model(decide)
+        await self.start(model)
+        self.brain.register_organ(SearchSpecialist())
+        self.saved_turn("old", "one", "附件条款在哪里", "第20页的条款方案已核对。")
+        for index, query in enumerate((None, "方案", "第2页")):
+            with self.subTest(query=query):
+                await self.send("刚才第 2 页的方案是什么？", "literal", f"cold-{index}")
+                self.assertIn("未找到", model.desktops[-1].recall_notice)
+                self.assertEqual(model.desktops[-1].recalled_notes, [])
+        query = "执行方向"
+        await self.send("刚才讨论的方向还记得吗？", "vague", "another-cold")
+        self.assertIn("核对", model.desktops[-1].recall_notice)
+        self.assertFalse(any(event.kind == EventKind.ORGAN_DISPATCH for event in self.events))
+
+    async def test_generic_recall_does_not_pin_already_visible_durable_turn(self):
+        def decide(desk):
+            if desk.current_input == "定位旧审计编号":
+                return reply("本会话编号 V19-L01。")
+            return reply() if desk.recall_notice else recall(query="V19")
+
+        model = Model(decide)
+        await self.start(model)
+        await self.send("定位旧审计编号", "visible")
+        self.saved_turn("main", "visible", "定位旧审计编号", "本会话编号 V19-L01。")
+        self.saved_turn("other", "one", "隔壁的编号", "隔壁会话编号 V19-X00。")
+        await self.send("继续找一下刚才的编号", "read")
+        self.assertEqual(model.desktops[-1].recalled_notes, [])
+        self.assertIn("已在", model.desktops[-1].recall_notice)
+
+    async def test_recall_can_recover_detail_beyond_the_visible_reply_excerpt(self):
+        full_result = "详细前言" * 800 + "最终验收号是 QX-618。"
+
+        def decide(desk):
+            if desk.current_input == "先说明验收情况":
+                return reply(full_result)
+            return reply() if desk.recall_notice else recall(query="QX-618")
+
+        model = Model(decide)
+        await self.start(model)
+        await self.send("先说明验收情况", "visible")
+        self.saved_turn("main", "visible", "先说明验收情况", full_result)
+        await self.send("刚才的验收号是什么？", "read")
+        before, after = model.desktops[-2:]
+        self.assertFalse(any("QX-618" in message["content"] for message in before.recent_turns))
+        self.assertIn("最终验收号是 QX-618", after.recalled_notes[0].summary)
+
+    async def test_miss_allows_explicit_lookup_to_dispatch_read_only_search(self):
+        def decide(desk):
+            return recall() if desk.recall_available else BrainDecision(
+                ActionType.DISPATCH_ORGAN, "我去查。", target_organ="organ_search_eyes", expected_result="inspect",
+            )
+
+        await self.start(Model(decide))
+        search = SearchSpecialist()
+        self.brain.register_organ(search)
+        await self.send("你去日志里查一下？", "lookup")
+        await asyncio.wait_for(search.finished.wait(), 1)
+        ticket, = search.tickets
+        self.assertTrue(ticket.read_only)
+        self.assertEqual(ticket.expected_result, "inspect")
+
+    async def test_miss_blocks_mixed_lookup_and_execution(self):
+        def decide(desk):
+            return recall() if desk.recall_available else BrainDecision(
+                ActionType.DISPATCH_ORGAN, "去改。", target_organ="organ_search_eyes", expected_result="inspect",
+            )
+
+        await self.start(Model(decide))
+        search = SearchSpecialist()
+        self.brain.register_organ(search)
+        answers = await self.send("你去日志里找一下，然后修改代码", "blocked")
+        self.assertFalse(any(event.kind == EventKind.ORGAN_DISPATCH for event in self.events))
+        self.assertIn("哪项内容", answers[0])
+
     async def test_keyword_missing_from_named_topic_window_falls_back_to_sqlite(self):
         def decide(desktop):
             if desktop.current_input == "先谈当前材料":
@@ -489,3 +865,35 @@ class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
 
         await run_case(["Horizon", " horizon ", "Boreal"], 1)
         await run_case(["Horizon", "Boreal", "第三次尝试"], 2)
+
+
+class LiveDatabaseBackfillTests(unittest.TestCase):
+    def test_deployed_legacy_database_is_backfilled_on_a_read_only_source_copy(self):
+        source = Path(__file__).resolve().parents[1] / "data" / "brain.db"
+        if not source.is_file():
+            self.skipTest("Local brain.db is available only in a running workspace")
+        with tempfile.TemporaryDirectory(dir="/tmp") as directory:
+            copy = Path(directory) / "brain.db"
+            with closing(sqlite3.connect(source.as_uri() + "?mode=ro", uri=True)) as original, \
+                    closing(sqlite3.connect(copy)) as snapshot:
+                original.backup(snapshot)
+                tables = {name for name, in snapshot.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                if "workspace_turns" not in tables:
+                    self.skipTest("Local brain.db has no workspace history")
+                before = snapshot.execute("SELECT sequence, state_json FROM workspace_turns ORDER BY sequence").fetchall()
+                snapshot.execute("DROP TABLE IF EXISTS workspace_turns_fts")
+            graph = SQLiteGraphStore(copy)
+            try:
+                store = graph.open_conversations()
+                report = "data/logs/task_1f51ed3ebbb44bd5_report.md"
+                if any(sequence == 30 and report in raw for sequence, raw in before):
+                    hit = store.search_workspace_turns(query=Path(report).name, limit=1)[0]
+                    self.assertEqual(hit["sequence"], 30)
+                    self.assertIn(report, hit["artifact_paths"])
+                with closing(sqlite3.connect(copy)) as conn:
+                    rows = conn.execute("SELECT sequence, state_json FROM workspace_turns ORDER BY sequence").fetchall()
+                    valid = conn.execute("PRAGMA integrity_check").fetchone()[0]
+                self.assertEqual(rows, before)
+                self.assertEqual(valid, "ok")
+            finally:
+                graph.close()

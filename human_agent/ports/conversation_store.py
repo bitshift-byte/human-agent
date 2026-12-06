@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Protocol
 
-from human_agent.contracts import ChatSession, ChatTurn
+from human_agent.contracts import ChatSession, ChatTurn, SessionSummary
 
 
 class ConversationStore(Protocol):
@@ -20,8 +20,19 @@ class ConversationStore(Protocol):
 
     def list_turns(self, session_id: str, limit: int, before: int | None = None) -> list[ChatTurn]: ...
 
-    def search_session_turns(self, session_id: str, query: str | None = None, limit: int = 4) -> list[dict[str, str]]:
-        """Find previous replied turns in one session as user_text and assistant_reply_summary."""
+    def search_session_turns(self, session_id: str, query: str | None = None, limit: int = 4) -> list[dict[str, Any]]:
+        """Find previous replied turns scoped to one session."""
+        ...
+
+    def list_recent_session_summaries(
+        self, exclude_session_id: str | None = None, limit: int = 3,
+    ) -> list[SessionSummary]: ...
+
+    def search_workspace_turns(
+        self, *, exclude_session_id: str | None = None, target_session_id: str | None = None,
+        query: str | None = None, limit: int = 4,
+    ) -> list[dict[str, Any]]:
+        """Find completed substantive turns in the local database with source and artifact metadata."""
         ...
 
     def unfinished_turns(self, session_id: str, before: int) -> list[ChatTurn]: ...

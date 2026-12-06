@@ -80,11 +80,22 @@ class TopicRouteDecision:
 
 
 @dataclass(slots=True)
+class SessionSummary:
+    session_id: str
+    title: str
+    updated_at: str
+    last_summary: str = ""
+    artifact_paths: list[str] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class RecalledContextItem:
     source_topic_id: str | None
     label: str
     summary: str
     recalled_at: str = field(default_factory=utc_now_iso)
+    source_session_id: str | None = None
+    artifact_paths: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -93,6 +104,8 @@ class RecallRequest:
     query: str | None = None
     recent_n: int = 3
     mode: Literal["auto", "switch_topic", "pin_note"] = "auto"
+    session_id: str | None = None
+    scope: Literal["auto", "session", "workspace"] = "auto"
 
 
 @dataclass(slots=True)
@@ -118,6 +131,7 @@ class DesktopSnapshot:
     recall_notice: str = ""
     session_id: str | None = None
     request_id: str | None = None
+    recent_sessions: list[SessionSummary] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -138,6 +152,7 @@ class DesktopSnapshot:
                 for item in self.other_topics
             ],
             "recalled_notes": [asdict(item) for item in self.recalled_notes],
+            "recent_sessions": [asdict(item) for item in self.recent_sessions],
             "recall_available": self.recall_available,
             "recall_notice": self.recall_notice,
         }

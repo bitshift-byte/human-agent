@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import threading
 from collections.abc import Collection
@@ -17,6 +16,7 @@ from human_agent.contracts import (
     PeerObservation,
     Synapse,
     SynapseStatus,
+    cjk_fts_tokens,
     is_short_ascii_cue,
     short_ascii_cues,
 )
@@ -25,17 +25,6 @@ from human_agent.ports import EmbeddingProvider
 from .conversations import SQLiteConversationStore
 from .organ_records import SQLiteOrganRecordStore
 from .proprioception import SQLiteProprioceptionStore
-
-
-def _cjk_fts_tokens(text: str) -> list[str]:
-    """Segment Chinese bigrams and alphanumeric words for SQLite FTS5."""
-    tokens: list[str] = []
-    for chunk in re.findall(r"[\u4e00-\u9fff]+|[^\W_\u4e00-\u9fff]+", text.lower()):
-        if len(chunk) > 1 and "\u4e00" <= chunk[0] <= "\u9fff":
-            tokens.extend(chunk[i : i + 2] for i in range(len(chunk) - 1))
-        else:
-            tokens.append(chunk)
-    return tokens
 
 
 class SQLiteGraphStore:
@@ -156,7 +145,7 @@ class SQLiteGraphStore:
         self._conn.execute("DELETE FROM neurons_fts WHERE rowid = ?", (search_id,))
         self._conn.execute(
             "INSERT INTO neurons_fts (rowid, search_tokens, single_cues, cluster_tokens) VALUES (?, ?, ?, ?)",
-            (search_id, " ".join(_cjk_fts_tokens(doc_text)), single_cues, " ".join(semantic_cluster_ids(doc_text))),
+            (search_id, " ".join(cjk_fts_tokens(doc_text)), single_cues, " ".join(semantic_cluster_ids(doc_text))),
         )
         self._conn.execute("DELETE FROM neuron_dendrite_cues WHERE neuron_id = ?", (neuron.neuron_id,))
         self._conn.executemany(
@@ -244,7 +233,7 @@ class SQLiteGraphStore:
         candidate_limit = min(max(limit * 2, 8), self._MAX_CANDIDATES_PER_QUERY)
         short_tokens = short_ascii_cues(cue_text)
         lexical_terms = {
-            "search_tokens": list(dict.fromkeys(_cjk_fts_tokens(cue_text)))[:64],
+            "search_tokens": list(dict.fromkeys(cjk_fts_tokens(cue_text)))[:64],
             "single_cues": [f"u{ord(char):x}" for char in list(dict.fromkeys(cue_text.lower()))[:64]
                             if not is_short_ascii_cue(char) or char in short_tokens],
         }

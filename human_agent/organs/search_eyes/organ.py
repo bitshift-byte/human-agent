@@ -47,7 +47,7 @@ class SearchEyesOrgan:
             user_request=ticket.user_request,
             context_pack=ticket.context_pack,
             **({"force_read_only": True, "workspace_override": ticket.worktree.worktree_path if ticket.worktree else None}
-               if ticket.defer_merge_approval else {}),
+               if ticket.defer_merge_approval or ticket.read_only else {}),
         )
         return OrganResult(
             task_id=ticket.task_id,

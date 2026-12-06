@@ -20,6 +20,8 @@ CREATE INDEX IF NOT EXISTS workspace_turns_by_session ON workspace_turns (sessio
 CREATE INDEX IF NOT EXISTS workspace_unfinished ON workspace_turns (sequence) WHERE incomplete = 1;
 CREATE INDEX IF NOT EXISTS workspace_pending ON workspace_turns (session_id) WHERE pending_approvals > 0;
 
+CREATE VIRTUAL TABLE IF NOT EXISTS workspace_turns_fts USING fts5(user_tokens, reply_tokens, artifact_tokens);
+
 CREATE TABLE IF NOT EXISTS workspace_artifacts (
     task_id TEXT NOT NULL,
     file_index INTEGER NOT NULL,

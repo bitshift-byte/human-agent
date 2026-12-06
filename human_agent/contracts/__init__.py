@@ -1,6 +1,9 @@
 """Public contract exports — the single shared vocabulary across all packages."""
 
-from .conversation_models import DEFAULT_SESSION_ID, ChatApproval, ChatReply, ChatSession, ChatTurn, conversation_keywords
+from .conversation_models import (
+    DEFAULT_SESSION_ID, ChatApproval, ChatReply, ChatSession, ChatTurn, cjk_fts_tokens, conversation_keywords,
+    conversation_literal_patterns, conversation_numbered_references, is_substantive_exchange, missing_history_prefix,
+)
 from .decision_models import (
     ActionType,
     ActiveTaskItem,
@@ -12,6 +15,7 @@ from .decision_models import (
     RecalledContextItem,
     RecallRequest,
     SafetyVerdict,
+    SessionSummary,
     SubAgentRunOutput,
     TopicRelation,
     TopicRouteDecision,
@@ -86,6 +90,7 @@ __all__ = [
     "RecalledContextItem",
     "RecallRequest",
     "SafetyVerdict",
+    "SessionSummary",
     "SignalLamp",
     "SleepReport",
     "SubAgentRunOutput",
@@ -97,7 +102,10 @@ __all__ = [
     "TopicRouteDecision",
     "TopicSummary",
     "WorktreeSpec",
+    "cjk_fts_tokens",
     "conversation_keywords",
+    "conversation_literal_patterns",
+    "conversation_numbered_references",
     "compact_task_feedback",
     "display_command_summary",
     "display_tool_path",
@@ -106,6 +114,8 @@ __all__ = [
     "is_forget_request",
     "is_remember_request",
     "is_short_ascii_cue",
+    "is_substantive_exchange",
+    "missing_history_prefix",
     "organ_task_tags",
     "plan_completion_feedback",
     "restore_legacy_plan_feedback",
