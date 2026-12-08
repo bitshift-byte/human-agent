@@ -2,9 +2,10 @@
 
 from .command_sandbox import CommandSandboxPort, CommandWorkspace
 from .conversation_store import ConversationStore
+from .dynamic_organ_store import DynamicOrganStore
 from .embedder import EmbeddingProvider
 from .graph_store import GraphStore
-from .llm_client import LLMClient, TopicRouter
+from .llm_client import LLMClient, OrganResultReviewer, TopicRouter
 from .organ_plugin import OrganPlugin
 from .organ_records import OrganRecordStore
 from .peer_collaboration import PeerCollaboration
@@ -27,6 +28,8 @@ __all__ = [
     "CliTicketRuntime",
     "EmbeddingProvider",
     "GraphStore",
+    "DynamicOrganStore",
+    "OrganResultReviewer",
     "LLMClient",
     "OrganPlugin",
     "OrganRecordStore",

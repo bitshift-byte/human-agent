@@ -56,13 +56,14 @@ class BuiltinCodeRuntime:
         if ticket.expected_result == "inspect" and requested_outputs and not ticket.defer_merge_approval:
             ticket = replace(ticket, expected_result="file")
         writes = ticket.expected_result in {"file", "code_change"} and not ticket.read_only
-        if writes and ticket.expected_result == "file" and not spec and requested_outputs and all(
-            path.startswith(("data/artifacts/", "data/logs/")) for path in requested_outputs
+        if (
+            writes and not ticket.require_isolated_write and ticket.expected_result == "file" and not spec
+            and requested_outputs and all(path.startswith(("data/artifacts/", "data/logs/")) for path in requested_outputs)
         ):
             scoped = replace(ticket, scope_paths=sorted(requested_outputs))
             return await self._run_model(scoped, skill, None, writable=True)
         if writes and not self._allow_project_writes:
-            if ticket.expected_result == "file" and spec is None:
+            if ticket.expected_result == "file" and spec is None and not ticket.require_isolated_write:
                 return await self._run_model(ticket, skill, None, writable=True)
             return SubAgentRunOutput(False, "当前工作区包含正在运行的 Human Agent，请在独立项目目录执行代码修改。", exit_code=-1)
         if writes and spec is None:
@@ -76,6 +77,17 @@ class BuiltinCodeRuntime:
             spec = await asyncio.to_thread(
                 self._worktrees.create_worktree, key, f"ha/{key}/task", ticket.worktree_base_ref,
             )
+        try:
+            return await self._run_in_checkout(ticket, skill, spec, writes=writes)
+        except (OSError, ValueError, WorktreeError, WorkspaceBoundaryError) as exc:
+            return SubAgentRunOutput(
+                False, f"代码任务未完成。{str(exc)[:260]}", exit_code=-1,
+                worktree=spec, branch_name=spec.branch_name if spec else None,
+            )
+
+    async def _run_in_checkout(
+        self, ticket: OrganTicket, skill: str, spec: WorktreeSpec | None, *, writes: bool,
+    ) -> SubAgentRunOutput:
         if ticket.expected_result == "verify":
             outcome = SubAgentRunOutput(False, "", worktree=spec, branch_name=spec.branch_name if spec else None)
             if not spec or not ticket.verify_command:
@@ -132,13 +144,19 @@ class BuiltinCodeRuntime:
             workspace_override=spec.worktree_path if spec else None,
             force_read_only=ticket.read_only or (spec is not None and spec.read_only),
             context_pack=ticket.context_pack, writable=writable, scope_paths=ticket.scope_paths,
+            **({"allowed_tools": ticket.restricted_tools} if ticket.restricted_tools is not None else {}),
         )
 
     async def _verify_revision(self, ticket: OrganTicket, outcome: SubAgentRunOutput, commit: str) -> None:
         command = ticket.verify_command
         assert command is not None
+        if ticket.restricted_tools is not None and "run_workspace_command" not in ticket.restricted_tools:
+            outcome.one_line_summary = "本专员没有执行验收命令的权限。"
+            outcome.verification_passed, outcome.exit_code = False, -1
+            return
         if not await self._authorize(ticket.task_id, ticket.organ_id, command):
             outcome.one_line_summary = "验收命令未获批准。"
+            outcome.approval_denied = True
             outcome.verification_passed, outcome.exit_code = False, -1
             return
 
@@ -147,13 +165,22 @@ class BuiltinCodeRuntime:
                 return self._verify(WorkspaceFiles(verified), command)
 
         output, evidence = await asyncio.to_thread(execute)
+        self._logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+        verification_log = self._logs / f"{ticket.task_id}_verification.log"
+        verification_log.write_text(output, encoding="utf-8")
         outcome.verification_exit_code = evidence["exit_code"]
         outcome.verification_passed = evidence["executed"] and outcome.verification_exit_code == 0
         outcome.exit_code = outcome.verification_exit_code if outcome.verification_exit_code is not None else -1
         outcome.verification_message = output[:320]
         outcome.one_line_summary = (
-            "验收通过（退出码 0）。" if outcome.verification_passed else f"验收未通过。{outcome.verification_message}"
+            "验收通过（退出码 0）。" if outcome.verification_passed
+            else f"验收未通过（退出码 {outcome.exit_code}）。运行详情保留验收日志。"
         )
+        if not outcome.verification_passed:
+            if self._logical_log_prefix:
+                outcome.artifact_paths.append(f"{self._logical_log_prefix}/{verification_log.name}")
+            elif verification_log.is_relative_to(self._workspace):
+                outcome.artifact_paths.append(verification_log.relative_to(self._workspace).as_posix())
 
     async def _submit_for_merge(
         self, ticket: OrganTicket, spec: WorktreeSpec, outcome: SubAgentRunOutput,

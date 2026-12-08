@@ -15,9 +15,15 @@ from openai.types.chat.chat_completion import Choice
 from pydantic import ValidationError
 
 from human_agent.adapters.llm.heuristic_brain import HeuristicBrainClient
-from human_agent.contracts import ActionType, BrainDecision, DesktopSnapshot, TopicRouteDecision, TopicSummary
+from human_agent.contracts import (
+    ActionType, BrainDecision, BrainReviewAction, BrainReviewDecision, DesktopSnapshot, OrganReportPacket,
+    TopicRouteDecision, TopicSummary,
+)
 
-from .prompt_codec import build_messages, build_router_messages, build_tools, parse_response, parse_route_response
+from .prompt_codec import (
+    build_messages, build_review_messages, build_router_messages, build_tools, parse_response,
+    parse_review_response, parse_route_response,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -159,6 +165,22 @@ class OpenAICompatClient:
         if not self._api_key:
             return self._fallback.provider_name
         return f"openai-sdk ({self._model} @ {self._base_url})"
+
+    @property
+    def review_enabled(self) -> bool:
+        return self._client is not None
+
+    async def review_organ_result(
+        self, packet: OrganReportPacket, allowed_actions: frozenset[BrainReviewAction],
+        available_organs: list[dict[str, str]],
+    ) -> BrainReviewDecision:
+        if self._client is None:
+            raise RuntimeError("Specialist review requires the configured brain model")
+        response = await self._client.with_options(max_retries=0, timeout=max(self._timeout, 110.0)).chat.completions.create(
+            model=self._model, messages=build_review_messages(packet, allowed_actions, available_organs),
+            temperature=0.1,
+        )
+        return parse_review_response(_first_choice(response).message.content or "")
 
     async def route_topic(
         self, current_input: str, topics: list[TopicSummary],

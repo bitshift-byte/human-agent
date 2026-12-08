@@ -146,3 +146,44 @@ CREATE TABLE IF NOT EXISTS organ_evolution_log (
     message TEXT NOT NULL,
     created_at TEXT NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS dynamic_organs (
+    organ_id TEXT PRIMARY KEY,
+    topic_key TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    origin TEXT NOT NULL,
+    capability_profile TEXT NOT NULL,
+    trigger_cues_json TEXT NOT NULL,
+    core_summary TEXT NOT NULL,
+    skill_doc_path TEXT NOT NULL,
+    allowed_tools_json TEXT NOT NULL,
+    runtime_backend TEXT NOT NULL,
+    status TEXT NOT NULL,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    weight REAL NOT NULL,
+    success_streak INTEGER NOT NULL DEFAULT 0,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    total_passed INTEGER NOT NULL DEFAULT 0,
+    total_failed INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    last_used_at TEXT,
+    last_decay_night TEXT,
+    retired_at TEXT,
+    retired_reason TEXT,
+    dormant_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_dynamic_organs_status ON dynamic_organs(status);
+CREATE INDEX IF NOT EXISTS idx_dynamic_organs_topic ON dynamic_organs(topic_key);
+
+
+CREATE TABLE IF NOT EXISTS dynamic_organ_outcomes (
+    root_task_id TEXT NOT NULL,
+    organ_id TEXT NOT NULL REFERENCES dynamic_organs(organ_id),
+    success INTEGER NOT NULL CHECK (success IN (0, 1)),
+    followup_round INTEGER NOT NULL,
+    spinal_violation INTEGER NOT NULL CHECK (spinal_violation IN (0, 1)),
+    observed_at TEXT NOT NULL,
+    credited_weight REAL NOT NULL,
+    PRIMARY KEY (organ_id, root_task_id)
+) WITHOUT ROWID;

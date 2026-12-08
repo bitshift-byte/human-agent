@@ -2,6 +2,7 @@
 
 from .seed_data import seed_starter_brain, wire_default_organ_synapses
 from .organ_records import SQLiteOrganRecordStore
+from .dynamic_organs import SQLiteDynamicOrganStore
 from .store import SQLiteGraphStore
 
-__all__ = ["SQLiteGraphStore", "SQLiteOrganRecordStore", "seed_starter_brain", "wire_default_organ_synapses"]
+__all__ = ["SQLiteGraphStore", "SQLiteDynamicOrganStore", "SQLiteOrganRecordStore", "seed_starter_brain", "wire_default_organ_synapses"]

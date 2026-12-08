@@ -11,6 +11,9 @@ from .decision_models import (
     ActionType,
     ActiveTaskItem,
     BrainDecision,
+    BrainReviewAction,
+    BrainReviewDecision,
+    OrganReportPacket,
     DesktopSnapshot,
     LearnedHabitSpec,
     OrganResult,
@@ -23,6 +26,10 @@ from .decision_models import (
     TopicRelation,
     TopicRouteDecision,
     TopicSummary,
+)
+from .dynamic_organ_models import (
+    DYNAMIC_ORGAN_EDGE_PREFIX, MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES, DynamicOrganSpec, OrganCapabilityProfile,
+    OrganLifecycleStatus, OrganOrigin, OrganOutcome, SpecialistProposal,
 )
 from .event_models import EventKind, NeuralEvent, SignalLamp
 from .graph_models import (
@@ -60,6 +67,18 @@ __all__ = [
     "ActivationTrace",
     "ActiveTaskItem",
     "BrainDecision",
+    "BrainReviewAction",
+    "BrainReviewDecision",
+    "OrganReportPacket",
+    "DynamicOrganSpec",
+    "OrganCapabilityProfile",
+    "OrganLifecycleStatus",
+    "OrganOrigin",
+    "OrganOutcome",
+    "DYNAMIC_ORGAN_EDGE_PREFIX",
+    "SpecialistProposal",
+    "MAX_SKILL_CHARS",
+    "ROUTABLE_ORGAN_STATUSES",
     "CLI_ORGAN_LABELS",
     "CLI_PROFILE_EDGE_PREFIXES",
     "ChatApproval",

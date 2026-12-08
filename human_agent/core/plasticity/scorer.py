@@ -5,6 +5,7 @@ from __future__ import annotations
 import uuid
 
 from human_agent.contracts import (
+    DYNAMIC_ORGAN_EDGE_PREFIX,
     LearnedHabitSpec,
     Neuron,
     NeuronType,
@@ -33,7 +34,7 @@ class SynapticPlasticity:
         updated: list[Synapse] = []
 
         for syn in store.get_synapses(edge_ids):
-            if syn.edge_id.startswith((PEER_EDGE_ID_PREFIX, *CLI_PROFILE_EDGE_PREFIXES)):
+            if syn.edge_id.startswith((PEER_EDGE_ID_PREFIX, DYNAMIC_ORGAN_EDGE_PREFIX, *CLI_PROFILE_EDGE_PREFIXES)):
                 continue
             if success:
                 syn.weight = round(min(1.0, syn.weight + self.REWARD_DELTA), 4)

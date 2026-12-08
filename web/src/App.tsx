@@ -15,6 +15,10 @@ const NeuronsPage = lazy(() =>
   }))
 );
 
+const OrgansPage = lazy(() =>
+  import("@/components/organs/OrgansPage").then((m) => ({ default: m.OrgansPage }))
+);
+
 function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => void }) {
   const connectSSE = useNeuralStore((s) => s.connectSSE);
   const activePage = useNeuralStore((s) => s.activePage);
@@ -68,6 +72,9 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
       } else if (key === "2") {
         e.preventDefault();
         setActivePage("neurons");
+      } else if (key === "3") {
+        e.preventDefault();
+        setActivePage("organs");
       } else if (key === "n" && e.shiftKey) {
         e.preventDefault();
         startNewSession();
@@ -129,11 +136,11 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
               fallback={
                 <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
                   <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-neural)]" />
-                  <span>正在加载记忆图谱...</span>
+                  <span>正在加载…</span>
                 </div>
               }
             >
-              <NeuronsPage />
+              {activePage === "organs" ? <OrgansPage /> : <NeuronsPage />}
             </Suspense>
           )}
         </div>

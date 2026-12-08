@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 from collections.abc import Sequence
+from typing import NamedTuple
 
 from langchain_core.messages import BaseMessage, ToolMessage
 
@@ -48,8 +49,15 @@ def _is_test_command(command: str) -> bool:
     )
 
 
-def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request: str) -> tuple[bool | None, str]:
-    verdicts: dict[str, tuple[bool | None, str]] = {}
+class CommandOutcome(NamedTuple):
+    success: bool | None
+    display_text: str
+    receipt: str
+    exit_code: int = -1
+
+
+def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request: str) -> CommandOutcome:
+    verdicts: dict[str, CommandOutcome] = {}
     refusal = ""
     for message in reversed(messages):
         if not isinstance(message, ToolMessage) or message.name != "run_workspace_command":
@@ -66,24 +74,26 @@ def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request
             continue
         code = artifact.get("exit_code")
         if type(code) is not int:
-            verdicts[command] = None, f"已启动「{command}」，未取得可核对的退出码。"
+            verdicts[command] = CommandOutcome(
+                None, f"已启动「{command}」，未取得可核对的退出码。", "未取得可核对的退出码。",
+            )
             continue
         stdout = message.text.partition("\n")[2].strip()
         if expected == "tests" and code == 0 and re.search(r"\bRan 0 tests?\b", stdout):
-            verdicts[command] = None, f"已运行「{command}」，没有发现可执行的测试。"
+            verdicts[command] = CommandOutcome(None, f"已运行「{command}」，没有发现可执行的测试。",
+                                                "没有发现可执行的测试。", code)
             continue
+        label = "测试" if expected == "tests" else "命令"
         summary = f"已运行「{command}」，退出码 {code}。"
         if stdout:
             summary += f"\n\n{stdout[:560]}"
+        receipt = CommandOutcome(code == 0, summary, f"{label}退出码 {code}。", code)
         if expected == "command":
-            return code == 0, summary
-        verdicts[command] = code == 0, summary
+            return receipt
+        verdicts[command] = receipt
     for desired in (False, None, True):
-        for outcome, summary in verdicts.values():
-            if outcome is desired:
-                return outcome, summary
-    if refusal:
-        return None, refusal[:560]
-    if expected == "tests":
-        return None, "这次没有拿到可核对的测试结果。"
-    return None, "这次没有拿到可核对的命令执行结果。"
+        for verdict in verdicts.values():
+            if verdict.success is desired:
+                return verdict
+    missing = "这次没有拿到可核对的测试结果。" if expected == "tests" else "这次没有拿到可核对的命令执行结果。"
+    return CommandOutcome(None, refusal[:560] or missing, missing)

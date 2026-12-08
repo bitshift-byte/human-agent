@@ -23,6 +23,7 @@ from human_agent.contracts import (
 from human_agent.ports import EmbeddingProvider
 
 from .conversations import SQLiteConversationStore
+from .dynamic_organs import SQLiteDynamicOrganStore
 from .organ_records import SQLiteOrganRecordStore
 from .proprioception import SQLiteProprioceptionStore
 
@@ -119,6 +120,9 @@ class SQLiteGraphStore:
 
     def open_organ_records(self) -> SQLiteOrganRecordStore:
         return SQLiteOrganRecordStore(self)
+
+    def open_dynamic_organs(self, workspace: Path, *, desktop_root: Path | None = None) -> SQLiteDynamicOrganStore:
+        return SQLiteDynamicOrganStore(self, workspace, desktop_root=desktop_root)
 
     def checkpoint_wal(self) -> None:
         with self._lock:

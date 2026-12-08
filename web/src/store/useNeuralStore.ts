@@ -22,7 +22,7 @@ import type {
   WorkspaceTurn,
 } from "@/types/neural";
 
-type ActivePage = "chat" | "neurons";
+type ActivePage = "chat" | "neurons" | "organs";
 type ThemeMode = "light" | "dark";
 type RightPanelTab = "specialist" | "memory";
 type TaskDrafts = Record<string, Record<string, string>>;
@@ -41,10 +41,12 @@ function readInitialRoute(): {
   const query = new URLSearchParams(window.location.search);
   const approvalLink = readDesktopApprovalLink();
   const rawSession = approvalLink?.sessionId ?? query.get("session");
+  const view = query.get("view");
+  const page = !approvalLink && (view === "neurons" || view === "organs") ? view : "chat";
   return {
     sessionId:
       rawSession && VALID_SESSION_ID.test(rawSession) ? rawSession : null,
-    page: !approvalLink && query.get("view") === "neurons" ? "neurons" : "chat",
+    page,
     node: query.get("node"),
   };
 }
@@ -57,7 +59,7 @@ function syncRouteUrl(
   if (typeof window === "undefined") return;
   const query = new URLSearchParams();
   if (sessionId) query.set("session", sessionId);
-  if (page === "neurons") query.set("view", "neurons");
+  if (page !== "chat") query.set("view", page);
   if (page === "neurons" && node) query.set("node", node);
   const qs = query.toString();
   const nextUrl = window.location.pathname + (qs ? `?${qs}` : "");
@@ -302,6 +304,7 @@ interface NeuralStoreState {
   neurons: Neuron[];
   synapses: Synapse[];
   registeredOrgans: RegisteredOrgan[];
+  organRegistryRevision: number;
   tasksById: Record<string, ActiveTaskItem>;
   taskDrafts: TaskDrafts;
   heldApprovals: HeldApproval[];
@@ -614,6 +617,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     neurons: [],
     synapses: [],
     registeredOrgans: [],
+    organRegistryRevision: 0,
     tasksById: {},
     taskDrafts: {},
     heldApprovals: [],
@@ -701,6 +705,9 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           }
 
           if (ev.kind === "synapse_updated") {
+            if (ev.payload.reason === "dynamic_organs_changed") {
+              return { recentEvents, organRegistryRevision: state.organRegistryRevision + 1 };
+            }
             let neurons = state.neurons;
             let synapses = state.synapses;
             const newNeuron = ev.payload.new_neuron as Neuron | undefined;

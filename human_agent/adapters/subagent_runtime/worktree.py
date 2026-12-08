@@ -38,10 +38,19 @@ class WorktreeManager:
         self.root = self.workspace / _ROOT
         self._lock = RLock()
         self._git_path = shutil.which("git") or "git"
-        self._managed_paths = tuple(
-            path.relative_to(self.workspace).as_posix() for path in map(Path.resolve, managed_paths)
-            if path.is_relative_to(self.workspace) and path != self.workspace
-        )
+        self._managed_paths = tuple(sorted({
+            candidate.relative_to(self.workspace).as_posix()
+            for path in managed_paths
+            for candidate in (Path(os.path.abspath(self.workspace / path)), (self.workspace / path).resolve())
+            if candidate.is_relative_to(self.workspace) and candidate != self.workspace
+        }))
+
+    def _reject_managed_changes(self, files: Collection[str]) -> None:
+        managed = tuple(unicodedata.normalize("NFC", path).casefold() for path in self._managed_paths)
+        for file in files:
+            normalized = unicodedata.normalize("NFC", file).casefold()
+            if any(scope_contains(path, normalized) for path in managed):
+                raise WorktreeError("改动包含受保护的应用数据或专员操作手册。")
 
     def _invocation(
         self, directory: Path, args: tuple[str, ...], *, git_dir: Path | None = None,
@@ -271,6 +280,8 @@ class WorktreeManager:
         self._git(path, "add", "-A", "--")
         changes = self._git(path, "diff", "--cached", "--no-renames", "--name-only", "-z", "HEAD", "--").stdout
         files = [name for name in changes.split("\0") if name]
+        committed = self._git(path, "diff", "--no-renames", "--name-only", "-z", spec.base_ref, "HEAD", "--").stdout
+        self._reject_managed_changes([*files, *(name for name in committed.split("\0") if name)])
         outside = [name for name in files if scope_paths and not any(scope_contains(p, name) for p in scope_paths)]
         if outside:
             raise WorktreeError(f"改动超出负责范围。{'、'.join(outside[:8])}")
@@ -346,6 +357,10 @@ class WorktreeManager:
                 self._reject_external_git_commands(self.workspace)
                 if self._git(self.workspace, "merge-base", "--is-ancestor", target[1], tip, check=False).returncode:
                     return False
+                changes = self._git(
+                    self.workspace, "diff", "--no-renames", "--name-only", "-z", target[1], tip, "--",
+                ).stdout
+                self._reject_managed_changes(changes.split("\0"))
                 return self._fast_forward(target, tip, commit_message)
             except (OSError, subprocess.SubprocessError, WorktreeError):
                 return False
@@ -400,6 +415,8 @@ class WorktreeManager:
             status = self._git(self.workspace, "status", "--porcelain=v1", "--untracked-files=all", index=scratch)
             if status.stdout or self._ignored_obstruction(old, tip, scratch):
                 return False
+            # A reverted local edit can have clean contents with a stale stat cache.
+            self._git(self.workspace, "update-index", "--refresh", index=scratch)
             self._git(self.workspace, "read-tree", "-m", "-u", old, tip, index=scratch)
             changed = True
             with scratch.open("rb") as updated, os.fdopen(os.dup(index_fd), "wb") as locked:
@@ -414,8 +431,11 @@ class WorktreeManager:
             return committed
         finally:
             if process.poll() is None:
-                process.kill()
-            process.communicate(timeout=6)
+                try:
+                    process.communicate(input=b"abort\n", timeout=6)
+                except subprocess.TimeoutExpired:
+                    process.kill()
+                    process.communicate(timeout=6)
             if changed and not committed:
                 if self.current_target() == (target[0], tip):
                     os.replace(index_lock, index_path)

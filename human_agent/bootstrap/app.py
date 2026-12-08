@@ -16,7 +16,7 @@ from human_agent.adapters.collaboration import WorkspacePeerService
 from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.peer_space import PeerSpaceSettings
-from human_agent.adapters.sleep import OrganProfileDistiller
+from human_agent.adapters.sleep import DynamicOrganSleep, OrganProfileDistiller
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.adapters.storage.sqlite import (
     SQLiteGraphStore,
@@ -33,11 +33,13 @@ from human_agent.adapters.telemetry.file_logger import TelemetryLogger
 from human_agent.channels.cli import run_cli_loop
 from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings
 from human_agent.contracts import EventKind, NeuralEvent, SignalLamp
-from human_agent.ports import CliTicketRuntime, RuntimeSettingsPort, TicketRuntime
+from human_agent.ports import CliTicketRuntime, RuntimeSettingsPort, TicketRuntime, WorktreeError
 from human_agent.core.bus import NerveBus
+from human_agent.core.dynamic_organs import DynamicOrganManager
 from human_agent.core.orchestration import CerebellumOrchestrator
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.dashboard.api import DashboardServer
+from human_agent.organs.dynamic import DynamicOrganAdapter
 from human_agent.organs.registry import discover_organ_plugins
 
 from .env_loader import load_dotenv_if_present
@@ -83,6 +85,8 @@ def assemble_system(
     if desktop_paths is not None and Path(resolved_db).is_symlink():
         raise ValueError("桌面版数据库不能是符号链接。")
     workspace = workspace_dir.resolve()
+    workspace.mkdir(parents=True, exist_ok=True)
+    organ_dir = (desktop_paths.root / "organs") if desktop_paths else (workspace / ".human-agent" / "organs")
     logs = desktop_paths.logs if desktop_paths else workspace / "data" / "logs"
     artifacts = desktop_paths.artifacts if desktop_paths else workspace / "data" / "artifacts"
     log_prefix = "app-logs" if desktop_paths else None
@@ -122,7 +126,9 @@ def assemble_system(
     database_paths = (Path(resolved_db).resolve(),) if str(resolved_db) != ":memory:" else ()
     identity_paths = (peer_settings.identity_key_path.resolve(),) if peer_settings and peer_settings.identity_key_path else ()
     app_paths = (desktop_paths.root,) if desktop_paths else ()
-    protected_paths = (*database_paths, *identity_paths, *app_paths, *workspace_run_lock_paths(workspace, resolved_db))
+    protected_paths = (
+        *database_paths, *identity_paths, *app_paths, organ_dir, *workspace_run_lock_paths(workspace, resolved_db),
+    )
     command_sandbox = build_command_sandbox(os.environ.get("HUMAN_AGENT_SANDBOX", "auto"))
     subagent_runtime = LangGraphSubAgentRuntime(
         workspace_dir=workspace_dir, on_progress=brain.report_task_progress,
@@ -137,21 +143,26 @@ def assemble_system(
         workspace, managed_paths=(logs, artifacts, workspace / ".human-agent", *protected_paths, *db_sidecars),
         backend=os.environ.get("HUMAN_AGENT_WORKTREE_BACKEND", "snapshot" if desktop_paths else "auto"),
     )
-    runtime_overrides: dict[str, TicketRuntime] = {
-        "code_hands": BuiltinCodeRuntime(
-            subagent_runtime, worktrees, workspace, logs, authorize=brain.authorize_tool_action,
-            on_artifacts=brain.report_task_artifacts, allow_project_writes=not contains_app,
-            verify=command_sandbox.execute, logical_log_prefix=log_prefix,
-        )
-    }
+    async def release_review_checkout(spec) -> None:
+        with suppress(OSError, WorktreeError):
+            await asyncio.to_thread(worktrees.cleanup_worktree, spec, delete_branch=True)
+
+    brain.set_review_cleanup(release_review_checkout)
+    code_runtime = BuiltinCodeRuntime(
+        subagent_runtime, worktrees, workspace, logs, authorize=brain.authorize_tool_action,
+        on_artifacts=brain.report_task_artifacts, allow_project_writes=not contains_app,
+        verify=command_sandbox.execute, logical_log_prefix=log_prefix,
+    )
+    runtime_overrides: dict[str, TicketRuntime] = {"code_hands": code_runtime}
+    cli_runtimes: dict[str, CliTicketRuntime] = {}
     plan_organs = {"organ_search_eyes", "organ_code_hands"}
     default_cli = "0" if desktop_paths or os.environ.get("HUMAN_AGENT_DESKTOP") == "1" else "1"
     if os.environ.get("HUMAN_AGENT_ENABLE_CLI_ORGANS", default_cli) == "1":
         native_sandbox = NativeCliSandbox()
-        for organ_id, folder, driver in (
-            ("organ_codex", "codex_hands", CodexDriver()),
-            ("organ_claude_code", "claude_code_hands", ClaudeDriver()),
-            ("organ_opencode", "opencode_hands", OpenCodeDriver()),
+        for organ_id, folder, backend, driver in (
+            ("organ_codex", "codex_hands", "codex", CodexDriver()),
+            ("organ_claude_code", "claude_code_hands", "claude_code", ClaudeDriver()),
+            ("organ_opencode", "opencode_hands", "opencode", OpenCodeDriver()),
         ):
             cli = CliSubAgentRuntime(
                 workspace, logs, driver, worktrees, sandbox=native_sandbox, protected_paths=protected_paths,
@@ -162,6 +173,7 @@ def assemble_system(
             available, detail = cli.availability()
             if available:
                 plan_organs.add(organ_id)
+                cli_runtimes[backend] = cli
             else:
                 telemetry.write_banner(detail)
             runtime_overrides[folder] = cli
@@ -179,8 +191,14 @@ def assemble_system(
             output, evidence = command_sandbox.execute(WorkspaceFiles(checkout), command)
         return evidence["exit_code"], output
 
+    def verify_and_log(spec, command: str, commit: str) -> tuple[int | None, str]:
+        code, output = verify_commit(commit, command)
+        with (logs / f"{spec.worktree_id}_verification.log").open("a", encoding="utf-8") as stream:
+            stream.write(f"revision {commit} · exit {code}\n{output}\n")
+        return code, output
+
     async def verify_worktree(spec, command: str, commit: str) -> tuple[int | None, str]:
-        return await asyncio.to_thread(verify_commit, commit, command)
+        return await asyncio.to_thread(verify_and_log, spec, command, commit)
 
     async def save_patch(task_id, spec, base_ref, commit):
         return await asyncio.to_thread(
@@ -193,9 +211,27 @@ def assemble_system(
         authorize=brain.authorize_tool_action, on_step=brain.report_plan_step,
         verify=verify_worktree, save_patch=save_patch, organ_ids=plan_organs, organ_records=organ_records,
         on_artifacts=brain.report_task_artifacts,
+        on_outcomes=brain.record_plan_specialists,
     ))
 
     wire_default_organ_synapses(store)
+
+    dynamic_store = store.open_dynamic_organs(workspace, desktop_root=desktop_paths.root if desktop_paths else None)
+
+    def on_organs_changed() -> None:
+        brain.refresh_dynamic_organs()
+        bus.emit_nowait(NeuralEvent(EventKind.SYNAPSE_UPDATED, SignalLamp.GREEN, "dynamic_organs", {
+            "reason": "dynamic_organs_changed",
+        }))
+
+    dynamic_organs = DynamicOrganManager(
+        dynamic_store, cli_backends=cli_runtimes, on_change=on_organs_changed,
+        auto_spawn=os.environ.get("HUMAN_AGENT_AUTO_SPAWN_ORGAN", "auto").strip().lower(),
+        auto_spawn_cli=os.environ.get("HUMAN_AGENT_AUTO_SPAWN_CLI", "0") == "1",
+    )
+    brain.set_dynamic_organs(dynamic_organs, lambda spec: DynamicOrganAdapter(
+        spec, dynamic_store, subagent_runtime, code_runtime, cli=cli_runtimes, on_progress=brain.report_task_progress,
+    ))
 
     peers = None
     if peer_settings is not None:
@@ -208,6 +244,9 @@ def assemble_system(
 
     consolidator = SleepConsolidator(
         store=store, bus=bus, logs_dir=logs, organ_distiller=OrganProfileDistiller(organ_records),
+        dynamic_organ_sleep=DynamicOrganSleep(
+            dynamic_store, zone=nightly_settings.timezone, on_change=on_organs_changed, busy_organs=brain.busy_organ_ids,
+        ),
     )
 
     async def consolidate_at_night() -> bool:

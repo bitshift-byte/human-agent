@@ -6,6 +6,7 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Literal
 
+from .dynamic_organ_models import SpecialistProposal
 from .event_models import SignalLamp
 from .graph_models import ActivatedNode, utc_now_iso
 from .orchestration_models import (
@@ -41,6 +42,9 @@ class ActiveTaskItem:
     feed: list[dict[str, Any]] = field(default_factory=list)
     final_text: str = ""
     step_outputs: dict[str, str] = field(default_factory=dict)
+    followup_timeline: list[dict[str, Any]] = field(default_factory=list)
+    organ_status: str = "active"
+    organ_origin: str = "builtin"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -132,6 +136,9 @@ class DesktopSnapshot:
     session_id: str | None = None
     request_id: str | None = None
     recent_sessions: list[SessionSummary] = field(default_factory=list)
+    manual_specialist_available: bool = False
+    specialist_gap: bool = False
+    allow_auto_cli: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -155,6 +162,7 @@ class DesktopSnapshot:
             "recent_sessions": [asdict(item) for item in self.recent_sessions],
             "recall_available": self.recall_available,
             "recall_notice": self.recall_notice,
+            "specialist_gap": self.specialist_gap,
         }
 
 
@@ -186,6 +194,9 @@ class BrainDecision:
     plan_steps: list[LimbStepSpec] = field(default_factory=list)
     recall_request: RecallRequest | None = None
     applied_habit_ids: list[str] = field(default_factory=list)
+    spawn_specialist: SpecialistProposal | None = None
+    create_specialist: SpecialistProposal | None = None
+    spawn_rejected: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -204,6 +215,8 @@ class BrainDecision:
             "plan_steps": [asdict(step) for step in self.plan_steps],
             "recall_request": asdict(self.recall_request) if self.recall_request else None,
             "applied_habit_ids": list(self.applied_habit_ids),
+            "spawn_specialist": self.spawn_specialist is not None,
+            "create_specialist": self.create_specialist is not None,
         }
 
 
@@ -238,6 +251,13 @@ class OrganTicket:
     plan_id: str | None = None
     step_id: str | None = None
     context_pack: TaskContextPack | None = None
+    followup_round: int = 0
+    max_followup_rounds: int = 2
+    previous_attempt_summary: str = ""
+    previous_failure_fingerprint: str = ""
+    root_task_id: str | None = None
+    restricted_tools: list[str] | None = None
+    require_isolated_write: bool = False
 
     @property
     def approval_instruction(self) -> str:
@@ -274,6 +294,55 @@ class OrganResult:
     duration_ms: int = 0
     verification_message: str = ""
     baseline_approved: bool | None = None
+    structured_findings: str = ""
+    command_summary: str = ""
+    spinal_violation: bool = False
+    approval_denied: bool = False
+
+
+class BrainReviewAction(str, Enum):
+    DELIVER = "deliver"
+    FOLLOWUP_SAME_ORGAN = "followup_same_organ"
+    HANDOFF_OTHER_ORGAN = "handoff_other_organ"
+    ASK_USER = "ask_user"
+
+
+@dataclass(slots=True)
+class BrainReviewDecision:
+    action: BrainReviewAction
+    user_reply: str = ""
+    followup_instruction: str | None = None
+    target_organ: str | None = None
+    gap_reason: str = ""
+    spawn_specialist: SpecialistProposal | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class OrganReportPacket:
+    user_request: str
+    current_goal: str
+    organ_id: str
+    organ_name: str
+    followup_round: int
+    one_line_summary: str
+    structured_findings: str
+    success: bool
+    exit_code: int
+    verification_passed: bool | None
+    merge_approved: bool | None
+    changed_files: tuple[str, ...]
+    artifact_paths: tuple[str, ...]
+    needs_input: bool
+    baseline_approved: bool | None = None
+    stop_reason: str = ""
+    expected_result: str = "inspect"
+    followup_instruction: str = ""
+    allow_specialist_spawn: bool = False
+    merge_completed: bool = False
+    verification_exit_code: int | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
 
 
 @dataclass(slots=True)
@@ -297,6 +366,10 @@ class SubAgentRunOutput:
     duration_ms: int = 0
     verification_message: str = ""
     baseline_approved: bool | None = None
+    structured_findings: str = ""
+    command_summary: str = ""
+    spinal_violation: bool = False
+    approval_denied: bool = False
 
 
 @dataclass(slots=True)

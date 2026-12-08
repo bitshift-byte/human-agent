@@ -59,5 +59,8 @@ class SearchEyesOrgan:
             used_edge_ids=list(ticket.used_edge_ids),
             needs_input=out.needs_input,
             artifact_paths=out.artifact_paths,
+            exit_code=out.exit_code,
             learning_outcome=out.learning_outcome,
+            structured_findings=out.structured_findings, command_summary=out.command_summary,
+            spinal_violation=out.spinal_violation, approval_denied=out.approval_denied,
         )

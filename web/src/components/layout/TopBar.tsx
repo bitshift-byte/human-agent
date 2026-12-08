@@ -67,14 +67,14 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
         <span className="truncate text-sm font-medium text-[var(--fg-primary)]">
           {activePage === "neurons"
             ? "记忆与图谱"
-            : currentSession?.title || "新对话"}
+            : activePage === "organs" ? "专员管理" : currentSession?.title || "新对话"}
         </span>
 
         {activePage === "neurons" ? (
           <Badge tone="neutral" className="hidden sm:inline-flex font-mono">
             {neurons.length} 节点 · {liveSynapsesCount} 有效连线
           </Badge>
-        ) : pendingApprovalCount > 0 ? (
+        ) : activePage === "chat" && pendingApprovalCount > 0 ? (
           <button
             type="button"
             onClick={jumpToApproval}
@@ -83,7 +83,7 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
           >
             <Badge tone="danger">{pendingApprovalCount} 项待确认</Badge>
           </button>
-        ) : runningCount > 0 ? (
+        ) : activePage === "chat" && runningCount > 0 ? (
           <Badge tone="neural">{runningCount} 项执行中</Badge>
         ) : null}
       </div>

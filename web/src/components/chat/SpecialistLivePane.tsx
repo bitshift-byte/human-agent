@@ -302,7 +302,7 @@ function TaskLiveView({
     ? step.detail || (step.status === "pending" ? "等待执行" : "暂无执行记录")
     : (task.status === "running" && task.one_line_status) || "暂无执行记录";
   const revision = JSON.stringify({
-    selection, entries, paths: displayedPaths, waitingText,
+    selection, entries, paths: displayedPaths, waitingText, followups: task.followup_timeline,
   });
 
   useLayoutEffect(() => {
@@ -419,6 +419,25 @@ function TaskLiveView({
           className="min-h-0 min-w-0 flex-1 overflow-x-hidden overflow-y-auto overscroll-contain focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-neural)]"
         >
           <div ref={contentRef} className="min-w-0 space-y-4 px-3.5 py-3.5">
+            {Boolean(task.followup_timeline?.some((attempt) => attempt.round > 0)) && (
+              <section className="space-y-2" aria-label="大脑复核与追派">
+                <h3 className="text-xs font-semibold text-[var(--fg-primary)]">大脑复核与追派</h3>
+                <ol className="space-y-2 border-l border-[var(--border-subtle)] pl-3">
+                  {task.followup_timeline?.map((attempt) => (
+                    <li key={attempt.round} className="space-y-1 text-xs [overflow-wrap:anywhere]">
+                      <div className="flex flex-wrap gap-x-2 gap-y-1">
+                        <span className="font-medium text-[var(--fg-primary)]">{attempt.round ? `第 ${attempt.round} 次追派` : "初次派单"}</span>
+                        <span className="text-[var(--fg-secondary)]">{attempt.organ_name}</span>
+                        <span className="text-[var(--fg-secondary)]">{STATUS[attempt.status]?.label ?? attempt.status}</span>
+                      </div>
+                      {attempt.instruction && <p className="text-[var(--fg-secondary)]">{attempt.instruction}</p>}
+                      {attempt.summary && <p className="text-[var(--fg-primary)]">{attempt.summary}</p>}
+                      {attempt.reason && <p className="text-[var(--fg-secondary)]">{attempt.reason}</p>}
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            )}
             {entries.length > 0 && <Timeline entries={entries} structured={structured} />}
             {result && <TaskOutput key={stepId ?? task.task_id} label={step ? "步骤结果" : "任务结果"} text={result} />}
             {draft && (

@@ -140,3 +140,45 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 - 单测 `tests/test_task_context_pack.py` 覆盖偏好与 `doc_path` 下发、同话题产物过滤、跨话题隔离、`ask_peer` 零注入、LangGraph 历史“只读”字样不误拦本轮写文件、CLI 会话续跑与小脑回打跳过重复注入、`dispatch_plan` 偏好解析，以及旧 SQLite 快照恢复；`tests/test_architecture_guardrails.py` 校验包边界。执行 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v` 全量 183 项通过（跳过 13 项可选外部服务实测）。
 - 2026-12-06 在独立临时工作区用配置的真实 GLM 模型完成两轮连续任务复验：首轮录入“末行写版本代号 Aurora”偏好并依据 `notes/sprint.md` 生成 `reports/weekly.md`；次轮仅用指代词要求“把刚才生成的那份周报补一条依赖升级风险提示并更新原文件”，`task_*_react_trace.json` 核实专员自动收到包含用户原话、`current_goal`、已召回偏好、`本话题近期关联文件：reports/weekly.md` 及上一轮结论摘要的 `context_pack`，并原地更新文件保留三段式与末行代号。
+
+## 2026-12-08 动态专员、统一验收与追派
+
+### 设计目标
+
+《Human Agent 类脑设计图解 2.0》第 1–5 页规定总管维护轻量图谱、手脚在独立环境执行、运行结论回到总管，以及现实结果和脊髓硬规则分别负责学习与安全。动态专员规格把这些约束扩展到声明式角色、人工管理、试用晋升和多轮追派。
+
+### 入口与责任边界
+
+- 对话明确要求创建角色时，大脑提交声明式提议。工作台使用 `/api/organs` 创建、编辑手册并调整生命周期。这两条入口委托 `DynamicOrganManager` 校验模板、字段和配额。工作区手册位于 `.human-agent/organs/<organ_id>/SKILL.md`。桌面版保存在应用私有目录。手册内容在执行时读取，文件访问沿用项目的目录固定和防链接机制。
+- `SQLiteDynamicOrganStore` 在同一写事务内更新专员规格、图谱节点、归属突触与验收回执。试用与正式专员热接入总管和小脑。只读角色绑定受限工具集，工程与可选外部 CLI 复用原执行器。Git 工作树检查和合并都拒绝受保护路径的变更。合并审批引用的提交和目标版本由程序核对。 [SQLite 写事务](https://sqlite.org/lang_transaction.html)
+- `SupervisorBrain` 使用限长的 `OrganReportPacket` 复核专员结果，并向用户总结、追问材料、继续同一专员或转派。同一任务保留一张任务卡及各轮回执。未合并的工作树和 CLI 会话可以续用。已合并的任务使用程序回执确认交付。终端原始输出和工具轨迹留在执行日志中。大脑只接收状态、简短结论和产物位置。
+- 自动生成先检查当前是否存在可用垂直专员，再检查任务是否确有多步执行、模板权限、5 个试用和 20 个可路由角色的配额及同一领域淘汰后 24 小时冷却。用 `HUMAN_AGENT_AUTO_SPAWN_ORGAN` 配置 `auto`、`confirm` 或 `off`。自动绑定外部 CLI 要求显式开启 `HUMAN_AGENT_AUTO_SPAWN_CLI=1` 且对应运行器可用。
+- 可塑性以根任务和实际执行专员为单位结算。写工单根据实际改动、退出码、指定验收和批准后的合并结果计分。追派成功使用折减奖励，明确纠正只回写相应的已交付回执。图谱的试用探索补偿在已有命中时附加。夜间整理沿用现有 APScheduler 和本地时区，按同夜标识衰减，将无活跃角色转为休眠或归档，并在一次事务中收敛重复项。
+- Web 工作台按内置、正式、试用及休眠与淘汰显示专员。任务卡只显示当前状态和追派提示。运行详情可回看每轮指令和结论。
+
+### 失败行为与旧数据
+
+- 审批拒绝、脊髓违规、连续同错和两次追派上限由总管在采纳模型动作前处理。模型审阅超时或解析失败时通过总管发送程序回执。合并失败以工作树结果为准。正处于审批或复核的任务继续显示状态。
+- 动态提案超配额或权限不匹配时继续使用可用内置专员。操作手册缺失或不可读时使用一句话定位，运行详情提醒修复。常规 SQLite 或文件写入失败回滚规格和图谱，并在条件允许时恢复手册旧内容。这次实现的文件替换补偿覆盖进程可处理的异常。
+- 数据库启动用 `CREATE TABLE IF NOT EXISTS` 添加 `dynamic_organs` 及 `dynamic_organ_outcomes`。任务及睡眠回执的新增字段均有默认值。已淘汰节点与突触保留历史，复活创建新的有效归属突触。
+- 真实 Git 验收发现，目标工作区不再干净时，旧的提前退出路径会遗留引用锁。退出前让 Git 中止引用事务。在正式更新前刷新隔离索引的文件状态，支持工作区恢复干净后的下一次批准。
+
+### 改动文件
+
+- 契约与端口为 `human_agent/contracts/{__init__,decision_models,dynamic_organ_models,graph_models}.py` 与 `human_agent/ports/{__init__,dynamic_organ_store,llm_client,subagent_runtime}.py`。
+- 核心为 `human_agent/core/dynamic_organs/{__init__,gap,manager,nightly,plasticity}.py`、`human_agent/core/supervisor/{brain_loop,organ_review}.py`、`core/activation/spreader.py`、`core/orchestration/cerebellum.py`、`core/plasticity/scorer.py` 和 `core/spinal_guard/guard.py`。
+- 持久化和夜间整理为 `human_agent/adapters/storage/sqlite/{__init__,dynamic_organs,store}.py`、`human_agent/adapters/storage/sqlite/schema.sql`、`human_agent/adapters/sleep/{__init__,dynamic_specialists}.py` 和 `human_agent/adapters/sleep/consolidator/worker.py`。
+- 执行器与装配为 `human_agent/adapters/llm/openai_compat/{client,prompt_codec}.py`、`human_agent/adapters/subagent_runtime/langgraph_runner/{code_runtime,evidence,runner}.py`、`human_agent/adapters/subagent_runtime/cli_runner/{runtime,sandbox}.py`、`human_agent/adapters/subagent_runtime/command_sandbox/{__init__,workspace}.py`、`human_agent/adapters/subagent_runtime/worktree.py`、`human_agent/organs/dynamic/{__init__,organ}.py`、`human_agent/organs/cli_hands/__init__.py`、`human_agent/organs/{search_eyes,code_hands}/organ.py` 和 `human_agent/bootstrap/app.py`。
+- Web 和 API 为 `human_agent/dashboard/api/server.py`、`web/src/App.tsx`、`web/src/components/organs/{OrganEditor,OrgansPage}.tsx`、`web/src/components/layout/{CommandPalette,Sidebar,TopBar}.tsx`、`web/src/components/chat/{SpecialistLivePane,TurnItem}.tsx`、`web/src/store/useNeuralStore.ts` 和 `web/src/types/neural.ts`。
+- 新增 `tests/{test_dynamic_organs,test_organ_review,test_dynamic_organ_plasticity,test_dynamic_organ_sleep}.py`，扩展 `tests/{test_architecture_guardrails,test_worktree_manager}.py`。
+
+### 验证方式与实测证据
+
+- 逐阶段运行 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`，包含数据库迁移、写入回滚、并行配额、审批回执、验收故障及同夜重启。真实端口另接项目配置的 GLM 和本机隔离沙箱。
+- 两个独立 SQLite 工作区在 2026-12-08 14:43:56（Asia/Shanghai）经现有 APScheduler 实际触发。各自保存当晚成功回执，试用权重从 `0.62` 降到 `0.527`。重启并重跑同一夜间日期后均保持 `0.527`。
+- 真实试用工单首轮退出码 `1`，大脑保留同一根任务和工作树追派。下一轮退出码 `0`，最终合并前核对主工作区保持原值。批准后合并，摘要由 GLM 在最后一次复核生成。Chrome 刷新后仍从当前会话回放单张任务卡和两轮记录。
+- Chrome 用 1440×980 和 390×844 验证专员管理、手册编辑、锁定切换、转试用与转正、淘汰及复活。页面刷新后读回持久化手册和状态。构建用 `npm --prefix web run build`。
+- 旧 SQLite 副本通过完整性检查并从独立端口启动。Chrome 手动创建沙箱工程专员，发送单文件写工单。在批准按钮点击前读取目标文件为 `document_state=draft`。审核通过并合并后读取为 `document_state=archived`。网页刷新读回同一批准记录和大脑交付。
+- 自动试用专员首次经追派交付后记录 `+0.04`。服务重启后，以同一专员执行另一项独立写工单，一次通过隔离验收并获批准后记录 `+0.08`。SQLite 读回两条成功回执，专员和概念突触均为 `ACTIVE`，权重 `0.74`。
+- 第一阶段运行 294 项，跳过 8 项。第二阶段运行 303 项，跳过 8 项。最终命令运行 311 项，303 项通过，8 项按平台或 Docker 配置跳过。另启用真实 Docker 重跑，306 项通过，5 项按平台跳过。AST 架构门禁及前端构建通过。
+- 实测使用 LangGraph 内置执行器和 macOS 原生隔离，外部 CLI 绑定覆盖配置与既有执行器自动化用例。夜间自动提议属于规格中的可选能力，实际自动生成入口是当前任务的专员能力缺口。

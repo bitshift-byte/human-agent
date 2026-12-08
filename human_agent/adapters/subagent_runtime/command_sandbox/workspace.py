@@ -82,7 +82,7 @@ class WorkspaceFiles:
         if any(
             part == ".." or "\0" in part or part in _PRIVATE_NAMES
             or part.startswith((".env.", _WRITE_TEMP_PREFIX, _SNAPSHOT_TEMP_PREFIX))
-            or part.endswith(("_react_trace.json", "_cli.jsonl", "_changes.patch"))
+            or part.endswith(("_react_trace.json", "_cli.jsonl", "_changes.patch", "_verification.log"))
             for part in parts
         ):
             return False

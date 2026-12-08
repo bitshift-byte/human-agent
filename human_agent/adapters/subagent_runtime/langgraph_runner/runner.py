@@ -279,6 +279,7 @@ class LangGraphSubAgentRuntime:
         context_pack: TaskContextPack | None = None,
         writable: bool = True,
         scope_paths: Collection[str] = (),
+        allowed_tools: Collection[str] | None = None,
     ) -> SubAgentRunOutput:
         self._logs_dir.mkdir(parents=True, exist_ok=True)
         trace_file = self._logs_dir / f"{task_id}_react_trace.json"
@@ -406,6 +407,9 @@ class LangGraphSubAgentRuntime:
                 "项目说明、目录和对话运行日志不能充当所需原文。找不到时只调用 request_missing_input。"
             )
 
+        if allowed_tools is not None:
+            tools = [tool for tool in tools if tool.name in allowed_tools]
+
         shared_files = sorted(required_sources(source_needed, user_request)) if peer_review and source_needed else []
         named_shared_files = 0 < len(shared_files) <= 4 and not any(web_references(path) for path in shared_files)
         prechecked_sources = False
@@ -512,7 +516,8 @@ class LangGraphSubAgentRuntime:
                 )
             }
             if expected_result in {"command", "tests"}:
-                outcome, summary = command_outcome(expected_result, messages, user_request)
+                execution = command_outcome(expected_result, messages, user_request)
+                outcome, summary = execution.success, execution.display_text
                 if outcome and missing_outputs:
                     outcome = None
                     summary += "\n\n还没有生成指定文件。"
@@ -521,6 +526,7 @@ class LangGraphSubAgentRuntime:
                 return SubAgentRunOutput(
                     outcome is True, summary, trace_path, steps_taken=len(serialized_msgs),
                     artifact_paths=progress.artifact_paths, learning_outcome=outcome,
+                    exit_code=execution.exit_code, command_summary=execution.receipt,
                 )
             if expected_result == "file" and (missing_outputs or not progress.artifact_paths):
                 error = next((m.text for m in reversed(messages) if isinstance(m, ToolMessage)
@@ -540,6 +546,7 @@ class LangGraphSubAgentRuntime:
                 success=True,
                 one_line_summary=result_text,
                 trace_file_path=trace_path,
+                structured_findings=result_text[:800],
                 steps_taken=len(serialized_msgs),
                 artifact_paths=progress.artifact_paths,
                 learning_outcome=True if expected_result == "file" or (peer_review and verified_source) else None,

@@ -206,7 +206,8 @@ class CliSubAgentRuntime:
                 result.trace_file_path = str(log_path)
                 await self._run_in_checkout(ticket, skill, spec, cwd, state, log, result, read_only)
         finally:
-            if spec and spec.read_only and not ticket.defer_merge_approval and not result.needs_input:
+            if (spec and spec.read_only and not ticket.defer_merge_approval
+                    and not (ticket.root_task_id or result.needs_input)):
                 await self._cleanup(spec)
 
     async def _run_in_checkout(
@@ -222,6 +223,7 @@ class CliSubAgentRuntime:
             finished, cli_failed, text = await self._stream(command, env, cwd, ticket, log, result)
         if (state / "hook_denials.jsonl").exists():
             self._progress(ticket, "已拦截高危工具操作")
+            result.spinal_violation = True
             result.one_line_summary = "脊髓规则已拦截高危工具操作。请调整工单后重试。"
             return
         if not finished or cli_failed or result.exit_code:
@@ -242,6 +244,7 @@ class CliSubAgentRuntime:
             if self.on_tool_action and not await self.on_tool_action(
                 ticket.task_id, ticket.organ_id, ticket.verify_command,
             ):
+                result.approval_denied = True
                 result.verification_passed = False
                 result.one_line_summary = "验收命令未获批准，任务改动已保留。"
                 return
@@ -503,6 +506,8 @@ class CliSubAgentRuntime:
             "只读检查。" if read_only else "仅修改工单需要的文件，结束时给出一句话结果。",
             skill[:3000], f"工单\n{ticket.instruction}",
         ]
+        if ticket.cli_session_id and ticket.previous_attempt_summary:
+            sections.append(f"上次执行回执\n{ticket.previous_attempt_summary}")
         if ticket.context_pack is not None and not ticket.cli_session_id:
             rendered = ticket.context_pack.render(ticket.instruction)
             if rendered:

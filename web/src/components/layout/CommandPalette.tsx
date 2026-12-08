@@ -96,6 +96,14 @@ export function CommandPalette() {
                 </Command.Item>
 
                 <Command.Item
+                  onSelect={() => runAndClose(() => setActivePage("organs"))}
+                  className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                >
+                  <Cpu className="size-3.5 text-[var(--fg-secondary)]" aria-hidden="true" />
+                  专员管理
+                </Command.Item>
+
+                <Command.Item
                   onSelect={() => runAndClose(() => void toggleDnd())}
                   className="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >

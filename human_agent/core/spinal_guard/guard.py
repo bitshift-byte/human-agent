@@ -23,6 +23,8 @@ class SpinalGuard:
                 "批准后会在当前工作区初始化 Git 仓库并建立初始基线提交，随后在独立工作树继续执行任务。",
                 rule,
             )
+        elif rule == "spawn_dynamic_organ":
+            verdict = SafetyVerdict(False, "批准后将创建试用专员并派发当前工单。", rule)
         elif verdict.allowed and ticket.peer_capability is not None:
             verdict = SafetyVerdict(False, "批准后会把下方工单发送给共享空间里的同伴。", "peer_consultation")
         if not verdict.allowed:

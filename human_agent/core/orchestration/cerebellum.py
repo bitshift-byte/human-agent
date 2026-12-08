@@ -48,6 +48,7 @@ class CerebellumOrchestrator:
         save_patch: Callable[[str, WorktreeSpec, str, str], Awaitable[str | None]] | None = None,
         organ_records: OrganRecordStore | None = None,
         on_artifacts: Callable[[str, list[str]], None] | None = None,
+        on_outcomes: Callable[[str, list[tuple[OrganTicket, OrganResult]], OrganResult], None] | None = None,
     ) -> None:
         self._worktrees = worktrees
         self._board = board
@@ -56,14 +57,22 @@ class CerebellumOrchestrator:
         self._verify = verify
         self._on_step = on_step
         self._organ_ids = frozenset(organ_ids)
+        self._dynamic_organs: dict[str, bool] = {}
         self._save_patch = save_patch
         self._organ_records = organ_records
         self._on_artifacts = on_artifacts
+        self._on_outcomes = on_outcomes
         self._live: dict[tuple[str, str], LimbStatusRecord] = {}
 
     @property
     def organ_ids(self) -> frozenset[str]:
-        return self._organ_ids
+        return self._organ_ids.union(self._dynamic_organs)
+
+    def register_organ(self, organ_id: str, *, allows_writes: bool) -> None:
+        self._dynamic_organs[organ_id] = allows_writes
+
+    def unregister_organ(self, organ_id: str) -> None:
+        self._dynamic_organs.pop(organ_id, None)
 
     def report_progress(self, plan_id: str, step_id: str, text: str) -> None:
         key = (plan_id, step_id)
@@ -83,8 +92,12 @@ class CerebellumOrchestrator:
         try:
             if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", plan.plan_id):
                 raise ValueError("编排标识无效。")
-            ancestors = validate_limb_steps(plan.steps, self._organ_ids)
-            if any(step.organ_id == "organ_search_eyes" and step.expected_result != "inspect" for step in plan.steps):
+            ancestors = validate_limb_steps(plan.steps, self.organ_ids)
+            if any(
+                step.expected_result != "inspect"
+                and (step.organ_id == "organ_search_eyes" or self._dynamic_organs.get(step.organ_id) is False)
+                for step in plan.steps
+            ):
                 raise ValueError("检索专员只能执行检查步骤。")
             needs_baseline = bool(plan.verify_command) or any(step.expected_result != "inspect" for step in plan.steps)
             has_baseline = await asyncio.to_thread(self._worktrees.has_baseline)
@@ -106,9 +119,14 @@ class CerebellumOrchestrator:
                 self._on_step(step)
             failure = await self._run_steps(run)
             if failure:
-                result.one_line_summary = failure.one_line_summary
+                result.one_line_summary = failure.command_summary or failure.one_line_summary
                 result.needs_input = failure.needs_input
                 result.verification_passed = failure.verification_passed
+                result.verification_exit_code = failure.verification_exit_code
+                result.merge_approved = failure.merge_approved
+                result.baseline_approved = failure.baseline_approved
+                result.approval_denied = failure.approval_denied
+                result.spinal_violation = failure.spinal_violation
                 result.exit_code = failure.exit_code
                 result.lamp = SignalLamp.YELLOW if result.needs_input else SignalLamp.RED
                 if result.needs_input:
@@ -126,6 +144,11 @@ class CerebellumOrchestrator:
             result.one_line_summary = "编排遇到运行错误。可查看任务日志后重试。"
         if run:
             self._record_outcomes(run, result)
+            if self._on_outcomes:
+                try:
+                    self._on_outcomes(plan.plan_id, run.evidence, result)
+                except Exception:
+                    logger.exception("Could not persist dynamic specialist receipts for %s", plan.plan_id)
             result.artifact_paths = list(dict.fromkeys([
                 *result.artifact_paths, *(path for item in run.results.values() for path in item.artifact_paths),
             ]))
@@ -179,7 +202,8 @@ class CerebellumOrchestrator:
                 target_id = step.on_failure_retry_step
                 count = run.retries.get(key, 0)
                 if (
-                    not target_id or count >= step.max_retries or bad.needs_input
+                    not target_id or count >= step.max_retries or bad.needs_input or bad.approval_denied
+                    or bad.spinal_violation or False in (bad.merge_approved, bad.baseline_approved)
                     or not (bad.verification_passed is False or bad.exit_code != 0)
                 ):
                     return bad
@@ -266,6 +290,8 @@ class CerebellumOrchestrator:
             outcome = OrganResult(task_id, step.organ_id, False, "专员运行出错。", exit_code=-1, worktree=spec)
         finally:
             self._live.pop(key, None)
+        if outcome.spinal_violation and outcome.success:
+            outcome = replace(outcome, success=False, one_line_summary="专员触发安全拦截。")
         if step.expected_result == "code_change" and outcome.success and not (outcome.changed_files and outcome.commit_sha):
             outcome = replace(outcome, success=False, one_line_summary="写步骤没有可验收的提交。")
         if step.expected_result == "verify" and outcome.success and outcome.verification_passed is not True:
@@ -374,7 +400,8 @@ class CerebellumOrchestrator:
                     label = f"{label} 专员"
                 else:
                     label = "检索专员" if step.organ_id == "organ_search_eyes" else f"第 {index} 步"
-                summaries.append((label, run.results[step.step_id].one_line_summary))
+                receipt = run.results[step.step_id]
+                summaries.append((label, receipt.command_summary or receipt.one_line_summary))
             result.one_line_summary = plan_completion_feedback(summaries)
             await self._cleanup(run)
             return
@@ -430,6 +457,7 @@ class CerebellumOrchestrator:
     ) -> bool:
         for command in commands:
             if not await self._authorize(plan.plan_id, PLAN_ORGAN_ID, command):
+                result.approval_denied = True
                 result.verification_passed = False
                 result.one_line_summary = "集成验收命令未获批准。"
                 return False
@@ -437,7 +465,8 @@ class CerebellumOrchestrator:
             result.verification_exit_code = code
             result.verification_passed = code == 0
             if code != 0:
-                result.one_line_summary = f"集成验收失败。{output[:220]}"
+                result.verification_message = output[:220]
+                result.one_line_summary = f"集成验收失败（退出码 {code}）。"
                 return False
         return True
 

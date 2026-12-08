@@ -385,7 +385,8 @@ class DashboardServer:
                 await self._send_json(writer, 413, {"error": "请求内容太长"})
                 return
             body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
-            if method == "POST":
+            data: dict[str, Any] = {}
+            if method in {"POST", "PATCH"}:
                 data = json.loads(body_bytes or b"{}")
                 if not isinstance(data, dict):
                     await self._send_json(writer, 400, {"error": "请提供 JSON 对象"})
@@ -429,6 +430,10 @@ class DashboardServer:
 
             if method == "GET" and path == "/api/state":
                 await self._send_json(writer, 200, self.build_full_state())
+                return
+
+            if path == "/api/organs" or path.startswith("/api/organs/"):
+                await self._organ_request(writer, method, path, data)
                 return
 
             if method == "GET" and path == "/api/peers":
@@ -580,6 +585,41 @@ class DashboardServer:
         finally:
             self._client_writers.discard(writer)
             writer.close()
+
+    async def _organ_request(
+        self, writer: asyncio.StreamWriter, method: str, path: str, data: dict[str, Any],
+    ) -> None:
+        manager = self._brain.dynamic_organs
+        if manager is None:
+            await self._send_json(writer, 404, {"error": "专员管理当前不可用。"})
+            return
+        parts = path.split("/")[3:]
+        status = 200
+        try:
+            if not parts and method == "GET":
+                result = {"organs": self._brain.list_managed_organs()}
+            elif not parts and method == "POST":
+                status, result = 201, manager.create_manual(data).to_dict()
+            elif len(parts) == 1 and method == "PATCH":
+                result = manager.edit(parts[0], data).to_dict()
+            elif len(parts) == 2 and parts[1] == "skill" and method == "GET":
+                result = {"skill_markdown": manager.read_skill(parts[0])}
+            elif len(parts) == 2 and parts[1] == "lifecycle" and method == "POST":
+                if not isinstance(action := data.get("action"), str):
+                    raise ValueError("请提供生命周期操作。")
+                result = manager.lifecycle(parts[0], action).to_dict()
+            elif not parts or len(parts) == 1 or (len(parts) == 2 and parts[1] in {"skill", "lifecycle"}):
+                status, result = 405, {"error": "此专员接口不支持该请求方法。"}
+            else:
+                status, result = 404, {"error": "专员接口不存在。"}
+        except (KeyError, FileNotFoundError):
+            status, result = 404, {"error": "找不到指定专员或操作手册。"}
+        except ValueError as exc:
+            status, result = 400, {"error": str(exc)}
+        except OSError:
+            logger.exception("Could not access specialist registry files")
+            status, result = 503, {"error": "暂时无法访问专员操作手册。"}
+        await self._send_json(writer, status, result)
 
     async def _submit_chat(self, writer: asyncio.StreamWriter, data: dict[str, Any]) -> None:
         assert self._history is not None

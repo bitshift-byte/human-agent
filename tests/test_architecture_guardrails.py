@@ -50,62 +50,22 @@ class TestArchitectureGuardrails(unittest.TestCase):
 
     def test_cross_package_imports_use_public_package_doors(self) -> None:
         """External callers must import via subpackage `__init__.py`, never private internal `.py` modules."""
-        private_leaf_modules = {
-            "nerve_bus",
-            "spreader",
-            "guard",
-            "rules",
-            "scorer",
-            "desktop_builder",
-            "brain_loop",
-            "store",
-            "seed_data",
-            "client",
-            "prompt_codec",
-            "worker",
-            "loader",
-            "organ",
-            "server",
-            "heartbeat",
-            "shell",
-            "logger",
-            "env_loader",
-            "toolset",
-            "runner",
-            "provider",
-            "code_runtime",
-            "backend",
-            "command_models",
-            "command_support",
-            "native_os",
-            "linux_native",
-            "windows_native",
-            "micro_vm",
-            "mesh_transport",
-            "desktop_settings",
-            "system_keyring",
-            "desktop_models",
-            "runtime_settings",
-            "redis_transport",
-            "identity_crypto",
-            "lan_mdns",
-            "ws_relay",
-            "file_access",
-            "snapshot_worktree",
-            "structured_edits",
-            "stdio",
-            "worktree_artifacts",
-        }
         violations: list[str] = []
 
         for py_file in sorted(PKG_ROOT.rglob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.ImportFrom) and node.level == 0 and node.module:
-                    parts = node.module.split(".")
-                    if parts[0] == "human_agent" and len(parts) >= 3 and parts[-1] in private_leaf_modules:
+                    names = [node.module]
+                elif isinstance(node, ast.Import):
+                    names = [item.name for item in node.names]
+                else:
+                    continue
+                for name in names:
+                    parts = name.split(".")
+                    if parts[0] == "human_agent" and PKG_ROOT.joinpath(*parts[1:]).with_suffix(".py").is_file():
                         rel = py_file.relative_to(REPO_ROOT)
-                        violations.append(f"{rel}: bypassed package __init__.py via '{node.module}'")
+                        violations.append(f"{rel}: bypassed package __init__.py via '{name}'")
 
         self.assertEqual(violations, [], "Package boundary bypass detected:\n" + "\n".join(violations))
 

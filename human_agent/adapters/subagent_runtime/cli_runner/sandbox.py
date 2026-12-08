@@ -72,6 +72,7 @@ class NativeCliSandbox:
             (allow file-write* {allowed} (literal "/dev/null"))
             (deny file-write* {configs})
             (deny file-read-data file-write* (regex #"/(\\.git|\\.env[^/]*|\\.ssh|\\.aws|\\.docker|\\.netrc|\\.npmrc)(/|$)"))
+            (deny file-read-data file-write* (regex #"/[.]human-agent/organs(/|$)"))
             (allow file-read-data (literal {git_pointer}))
             (allow network-outbound (remote ip "localhost:{settings.gateway_port}"))
             {service}

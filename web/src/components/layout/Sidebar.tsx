@@ -189,6 +189,20 @@ export function Sidebar() {
               {neuronsCount}
             </span>
           </button>
+          <button type="button" onClick={() => setActivePage("organs")}
+            aria-current={activePage === "organs" ? "page" : undefined}
+            className={cn(
+              "flex w-full cursor-pointer items-center justify-between rounded-lg border px-2.5 py-1.5 text-xs font-medium transition-colors",
+              activePage === "organs"
+                ? "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-2xs"
+                : "border-transparent text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]",
+            )}>
+            <span className="flex items-center gap-2">
+              <Cpu className="size-3.5" strokeWidth={1.75} aria-hidden="true" />
+              专员管理
+            </span>
+            <Kbd>⌘3</Kbd>
+          </button>
         </nav>
 
         {/* Durable Sessions List */}

@@ -60,6 +60,9 @@ class WorktreeManagerTest(unittest.TestCase):
         (self.root / "hello.txt").write_text("user change\n")
         self.assertFalse(self.manager.merge_to_main(first.branch_name, "finish", expected_commit=new_tip))
         self.assertEqual((self.root / "hello.txt").read_text(), "user change\n")
+        (self.root / "hello.txt").write_text("original\n")
+        self.assertTrue(self.manager.merge_to_main(first.branch_name, "retry", expected_commit=new_tip))
+        self.assertEqual((self.root / "hello.txt").read_text(), "new\n")
 
     def test_non_git_nested_directory_and_unsafe_paths_are_rejected(self):
         nested = self.root / "child"

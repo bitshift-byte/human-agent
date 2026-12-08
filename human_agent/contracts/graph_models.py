@@ -101,6 +101,7 @@ class ActivationTrace:
     top_nodes: list[ActivatedNode]
     traversed_edges: list[str]
     elapsed_ms: float
+    organ_energies: dict[str, float] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -121,6 +122,7 @@ class SleepReport:
     distilled_count: int = 0
     success: bool = True
     organ_profile_changes: list[str] = field(default_factory=list)
+    organ_lifecycle_changes: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

@@ -243,7 +243,12 @@ function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
       )}
     >
       {icon}
-      <span className="shrink-0 font-medium text-[var(--fg-primary)]">{task.organ_name}</span>
+      <span className="min-w-0 truncate font-medium text-[var(--fg-primary)]">
+        {task.organ_status === "trial" ? "试用专员 · " : ""}{task.organ_name}
+      </span>
+      {Boolean(task.followup_timeline?.some((attempt) => attempt.round > 0)) && (
+        <span className="shrink-0 text-[11px] text-[var(--fg-secondary)]">已追派</span>
+      )}
       <span className="min-w-0 flex-1 truncate text-[var(--fg-secondary)]">{summary}</span>
       <span className="flex shrink-0 items-center gap-1 font-medium text-[var(--accent-neural)]">
         {active ? "查看实况" : "查看回放"}

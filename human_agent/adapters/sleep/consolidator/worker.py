@@ -2,9 +2,6 @@
 
 from __future__ import annotations
 
-from human_agent.adapters.sleep import OrganProfileDistiller
-from human_agent.contracts import CLI_PROFILE_EDGE_PREFIXES
-
 import asyncio
 import hashlib
 import json
@@ -19,7 +16,10 @@ import httpx
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
+from human_agent.adapters.sleep import DynamicOrganSleep, OrganProfileDistiller
 from human_agent.contracts import (
+    CLI_PROFILE_EDGE_PREFIXES,
+    DYNAMIC_ORGAN_EDGE_PREFIX,
     EventKind,
     LearnedHabitSpec,
     NeuralEvent,
@@ -83,6 +83,7 @@ class SleepConsolidator:
         base_url: str | None = None,
         sleep_model: str | None = None,
         organ_distiller: OrganProfileDistiller | None = None,
+        dynamic_organ_sleep: DynamicOrganSleep | None = None,
     ) -> None:
         self._sleep_lock = asyncio.Lock()
         self._store = store
@@ -90,6 +91,7 @@ class SleepConsolidator:
         self._logs_dir = logs_dir
         self._plasticity = SynapticPlasticity()
         self._organ_distiller = organ_distiller
+        self._dynamic_organ_sleep = dynamic_organ_sleep
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
         self._base_url = (
             base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -122,6 +124,7 @@ class SleepConsolidator:
                     summary=f"模型复盘失败（{type(exc).__name__}），本批对话记录将在下次睡眠时重试。",
                     success=False,
                     organ_profile_changes=changes,
+                    organ_lifecycle_changes=(self._dynamic_organ_sleep.run(scheduled_night) if self._dynamic_organ_sleep else []),
                 )
                 return self._publish_report(report, SignalLamp.YELLOW)
             return self._run_structural_hygiene(new_habit_ids, scheduled_night=scheduled_night, organ_changes=changes)
@@ -246,7 +249,7 @@ class SleepConsolidator:
 
         # 1. Decay unverified trial synapses & prune cobwebs BEFORE merging live habits
         for syn in self._store.list_synapses(include_expired=False):
-            if syn.edge_id.startswith((PEER_EDGE_ID_PREFIX, *CLI_PROFILE_EDGE_PREFIXES)):
+            if syn.edge_id.startswith((PEER_EDGE_ID_PREFIX, DYNAMIC_ORGAN_EDGE_PREFIX, *CLI_PROFILE_EDGE_PREFIXES)):
                 continue
             if scheduled_night is not None and syn.last_decay_night is not None and scheduled_night <= syn.last_decay_night:
                 continue
@@ -294,6 +297,9 @@ class SleepConsolidator:
         )
         if organ_changes:
             summary += f"已整理 {len(organ_changes)} 项专员战绩与协作记录。"
+        lifecycle = self._dynamic_organ_sleep.run(scheduled_night) if self._dynamic_organ_sleep else []
+        if lifecycle:
+            summary += f"动态专员状态与信用调整 {len(lifecycle)} 项。"
         report = SleepReport(
             merged_count=merged_count,
             decayed_count=decayed_count,
@@ -301,6 +307,7 @@ class SleepConsolidator:
             summary=summary,
             distilled_count=distilled_count,
             organ_profile_changes=list(organ_changes or []),
+            organ_lifecycle_changes=lifecycle,
         )
         return self._publish_report(report, SignalLamp.GREEN)
 

@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from collections.abc import Mapping
 
 from human_agent.contracts import (
+    ROUTABLE_ORGAN_STATUSES,
     ActivatedNode,
+    DynamicOrganSpec,
+    NeuronType,
+    OrganLifecycleStatus,
     ActivationTrace,
     Neuron,
     Synapse,
@@ -35,10 +40,15 @@ class SpreadingActivator:
         self._damping = damping
         self._max_hops = max(0, min(max_hops, 2))
 
-    def activate(self, store: GraphStore, cue_text: str, top_k: int = 3) -> ActivationTrace:
+    def activate(
+        self, store: GraphStore, cue_text: str, top_k: int = 3,
+        *, organ_specs: Mapping[str, DynamicOrganSpec] | None = None,
+    ) -> ActivationTrace:
+        organ_specs = organ_specs or {}
+        inactive = {organ_id for organ_id, spec in organ_specs.items() if spec.status not in ROUTABLE_ORGAN_STATUSES}
         t0 = time.perf_counter()
         semantic_hits = store.search_dendrite_seeds(cue_text, limit=self._CANDIDATE_LIMIT)
-        neuron_map = {n.neuron_id: n for n in store.get_neurons(semantic_hits) if n.retired_at is None}
+        neuron_map = {n.neuron_id: n for n in store.get_neurons(semantic_hits) if n.retired_at is None and n.neuron_id not in inactive}
 
         # Score exact cues only within the store's indexed candidate set.
         query_lower = cue_text.lower()
@@ -65,7 +75,7 @@ class SpreadingActivator:
             neighbor_ids = {node_id for syn in synapses for node_id in (syn.from_id, syn.to_id)}
             neuron_map.update({
                 n.neuron_id: n for n in store.get_neurons(neighbor_ids - neuron_map.keys())
-                if n.retired_at is None
+                if n.retired_at is None and n.neuron_id not in inactive
             })
             adj: dict[str, list[tuple[str, Synapse, float]]] = defaultdict(list)
             for syn in synapses:
@@ -93,6 +103,11 @@ class SpreadingActivator:
                             via_edges[target_id].append(syn.edge_id)
             frontier = next_frontier
 
+        for organ_id, spec in organ_specs.items():
+            graph_energy = energy.get(organ_id, 0.0)
+            if spec.status == OrganLifecycleStatus.TRIAL and graph_energy >= 0.35:
+                energy[organ_id] = min(1.25, graph_energy + 0.15 / (1 + spec.total_runs))
+
         ranked = sorted(
             ((nid, val) for nid, val in energy.items() if val >= 0.18 and nid in neuron_map),
             key=lambda item: (-item[1], item[0]),
@@ -117,6 +132,7 @@ class SpreadingActivator:
             top_nodes=top_nodes,
             traversed_edges=sorted(traversed),
             elapsed_ms=elapsed_ms,
+            organ_energies={nid: value for nid, value in energy.items() if neuron_map[nid].neuron_type == NeuronType.ORGAN},
         )
 
     @staticmethod

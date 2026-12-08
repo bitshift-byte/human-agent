@@ -102,6 +102,36 @@ export type OrganStreamPayload = {
   | { kind: "message"; text: string }
 );
 
+export type OrganLifecycle = "active" | "trial" | "dormant" | "retired";
+export type OrganOrigin = "builtin" | "manual" | "brain_generated";
+
+export interface ManagedOrgan {
+  organ_id: string;
+  display_name: string;
+  core_summary: string;
+  trigger_cues: string[];
+  origin: OrganOrigin;
+  status: OrganLifecycle;
+  capability_profile?: "research_readonly" | "workspace_inspect" | "engineering_sandbox" | "cli_delegate";
+  pinned: boolean;
+  weight: number | null;
+  total_passed: number;
+  total_failed: number;
+  available?: boolean;
+}
+
+export interface OrganAttempt {
+  round: number;
+  organ_id: string;
+  organ_name: string;
+  status: string;
+  instruction?: string;
+  summary?: string;
+  review?: "deliver" | "ask_user" | "followup_same_organ" | "handoff_other_organ";
+  reason?: string;
+  updated_at: string;
+}
+
 export interface ActiveTaskItem {
   task_id: string;
   organ_id: string;
@@ -125,6 +155,9 @@ export interface ActiveTaskItem {
   feed?: TaskFeedItem[];
   final_text?: string;
   step_outputs?: Record<string, string>;
+  followup_timeline?: OrganAttempt[];
+  organ_status?: OrganLifecycle;
+  organ_origin?: OrganOrigin;
 }
 
 export interface DesktopSnapshot {
@@ -218,6 +251,7 @@ export interface SleepReport {
   pruned_count: number;
   distilled_count: number;
   summary: string;
+  organ_lifecycle_changes?: string[];
 }
 
 export interface PlasticityNotice {

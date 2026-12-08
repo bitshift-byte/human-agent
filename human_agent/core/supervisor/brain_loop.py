@@ -7,7 +7,7 @@ import logging
 import re
 import uuid
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Awaitable, Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
@@ -15,6 +15,15 @@ from human_agent.contracts import (
     ActionType,
     ActiveTaskItem,
     BrainDecision,
+    BrainReviewAction,
+    BrainReviewDecision,
+    DynamicOrganSpec,
+    OrganCapabilityProfile,
+    OrganOrigin,
+    ROUTABLE_ORGAN_STATUSES,
+    OrganReportPacket,
+    OrganOutcome,
+    SpecialistProposal,
     CLI_ORGAN_LABELS,
     DesktopSnapshot,
     EventKind,
@@ -47,12 +56,20 @@ from human_agent.contracts import (
 )
 from human_agent.core.activation import SpreadingActivator
 from human_agent.core.bus import NerveBus
+from human_agent.core.dynamic_organs import (
+    WRITE_RESULTS, DynamicOrganManager, OrganPlasticityEngine, explicit_specialist_creation,
+    has_specialist_gap,
+)
 from human_agent.core.orchestration import CerebellumOrchestrator, PlanOrgan
 from human_agent.core.plasticity import SynapticPlasticity, execution_record
 from human_agent.core.spinal_guard import SpinalGuard
-from human_agent.ports import ConversationStore, GraphStore, LLMClient, OrganPlugin, OrganRecordStore, PeerCollaboration, TopicRouter
+from human_agent.ports import (
+    ConversationStore, GraphStore, LLMClient, OrganPlugin, OrganRecordStore, OrganResultReviewer,
+    PeerCollaboration, TopicRouter,
+)
 
 from .desktop_builder import DesktopBuilder
+from .organ_review import allowed_review_actions, approval_rejected, build_report, continuation_ticket
 
 _CORRECTION = re.compile(r"^(?:刚才(?:那个|的结果)?[，, ]*)?(?:不对|搞错了|做错了|别这样)(?:$|[。！!，,：:\s])")
 _EXPLICIT_LOOKUP = re.compile(
@@ -66,6 +83,8 @@ _AFTER_LOOKUP_ACTION = re.compile(
 )
 _RECENT_QUESTION = re.compile(r"(?:刚才|刚刚|上次|前面|之前)[^。！？?\n]{0,50}(?:记得|想起|忘了|是什么|是哪)")
 MAX_RECALL_STEPS = 2
+_GENERAL_ORGANS = frozenset({*CLI_ORGAN_LABELS, "organ_acp", "organ_search_eyes", "organ_code_hands"})
+_ENGINEERING_RESULTS = WRITE_RESULTS | {"command", "tests", "verify"}
 logger = logging.getLogger(__name__)
 
 
@@ -74,6 +93,24 @@ class _ToolApproval:
     parent_task_id: str
     action: str
     decision: asyncio.Future[bool]
+    rule: str
+    attempt_id: str
+
+
+@dataclass(slots=True)
+class _SpawnApproval:
+    proposal: SpecialistProposal
+    ticket: OrganTicket
+    fallback: OrganPlugin | None
+    existing: ActiveTaskItem | None = None
+
+
+@dataclass(slots=True)
+class _DeferredOrganNotice:
+    message: str
+    scope: dict[str, Any]
+    topic_id: str | None
+    credit: tuple[str, str] | None
 
 
 @dataclass(slots=True)
@@ -83,6 +120,7 @@ class _ConversationContext:
     last_used_edges: list[str] = field(default_factory=list)
     pending_peer_topics: dict[str, tuple[str, str]] = field(default_factory=dict)
     pending_cli_topics: dict[str, OrganTicket] = field(default_factory=dict)
+    last_dynamic_pass: dict[str, tuple[str, str]] = field(default_factory=dict)
 
 
 def _scope(session_id: str | None, request_id: str | None) -> dict[str, str]:
@@ -228,6 +266,17 @@ class SupervisorBrain:
         self._contexts: dict[str, _ConversationContext] = {}
 
         self._organs: dict[str, OrganPlugin] = {}
+        self.dynamic_organs: DynamicOrganManager | None = None
+        self._dynamic_factory: Callable[[DynamicOrganSpec], OrganPlugin] | None = None
+        self._dynamic_specs: dict[str, DynamicOrganSpec] = {}
+        self._all_dynamic_specs: dict[str, DynamicOrganSpec] = {}
+        self._spawn_approvals: dict[str, _SpawnApproval] = {}
+        self._held_followups: dict[str, ActiveTaskItem] = {}
+        self._spinal_violations: set[str] = set()
+        self._reviews: set[str] = set()
+        self._incomplete_attempts: dict[str, dict[str, tuple[OrganTicket, OrganResult]]] = {}
+        self._running_tickets: dict[str, OrganTicket] = {}
+        self._release_review_checkout: Callable[[WorktreeSpec], Awaitable[None]] | None = None
         self._plan_organ: PlanOrgan | None = None
         self._plan_children: dict[str, OrganTicket] = {}
         self._peers: PeerCollaboration | None = None
@@ -239,7 +288,7 @@ class SupervisorBrain:
         self._tool_approvals: dict[str, _ToolApproval] = {}
         self._rejected_actions: set[tuple[str, str]] = set()
         self._focus_dnd_mode: bool = False
-        self._deferred_yellow_notices: list[tuple[str, dict[str, Any]]] = []
+        self._deferred_yellow_notices: list[_DeferredOrganNotice] = []
 
         self._bus.subscribe(EventKind.USER_MESSAGE, self._on_user_message, conversation=True)
         self._bus.subscribe(EventKind.ORGAN_RESULT, self._on_organ_result)
@@ -258,6 +307,13 @@ class SupervisorBrain:
     def is_idle(self) -> bool:
         return not (self._answering or self._bus.waiting_for_conversation or self._active_tasks)
 
+    def busy_organ_ids(self) -> set[str]:
+        return {
+            *(task.organ_id for task in self._active_tasks.values()),
+            *(ticket.organ_id for ticket in self._plan_children.values()),
+            *(organ.organ_id for organ in self._held_organs.values()),
+        }
+
     def set_peer_collaboration(self, peers: PeerCollaboration) -> None:
         self._peers = peers
 
@@ -269,14 +325,21 @@ class SupervisorBrain:
         if organ is None:
             return OrganResult(ticket.task_id, ticket.organ_id, False, "此专员不可用。", exit_code=-1)
         self._plan_children[ticket.task_id] = ticket
+        self._mark_dynamic_use(ticket.organ_id)
         try:
             result = await organ.execute(ticket)
+            prefix = f"{ticket.step_id} · {ticket.organ_id}\n"
+            result.approval_denied |= any(
+                parent == ticket.plan_id and action.startswith(prefix) for parent, action in self._rejected_actions
+            )
+            result.spinal_violation |= ticket.task_id in self._spinal_violations
             item = self._active_tasks.get(ticket.plan_id) if ticket.plan_id else None
             if item is not None and ticket.step_id and (not result.success or ticket.step_id not in item.step_outputs):
                 item.step_outputs[ticket.step_id] = result.one_line_summary
             return result
         finally:
             self._plan_children.pop(ticket.task_id, None)
+            self._spinal_violations.discard(ticket.task_id)
 
     def report_plan_step(self, record: LimbStatusRecord) -> None:
         item = self._active_tasks.get(record.plan_id)
@@ -337,6 +400,70 @@ class SupervisorBrain:
         )
         self._store.upsert_neuron(organ_neuron)
 
+    def set_review_cleanup(self, release: Callable[[WorktreeSpec], Awaitable[None]]) -> None:
+        self._release_review_checkout = release
+
+    def _cleanup_review_checkout(self, result: OrganResult) -> None:
+        if result.worktree and result.worktree.read_only and self._release_review_checkout:
+            bg = asyncio.create_task(self._release_review_checkout(result.worktree))
+            self._bg_tasks.add(bg)
+            bg.add_done_callback(self._bg_tasks.discard)
+
+    def set_dynamic_organs(
+        self, manager: DynamicOrganManager, factory: Callable[[DynamicOrganSpec], OrganPlugin],
+    ) -> None:
+        self.dynamic_organs = manager
+        self._dynamic_factory = factory
+        self.refresh_dynamic_organs()
+
+    def unregister_organ(self, organ_id: str) -> None:
+        self._organs.pop(organ_id, None)
+        if self._plan_organ:
+            self._plan_organ.cerebellum.unregister_organ(organ_id)
+
+    def refresh_dynamic_organs(self) -> None:
+        if self.dynamic_organs is None or self._dynamic_factory is None:
+            return
+        self._all_dynamic_specs = {spec.organ_id: spec for spec in self.dynamic_organs.store.list_specs()}
+        specs = {organ_id: spec for organ_id, spec in self._all_dynamic_specs.items() if spec.status in ROUTABLE_ORGAN_STATUSES}
+        for organ_id in self._dynamic_specs.keys() - specs.keys():
+            self.unregister_organ(organ_id)
+        for organ_id, spec in specs.items():
+            if spec != self._dynamic_specs.get(organ_id) or organ_id not in self._organs:
+                # The registry already wrote the neuron and synapse in its transaction.
+                self._organs[organ_id] = self._dynamic_factory(spec)
+            if self._plan_organ:
+                if self._organ_availability(self._organs[organ_id])["available"]:
+                    self._plan_organ.cerebellum.register_organ(
+                        organ_id, allows_writes=spec.capability_profile in {
+                            OrganCapabilityProfile.ENGINEERING_SANDBOX, OrganCapabilityProfile.CLI_DELEGATE,
+                        },
+                    )
+                else:
+                    self._plan_organ.cerebellum.unregister_organ(organ_id)
+        self._dynamic_specs = specs
+
+    def list_managed_organs(self) -> list[dict[str, Any]]:
+        dynamic = self.dynamic_organs.store.list_specs() if self.dynamic_organs is not None else []
+        return [
+            {
+                "organ_id": organ.organ_id, "display_name": organ.display_name,
+                "core_summary": self._organ_summary(organ), "trigger_cues": list(organ.trigger_cues),
+                "origin": OrganOrigin.BUILTIN.value, "status": "active", "weight": None, "pinned": True,
+                "total_passed": 0, "total_failed": 0, **self._organ_availability(organ),
+            }
+            for organ in self._organs.values() if organ.organ_id not in self._dynamic_specs
+        ] + [spec.to_dict() for spec in dynamic]
+
+    def _describe_candidate(self, organ: OrganPlugin) -> dict[str, str]:
+        spec = self._dynamic_specs.get(organ.organ_id)
+        return {
+            "organ_id": organ.organ_id, "display_name": organ.display_name, "core_summary": self._organ_summary(organ),
+            "origin": spec.origin.value if spec else OrganOrigin.BUILTIN.value,
+            "status": spec.status.value if spec else "active",
+            **({"capability_profile": spec.capability_profile.value} if spec else {}),
+        }
+
     def sync_organ_profiles(self) -> None:
         if self._organ_records is None:
             return
@@ -355,6 +482,7 @@ class SupervisorBrain:
     def get_status_snapshot(self) -> dict[str, Any]:
         return {
             "llm_provider": self._llm.provider_name,
+            "available_plan_organs": sorted(self._plan_organ.cerebellum.organ_ids) if self._plan_organ else [],
             "focus_dnd_mode": self._focus_dnd_mode,
             "active_tasks": [t.to_dict() for t in self._active_tasks.values()],
             "recent_tasks": [t.to_dict() for t in self._recent_tasks],
@@ -366,7 +494,7 @@ class SupervisorBrain:
                 }
                 for hold in self._spinal.list_held()
             ],
-            "deferred_yellow": [text for text, _ in self._deferred_yellow_notices],
+            "deferred_yellow": [notice.message for notice in self._deferred_yellow_notices],
             "registered_organs": [
                 {
                     "organ_id": o.organ_id,
@@ -423,7 +551,7 @@ class SupervisorBrain:
         kind = entry.get("kind")
         payload: dict[str, Any] = {
             "kind": kind,
-            "task_id": target_id,
+            "task_id": item.task_id,
             "organ_id": organ_id,
             "organ_name": organ_name,
             **({"step_id": step_id} if step_id else {}),
@@ -485,13 +613,14 @@ class SupervisorBrain:
         pending = self._tool_approvals.get(approval_id)
         if pending is None:
             return {}
-        parent = self._active_tasks[pending.parent_task_id]
-        return {"parent_task_id": pending.parent_task_id, "user_request": parent.request}
+        parent = self._active_tasks.get(pending.parent_task_id)
+        return {"parent_task_id": parent.task_id, "user_request": parent.request} if parent else {}
 
     async def authorize_tool_action(
         self, task_id: str, organ_id: str, instruction: str, *, rule: str | None = None,
     ) -> bool:
         """Inspect the actual tool arguments before letting the suspended call run."""
+        attempt_id = task_id
         child = self._plan_children.get(task_id)
         if child and child.organ_id == organ_id and child.plan_id and self._plan_organ:
             instruction = f"{child.step_id} · {organ_id}\n{instruction}"
@@ -507,7 +636,7 @@ class SupervisorBrain:
         if verdict.allowed:
             return True
         decision = asyncio.get_running_loop().create_future()
-        self._tool_approvals[ticket.task_id] = _ToolApproval(task_id, instruction, decision)
+        self._tool_approvals[ticket.task_id] = _ToolApproval(task_id, instruction, decision, verdict.matched_rule, attempt_id)
         task.status = "held"
         task.one_line_status = "等待工具审批"
         task.activity.append(task.one_line_status)
@@ -516,7 +645,7 @@ class SupervisorBrain:
         self._bus.emit_nowait(NeuralEvent(
             EventKind.SPINAL_HOLD, SignalLamp.RED, "spinal_guard",
             {
-                "task_id": ticket.task_id, "parent_task_id": task_id, "organ_id": organ_id,
+                "task_id": ticket.task_id, "parent_task_id": task.task_id, "organ_id": organ_id,
                 "organ_name": task.organ_name, "user_request": task.request,
                 "instruction": instruction, "reason": verdict.reason, "matched_rule": verdict.matched_rule,
                 **scope,
@@ -533,7 +662,7 @@ class SupervisorBrain:
                 self._spinal.pop_held_ticket(ticket.task_id)
                 self._bus.emit_nowait(NeuralEvent(
                     EventKind.SPINAL_RELEASED, SignalLamp.GREEN, "spinal_guard",
-                    {"task_id": ticket.task_id, "parent_task_id": task_id, "approved": False,
+                    {"task_id": ticket.task_id, "parent_task_id": task.task_id, "approved": False,
                      "interrupted": True, **scope},
                 ))
 
@@ -568,14 +697,15 @@ class SupervisorBrain:
         notices = list(self._deferred_yellow_notices)
         self._deferred_yellow_notices.clear()
         unscoped = []
-        for text, scope in notices:
-            if scope.get("session_id"):
-                self._emit_reply(text, SignalLamp.YELLOW, extra={**scope, "deferred_flush": True})
+        for notice in notices:
+            self._note_visible_organ_result(notice.scope.get("session_id"), notice.topic_id, notice.credit)
+            if notice.scope.get("session_id"):
+                self._emit_reply(notice.message, SignalLamp.YELLOW, extra={**notice.scope, "deferred_flush": True})
             else:
-                unscoped.append(text)
+                unscoped.append(notice.message)
         if unscoped:
             self._emit_reply("\n\n".join(unscoped), SignalLamp.YELLOW, extra={"deferred_flush": True})
-        return [text for text, _ in notices]
+        return [notice.message for notice in notices]
 
     def _context(self, session_id: str | None) -> _ConversationContext:
         if session_id is None:
@@ -592,6 +722,9 @@ class SupervisorBrain:
             context.last_used_edges = saved["last_used_edges"]
             context.pending_peer_topics = {
                 topic: (item[0], item[1]) for topic, item in saved.get("pending_peer_topics", {}).items()
+            }
+            context.last_dynamic_pass = {
+                topic: (item[0], item[1]) for topic, item in saved.get("last_dynamic_pass", {}).items()
             }
             for topic, item in saved.get("pending_cli_topics", {}).items():
                 raw_plan = item.get("limb_plan")
@@ -645,6 +778,7 @@ class SupervisorBrain:
                 "last_used_edges": context.last_used_edges,
                 "pending_peer_topics": context.pending_peer_topics,
                 "pending_cli_topics": {topic: asdict(ticket) for topic, ticket in context.pending_cli_topics.items()},
+                "last_dynamic_pass": context.last_dynamic_pass,
             })
         except Exception:
             logger.exception("Failed to save conversation context for %s", session_id)
@@ -819,9 +953,21 @@ class SupervisorBrain:
         scope = _scope(session_id, reply_to)
         context = self._context(session_id)
         self.sync_organ_profiles()
+        self.refresh_dynamic_organs()
+        wake_message = ""
+        if self.dynamic_organs:
+            try:
+                revived = self.dynamic_organs.wake_named(text)
+                if revived and revived[1]:
+                    wake_message = f"已恢复「{revived[0].display_name}」。"
+            except ValueError as exc:
+                wake_message = str(exc)
 
         # Step 1: Millisecond spreading activation (HippoRAG 2 style)
-        trace = await asyncio.to_thread(self._activator.activate, self._store, text, top_k=3)
+        trace = await asyncio.to_thread(
+            self._activator.activate, self._store, text, top_k=3,
+            **({"organ_specs": self._all_dynamic_specs} if self._all_dynamic_specs else {}),
+        )
         self._bus.emit_nowait(
             NeuralEvent(
                 kind=EventKind.NEURON_ACTIVATED,
@@ -859,9 +1005,21 @@ class SupervisorBrain:
                 for edge in self._store.get_adjacent_synapses([active.neuron.neuron_id], limit_per_direction=12)
             )
         ]
-        for candidate in desktop.available_organs:
-            if candidate["organ_id"] in CLI_ORGAN_LABELS:
-                candidate["core_summary"] = self._organ_summary(self._organs[candidate["organ_id"]])
+        desktop.available_organs = [
+            self._describe_candidate(organ) for organ in self._organs.values()
+            if self._organ_availability(organ)["available"]
+        ]
+        desktop.manual_specialist_available = self.dynamic_organs is not None and explicit_specialist_creation(text)
+        vertical_ids = {
+            organ.organ_id for organ in self._organs.values()
+            if organ.organ_id not in _GENERAL_ORGANS and self._organ_availability(organ)["available"]
+        }
+        if self.dynamic_organs is not None:
+            desktop.allow_auto_cli = self.dynamic_organs.auto_spawn_cli
+            desktop.specialist_gap = (
+                self.dynamic_organs.auto_spawn != "off" and not desktop.manual_specialist_available
+                and has_specialist_gap(text, trace.organ_energies, vertical_ids)
+            )
         if self._peers and desktop.is_material_followup and desktop.topic_id in context.pending_peer_topics:
             peer_id, capability = context.pending_peer_topics[desktop.topic_id]
             desktop.available_peers = [
@@ -869,9 +1027,16 @@ class SupervisorBrain:
                 if peer.peer_id == peer_id and peer.capability == capability
             ]
         self._emit_desktop(desktop, scope)
+        if wake_message:
+            context.last_dynamic_pass.pop(desktop.topic_id, None)
+            context.desktop.append_turn("user", text, topic_id=desktop.topic_id, request_id=reply_to)
+            context.desktop.append_turn("assistant", wake_message, topic_id=desktop.topic_id, request_id=reply_to)
+            self._emit_reply(wake_message, SignalLamp.YELLOW, extra={"reply_to": reply_to, **scope})
+            return
 
         preference = explicit_organ_preference(text) if self._organ_records is not None else None
         if preference and preference[0] in self._organs:
+            context.last_dynamic_pass.pop(desktop.topic_id, None)
             self._organ_records.set_user_profile(preference[0], text, preference[1])
             response = f"记住了。{text.strip()}"
             context.desktop.append_turn("user", text, topic_id=desktop.topic_id, request_id=reply_to)
@@ -885,17 +1050,22 @@ class SupervisorBrain:
 
         continuation = context.pending_cli_topics.get(desktop.topic_id) if desktop.is_material_followup else None
         if continuation is not None and (cli_organ := self._organs.get(continuation.organ_id)) is not None:
+            context.last_dynamic_pass.pop(desktop.topic_id, None)
             context.desktop.append_turn("user", text, topic_id=desktop.topic_id, request_id=reply_to)
             ticket = replace(
                 continuation, task_id=f"task_{uuid.uuid4().hex[:16]}", session_id=session_id, request_id=reply_to,
                 instruction=f"{continuation.instruction}\n\n用户补充的材料\n{text}",
                 user_request=f"{continuation.user_request}\n\n{text}",
+                root_task_id=None, followup_round=0, previous_failure_fingerprint="",
             )
             context.pending_cli_topics.pop(desktop.topic_id)
             self._dispatch_or_hold(cli_organ, ticket, f"已把补充材料交给{cli_organ.display_name}。", "", reply_to)
             return
 
         # Immediate negative feedback reflex if user corrects previous turn
+        credited = context.last_dynamic_pass.pop(desktop.topic_id, None)
+        if credited and _CORRECTION.match(text) and self.dynamic_organs:
+            self.dynamic_organs.correct_outcome(*credited)
         if _CORRECTION.match(text) and context.last_used_edges and desktop.topic_id == context.last_topic:
             penalized = self._plasticity.apply_outcome(self._store, context.last_used_edges, success=False)
             if penalized:
@@ -958,6 +1128,20 @@ class SupervisorBrain:
 
         context.desktop.append_turn("user", text, topic_id=desktop.topic_id, request_id=reply_to)
 
+        if desktop.manual_specialist_available and self.dynamic_organs is not None and decision.create_specialist:
+            raw = asdict(decision.create_specialist)
+            raw.pop("anchor_concept_id")
+            raw.pop("rationale")
+            try:
+                created = self.dynamic_organs.create_manual(raw)
+                reply_text = f"已创建「{created.display_name}」，现在可以交给它处理相关任务。"
+            except (OSError, ValueError) as exc:
+                logger.warning("Could not create a manual specialist: %s", exc)
+                reply_text = f"专员未创建。{exc}" if isinstance(exc, ValueError) else "暂时无法保存专员，请重试。"
+            context.desktop.append_turn("assistant", reply_text, topic_id=desktop.topic_id, request_id=reply_to)
+            self._emit_reply(reply_text, SignalLamp.YELLOW, extra={"reply_to": reply_to, **scope})
+            return
+
         # Step 4: Execute decision (fast reply vs non-blocking organ dispatch)
         known_tasks = (*self._active_tasks.values(), *self._recent_tasks)
         if decision.action == ActionType.DISPATCH_PLAN and self._plan_organ and decision.plan_steps:
@@ -974,23 +1158,42 @@ class SupervisorBrain:
             ticket = OrganTicket(
                 plan_id, self._plan_organ.organ_id, f"{instructions}\n{plan.verify_command or ''}",
                 user_request=text, used_edge_ids=list(used_edges), topic_id=desktop.topic_id, limb_plan=plan,
-                session_id=session_id, request_id=reply_to, context_pack=context_pack,
+                session_id=session_id, request_id=reply_to, context_pack=context_pack, verify_command=plan.verify_command,
+                expected_result="code_change" if any(step.expected_result == "code_change" for step in plan.steps) else "inspect",
             )
             self._dispatch_or_hold(self._plan_organ, ticket, reply_text, saved_habit_summary, reply_to)
             return
         organ = None
         peer_capability = None
-        if decision.action == ActionType.DISPATCH_ORGAN and decision.target_organ:
-            organ = self._organs.get(decision.target_organ)
-            if self._organ_records is not None and decision.expected_result in {"file", "code_change"} and not any(
+        if decision.action == ActionType.DISPATCH_ORGAN:
+            organ = self._organs.get(decision.target_organ or "")
+            if decision.spawn_specialist or decision.spawn_rejected:
+                organ = self._fallback_organ(decision.expected_result, read_only_search)
+                matched = [
+                    key for key in vertical_ids
+                    if trace.organ_energies.get(key, 0.0) >= 0.45 and key in self._organs
+                    and self._supports_expected_result(self._organs[key], decision.expected_result)
+                ]
+                if matched:
+                    organ = self._organs[max(matched, key=lambda key: (trace.organ_energies[key], key))]
+                if not desktop.specialist_gap or decision.spawn_rejected:
+                    self._note_spawn_rejected("现有专员可覆盖，或提议未通过校验。", scope)
+                    decision.spawn_specialist = None
+                if organ:
+                    reply_text = f"交给{organ.display_name}处理。"
+            if (self._organ_records is not None and decision.spawn_specialist is None and not decision.spawn_rejected
+                    and decision.expected_result in {"file", "code_change"} and not any(
                 label.casefold() in text.casefold() for label in CLI_ORGAN_LABELS.values()
-            ):
+            )):
                 for tag in organ_task_tags(text):
                     preferred = self._organs.get(self._organ_records.preferred_organ(tag) or "")
                     if preferred and self._organ_availability(preferred)["available"]:
                         organ = preferred
                         reply_text = f"交给{organ.display_name}处理。"
                         break
+            if organ is None or not self._organ_availability(organ)["available"]:
+                reply_text = "这位专员目前不可用。"
+                organ = None
         elif decision.action == ActionType.ASK_PEER:
             peer_capability = decision.peer_capability or "research"
             if self._peers and decision.target_organ and decision.organ_instruction:
@@ -1022,6 +1225,8 @@ class SupervisorBrain:
                 read_only=read_only_search,
                 context_pack=context_pack,
             )
+            if decision.spawn_specialist and self._dispatch_trial(decision.spawn_specialist, ticket, organ):
+                return
             self._dispatch_or_hold(organ, ticket, reply_text, saved_habit_summary, reply_to)
         else:
             context.desktop.append_turn("assistant", reply_text, topic_id=desktop.topic_id, request_id=reply_to)
@@ -1029,13 +1234,96 @@ class SupervisorBrain:
                 "reply_to": reply_to, **scope,
             })
 
+    def _note_spawn_rejected(self, reason: str, scope: dict[str, str]) -> None:
+        self._bus.emit_nowait(NeuralEvent(
+            EventKind.SYNAPSE_UPDATED, SignalLamp.GREEN, "dynamic_organs",
+            {"reason": "trial_proposal_rejected", "detail": reason, **scope},
+        ))
+
+    def _fallback_organ(self, expected_result: str, read_only: bool) -> OrganPlugin | None:
+        organ_id = "organ_code_hands" if expected_result in _ENGINEERING_RESULTS and not read_only else "organ_search_eyes"
+        return self._organs.get(organ_id)
+
+    def _supports_expected_result(self, organ: OrganPlugin, expected_result: str) -> bool:
+        if expected_result not in _ENGINEERING_RESULTS:
+            return True
+        spec = self._dynamic_specs.get(organ.organ_id)
+        return (
+            organ.organ_id in _GENERAL_ORGANS - {"organ_search_eyes"}
+            or (spec is not None and spec.capability_profile in {
+                OrganCapabilityProfile.ENGINEERING_SANDBOX, OrganCapabilityProfile.CLI_DELEGATE,
+            })
+        )
+
+    def _dispatch_trial(
+        self, proposal: SpecialistProposal, ticket: OrganTicket, fallback: OrganPlugin | None,
+        *, existing: ActiveTaskItem | None = None, approved: bool = False,
+    ) -> bool:
+        manager = self.dynamic_organs
+        if manager is None:
+            return False
+        scope = _scope(ticket.session_id, ticket.request_id)
+        try:
+            if manager.auto_spawn == "confirm" and not approved:
+                proposal, _ = manager.check_trial(proposal, expected_result=ticket.expected_result, read_only=ticket.read_only)
+                approval = replace(
+                    ticket, task_id=f"approval_{uuid.uuid4().hex[:12]}",
+                    instruction=f"创建试用专员「{proposal.display_name}」。\n{proposal.core_summary}",
+                )
+                verdict = self._spinal.check_or_hold(approval, rule="spawn_dynamic_organ")
+                self._spawn_approvals[approval.task_id] = _SpawnApproval(proposal, ticket, fallback, existing)
+                if existing is not None:
+                    existing.status, existing.one_line_status = "held", "等待创建试用专员审批"
+                    self._set_attempt_row(existing, ticket, {
+                        "status": "held", "organ_name": proposal.display_name, "instruction": ticket.instruction[:800],
+                    })
+                    self._emit_task_progress(existing)
+                message = f"需要你批准创建试用专员「{proposal.display_name}」。"
+                self._bus.emit_nowait(NeuralEvent(EventKind.SPINAL_HOLD, SignalLamp.RED, "spinal_guard", {
+                    "task_id": approval.task_id, "organ_id": ticket.organ_id, "organ_name": proposal.display_name,
+                    "user_request": ticket.user_request, "instruction": approval.instruction,
+                    "reason": verdict.reason, "matched_rule": verdict.matched_rule,
+                    **({"parent_task_id": existing.task_id} if existing else {}), **scope,
+                }))
+                self._emit_reply(message, SignalLamp.RED, extra={
+                    "held_task_id": approval.task_id, "reply_to": ticket.request_id, **scope,
+                })
+                return True
+            spec = manager.create_trial(
+                proposal, expected_result=ticket.expected_result, read_only=ticket.read_only, approved=approved,
+            )
+        except (OSError, ValueError) as exc:
+            self._note_spawn_rejected(str(exc) if isinstance(exc, ValueError) else "操作手册暂时无法保存。", scope)
+            return False
+        organ = self._organs[spec.organ_id]
+        ticket = replace(ticket, organ_id=spec.organ_id, skill_doc_path=spec.skill_doc_path)
+        self._dispatch_or_hold(
+            organ, ticket, "" if existing is not None else f"已安排{organ.display_name}处理。",
+            "", ticket.request_id, existing=existing,
+        )
+        return True
+
+    def _mark_dynamic_use(self, organ_id: str) -> None:
+        if self.dynamic_organs is not None and organ_id in self._dynamic_specs:
+            try:
+                self.dynamic_organs.mark_used(organ_id)
+            except Exception:
+                logger.exception("Could not record specialist use: %s", organ_id)
+
     def _dispatch_or_hold(
         self, organ: OrganPlugin, ticket: OrganTicket, ack_text: str,
-        saved_habit_summary: str, reply_to: str,
+        saved_habit_summary: str, reply_to: str | None, *, existing: ActiveTaskItem | None = None,
     ) -> None:
         verdict = self._spinal.check_or_hold(ticket)
         if not verdict.allowed:
             self._held_organs[ticket.task_id] = organ
+            if existing is not None:
+                self._held_followups[ticket.task_id] = existing
+                existing.status, existing.one_line_status = "held", "等待续做审批"
+                self._set_attempt_row(existing, ticket, {
+                    "status": "held", "organ_name": organ.display_name, "instruction": ticket.instruction[:800],
+                })
+                self._emit_task_progress(existing)
             hold_msg = f"这项操作需要你的批准。{verdict.reason}"
             if saved_habit_summary:
                 hold_msg += f"\n记住了。{saved_habit_summary}"
@@ -1050,6 +1338,7 @@ class SupervisorBrain:
                     source="spinal_guard",
                     payload={
                         "task_id": ticket.task_id,
+                        **({"parent_task_id": existing.task_id} if existing else {}),
                         "organ_id": organ.organ_id,
                         "organ_name": organ.display_name,
                         "user_request": ticket.user_request,
@@ -1065,12 +1354,14 @@ class SupervisorBrain:
             })
             return
 
-        self._start_task(organ, ticket, ack_text, reply_to)
+        self._start_task(organ, ticket, ack_text, reply_to, existing=existing)
 
     def _start_task(
         self, organ: OrganPlugin, ticket: OrganTicket, ack_text: str, reply_to: str | None = None,
+        *, existing: ActiveTaskItem | None = None,
     ) -> None:
-        item = ActiveTaskItem(
+        ticket = replace(ticket, root_task_id=ticket.root_task_id or ticket.task_id)
+        item = existing or ActiveTaskItem(
             task_id=ticket.task_id,
             organ_id=organ.organ_id,
             organ_name=organ.display_name,
@@ -1081,18 +1372,33 @@ class SupervisorBrain:
             request_id=ticket.request_id,
             topic_id=ticket.topic_id,
         )
+        description = self._describe_candidate(organ)
+        item.organ_status, item.organ_origin = description["status"], description["origin"]
+        item.organ_id, item.organ_name = organ.organ_id, organ.display_name
+        item.status, item.one_line_status = "running", "已接单"
+        if existing is not None:
+            item.final_text = ""
+        if ticket.followup_round:
+            self._set_attempt_row(task=item, ticket=ticket, row={
+                "status": "running", "instruction": ticket.instruction[:800],
+            })
         self._active_tasks[ticket.task_id] = item
-        self._context(ticket.session_id).desktop.append_turn(
-            "assistant", ack_text, topic_id=ticket.topic_id, request_id=ticket.request_id,
-        )
-        self._bus.emit_nowait(NeuralEvent(
-            EventKind.ORGAN_DISPATCH, SignalLamp.GREEN, "supervisor", item.to_dict(),
-        ))
-        self._emit_reply(ack_text, SignalLamp.YELLOW, extra={
-            "dispatched_task_id": ticket.task_id,
-            "reply_to": reply_to or ticket.request_id,
-            **_scope(ticket.session_id, ticket.request_id),
-        })
+        self._running_tickets[ticket.task_id] = ticket
+        self._mark_dynamic_use(ticket.organ_id)
+        if not ack_text:
+            self._emit_task_progress(item)
+        else:
+            self._context(ticket.session_id).desktop.append_turn(
+                "assistant", ack_text, topic_id=ticket.topic_id, request_id=ticket.request_id,
+            )
+            self._bus.emit_nowait(NeuralEvent(
+                EventKind.ORGAN_DISPATCH, SignalLamp.GREEN, "supervisor", item.to_dict(),
+            ))
+            self._emit_reply(ack_text, SignalLamp.YELLOW, extra={
+                "dispatched_task_id": item.task_id,
+                "reply_to": reply_to or ticket.request_id,
+                **_scope(ticket.session_id, ticket.request_id),
+            })
 
         bg = asyncio.create_task(self._execute_organ_isolated(organ, ticket), name=f"organ-{ticket.task_id}")
         self._bg_tasks.add(bg)
@@ -1111,100 +1417,350 @@ class SupervisorBrain:
                 success=False,
                 one_line_summary=f"{organ.display_name}运行失败。你可以让我再试一次。",
                 lamp=SignalLamp.RED,
-                used_edge_ids=list(ticket.used_edge_ids),
+                used_edge_ids=list(ticket.used_edge_ids), exit_code=-1,
             )
-        task = self._active_tasks.pop(ticket.task_id)
+        task = self._active_tasks[ticket.task_id]
+        result.approval_denied |= any(parent == ticket.task_id for parent, _ in self._rejected_actions)
+        result.spinal_violation |= ticket.task_id in self._spinal_violations
+        self._spinal_violations.discard(ticket.task_id)
         if self._organ_records is not None and (record := execution_record(ticket, result)):
             try:
                 self._organ_records.save_execution_record(record)
             except Exception:
                 logger.exception("Could not persist organ execution receipt: %s", ticket.task_id)
         self._rejected_actions = {key for key in self._rejected_actions if key[0] != ticket.task_id}
-        task.status = (
-            "needs_input" if result.needs_input else "completed" if result.success
-            else "cancelled" if result.baseline_approved is False
-            else "rejected" if result.merge_approved is False else "failed"
-        )
-        task.one_line_status = result.one_line_summary
+        task.status, task.one_line_status = "running", "正在复核结果"
         if not result.success or not task.final_text:
             task.final_text = result.one_line_summary
         for feed_item in task.feed:
             if feed_item.get("status") == "running":
                 feed_item["status"] = "error"
         task.artifact_paths = list(dict.fromkeys([*task.artifact_paths, *result.artifact_paths]))
+        self._bus.emit_nowait(NeuralEvent(
+            EventKind.ORGAN_RESULT, result.lamp, organ.organ_id,
+            {
+                "result": result, "attempt_id": ticket.task_id, "topic_id": ticket.topic_id,
+                "learning_outcome": result.learning_outcome, "task_id": task.task_id, "organ_id": result.organ_id,
+                "task": task.to_dict(), "needs_input": result.needs_input, "success": result.success,
+                "expected_result": ticket.expected_result, "peer_id": ticket.peer_id,
+                "peer_capability": ticket.peer_capability,
+                "one_line_summary": result.command_summary or build_report(ticket, result, task.organ_name, "").one_line_summary,
+                "detail_file_path": result.detail_file_path, **_scope(ticket.session_id, ticket.request_id),
+            },
+        ))
+
+    async def _on_organ_result(self, event: NeuralEvent) -> None:
+        result: OrganResult = event.payload["result"]
+        ticket = self._running_tickets.get(event.payload.get("attempt_id", ""))
+        task = self._active_tasks.get(ticket.task_id) if ticket else None
+        if not ticket or not task:
+            if "attempt_id" not in event.payload:  # Results published by a legacy integration.
+                self._learn_organ_result(result)
+                self._deliver_organ_result(event.payload, result, result.one_line_summary)
+            return
+        if ticket.task_id in self._reviews:
+            return
+        self._reviews.add(ticket.task_id)
+        if isinstance(self._llm, OrganResultReviewer) and getattr(self._llm, "review_enabled", True):
+            # Gate/approval events use the same bus and must stay responsive while the model reviews.
+            bg = asyncio.create_task(self._review_and_finish(ticket, result, task), name=f"review-{ticket.task_id}")
+            self._bg_tasks.add(bg)
+            bg.add_done_callback(self._bg_tasks.discard)
+        else:
+            await self._review_and_finish(ticket, result, task)
+
+    async def _review_and_finish(
+        self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem,
+    ) -> None:
+        try:
+            actions, reason = allowed_review_actions(ticket, result)
+            packet = build_report(ticket, result, task.organ_name, reason)
+            if (BrainReviewAction.HANDOFF_OTHER_ORGAN in actions and self.dynamic_organs
+                    and self.dynamic_organs.auto_spawn != "off"):
+                candidates = {
+                    key for key, organ in self._organs.items()
+                    if key != ticket.organ_id and key not in _GENERAL_ORGANS
+                    and self._organ_availability(organ)["available"]
+                }
+                try:
+                    trace = await asyncio.to_thread(
+                        self._activator.activate, self._store, ticket.user_request, top_k=0,
+                        organ_specs=self._all_dynamic_specs,
+                    )
+                except Exception:
+                    logger.exception("Could not check specialist coverage during review")
+                else:
+                    packet = replace(packet, allow_specialist_spawn=has_specialist_gap(
+                        ticket.user_request, trace.organ_energies, candidates,
+                    ))
+            decision = await self.review_organ_result(packet, actions)
+            if decision.action not in actions:
+                decision = BrainReviewDecision(
+                    BrainReviewAction.ASK_USER if result.needs_input and not reason else BrainReviewAction.DELIVER,
+                )
+            self._set_attempt_row(task, ticket, {
+                "status": "rejected" if approval_rejected(result) else "needs_input" if result.needs_input
+                else "completed" if result.success else "failed",
+                "summary": packet.one_line_summary, "instruction": packet.followup_instruction,
+                "review": decision.action.value, "reason": reason or decision.gap_reason[:240],
+            })
+            if decision.action in {BrainReviewAction.FOLLOWUP_SAME_ORGAN, BrainReviewAction.HANDOFF_OTHER_ORGAN}:
+                if self._continue_organ_review(ticket, result, task, packet, decision):
+                    return
+            self._finish_review(ticket, result, task, decision, packet)
+        finally:
+            self._reviews.discard(ticket.task_id)
+            self._running_tickets.pop(ticket.task_id, None)
+
+    @staticmethod
+    def _set_attempt_row(task: ActiveTaskItem, ticket: OrganTicket, row: dict[str, Any]) -> None:
+        entry = {
+            "round": ticket.followup_round, "organ_id": ticket.organ_id, "organ_name": task.organ_name,
+            "updated_at": utc_now_iso(), **row,
+        }
+        if task.followup_timeline and task.followup_timeline[-1]["round"] == ticket.followup_round:
+            task.followup_timeline[-1] = {**task.followup_timeline[-1], **entry}
+        else:
+            task.followup_timeline.append(entry)
+
+    async def review_organ_result(
+        self, packet: OrganReportPacket, allowed: frozenset[BrainReviewAction],
+    ) -> BrainReviewDecision:
+        fallback = BrainReviewDecision(
+            BrainReviewAction.ASK_USER if allowed == {BrainReviewAction.ASK_USER} else BrainReviewAction.DELIVER,
+        )
+        if not isinstance(self._llm, OrganResultReviewer) or not getattr(self._llm, "review_enabled", True):
+            return fallback
+        candidates = [
+            self._describe_candidate(organ) for organ in self._organs.values()
+            if organ.organ_id != packet.organ_id and self._organ_availability(organ)["available"]
+        ]
+        try:
+            decision = await asyncio.wait_for(
+                self._llm.review_organ_result(packet, allowed, candidates), timeout=120,
+            )
+            if not isinstance(decision, BrainReviewDecision):
+                raise ValueError("Invalid specialist review decision")
+            return decision
+        except Exception:
+            logger.warning("Specialist review fell back for %s", packet.organ_id, exc_info=True)
+            return fallback
+
+    def _continue_organ_review(
+        self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem, packet: OrganReportPacket,
+        decision: BrainReviewDecision,
+    ) -> bool:
+        same = decision.action == BrainReviewAction.FOLLOWUP_SAME_ORGAN
+        target = ticket.organ_id if same else decision.target_organ
+        organ = self._organs.get(target or "")
+        instruction = (decision.followup_instruction or "").strip()[:4000]
+        propose = not same and packet.allow_specialist_spawn and decision.spawn_specialist is not None
+        if propose and organ is None:
+            organ = self._fallback_organ(ticket.expected_result, ticket.read_only)
+        if (not instruction or not organ or not self._organ_availability(organ)["available"]
+                or (not same and organ.organ_id == ticket.organ_id and not propose)):
+            task.followup_timeline[-1].update(review="deliver", reason="续做指令或目标专员不可用")
+            return False
+        can_run = self._supports_expected_result(organ, ticket.expected_result)
+        if not can_run and not propose:
+            task.followup_timeline[-1].update(review="deliver", reason="目标专员没有工单所需权限")
+            return False
+        retry = continuation_ticket(
+            ticket, result, packet, task_id=f"task_{uuid.uuid4().hex[:16]}", target_organ=organ.organ_id,
+            skill_doc_path=organ.skill_doc_path, instruction=instruction, handoff=not same,
+        )
+        retry = replace(retry, require_isolated_write=True)
+        if propose and decision.spawn_specialist is not None:
+            if self._dispatch_trial(decision.spawn_specialist, retry, organ, existing=task):
+                self._remember_failed_attempt(ticket, result)
+                self._cleanup_review_checkout(result)
+                self._active_tasks.pop(ticket.task_id, None)
+                return True
+            if organ.organ_id == ticket.organ_id or not can_run:
+                task.followup_timeline[-1].update(review="deliver", reason="试用专员不可用")
+                return False
+        if organ.organ_id == "organ_search_eyes":
+            retry = replace(retry, read_only=True)
+        self._dispatch_or_hold(organ, retry, "", "", ticket.request_id, existing=task)
+        self._remember_failed_attempt(ticket, result)
+        if not same:
+            self._cleanup_review_checkout(result)
+        self._active_tasks.pop(ticket.task_id, None)
+        return True
+
+    def _remember_failed_attempt(self, ticket: OrganTicket, result: OrganResult) -> None:
+        if ticket.organ_id in self._all_dynamic_specs and OrganPlasticityEngine.is_success(ticket, result) is False:
+            self._incomplete_attempts.setdefault(ticket.root_task_id or ticket.task_id, {})[ticket.organ_id] = (ticket, result)
+
+    def _settle_dynamic_attempts(
+        self, ticket: OrganTicket, result: OrganResult, *, allow_success: bool,
+    ) -> tuple[str, str] | None:
+        root = ticket.root_task_id or ticket.task_id
+        failures = self._incomplete_attempts.pop(root, {})
+        attempted = ticket.task_id in self._running_tickets
+        final = OrganPlasticityEngine.is_success(ticket, result) if attempted else None
+        if final is not None:
+            failures.pop(ticket.organ_id, None)
+        for original, outcome in failures.values():
+            self._credit_dynamic(original, outcome, False)
+        if final is not None and (not final or allow_success):
+            if self._credit_dynamic(ticket, result, final) and final:
+                return ticket.organ_id, root
+        return None
+
+    def _credit_dynamic(self, ticket: OrganTicket, result: OrganResult, success: bool) -> bool:
+        manager = self.dynamic_organs
+        if manager is None or ticket.organ_id not in self._all_dynamic_specs:
+            return False
+        root = ticket.root_task_id or ticket.task_id
+        try:
+            return manager.record_outcome(OrganOutcome(
+                root, ticket.organ_id, success, ticket.followup_round, result.spinal_violation,
+            )) is not None
+        except Exception:
+            logger.exception("Could not persist specialist outcome: %s/%s", ticket.organ_id, root)
+            return False
+
+    def record_plan_specialists(
+        self, plan_id: str, evidence: list[tuple[OrganTicket, OrganResult]], result: OrganResult,
+    ) -> None:
+        manager = self.dynamic_organs
+        if manager is None:
+            return
+        latest = {(ticket.organ_id, ticket.step_id): (ticket, step) for ticket, step in evidence}
+        grouped: dict[str, list[tuple[bool, int, bool]]] = {}
+        for (organ_id, step_id), (ticket, step) in latest.items():
+            if organ_id not in self._all_dynamic_specs:
+                continue
+            objective = OrganPlasticityEngine.is_success(ticket, step, plan_outcome=result)
+            if objective is None:
+                continue
+            attempts = sum(original.organ_id == organ_id and original.step_id == step_id for original, _ in evidence)
+            grouped.setdefault(organ_id, []).append((objective, max(0, attempts - 1), step.spinal_violation))
+        for organ_id, judgments in grouped.items():
+            manager.record_outcome(OrganOutcome(
+                plan_id, organ_id, all(item[0] for item in judgments), max(item[1] for item in judgments),
+                any(item[2] for item in judgments),
+            ))
+
+    def _learn_organ_result(self, result: OrganResult) -> None:
+        if result.learning_outcome is None:
+            return
+        updated = self._plasticity.apply_outcome(self._store, result.used_edge_ids, success=result.learning_outcome)
+        if updated:
+            self._bus.emit_nowait(NeuralEvent(
+                EventKind.SYNAPSE_UPDATED, SignalLamp.GREEN, "plasticity",
+                {"reason": "task_success" if result.learning_outcome else "task_failure",
+                 "updated_synapses": [edge.to_dict() for edge in updated]},
+            ))
+
+    def _finish_review(
+        self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem, decision: BrainReviewDecision,
+        packet: OrganReportPacket,
+    ) -> None:
+        self._active_tasks.pop(ticket.task_id, None)
+        ask = decision.action == BrainReviewAction.ASK_USER and not approval_rejected(result)
+        task.status = (
+            "cancelled" if result.baseline_approved is False else "rejected" if result.merge_approved is False
+            else "needs_input" if ask else "completed" if result.success else "rejected" if result.approval_denied
+            else "failed"
+        )
+        task.one_line_status = result.one_line_summary
         self._recent_tasks.appendleft(task)
-        if result.needs_input and result.cli_session_id:
-            context = self._context(ticket.session_id)
+        self._emit_task_progress(task)
+        self._learn_organ_result(result)
+        credit = self._settle_dynamic_attempts(ticket, result, allow_success=not ask)
+        context = self._context(ticket.session_id)
+        if ask and ticket.organ_id in self._organs and (
+            result.cli_session_id or result.worktree or ticket.organ_id in self._dynamic_specs
+        ):
             context.pending_cli_topics[ticket.topic_id] = replace(
-                ticket, cli_session_id=result.cli_session_id, worktree=result.worktree,
+                ticket, cli_session_id=result.cli_session_id,
+                worktree=None if result.success and result.merge_approved is True else result.worktree,
+                worktree_base_ref=None if result.success and result.merge_approved is True else ticket.worktree_base_ref,
                 worktree_key=ticket.worktree_key or ticket.task_id,
             )
             if len(context.pending_cli_topics) > 8:
                 context.pending_cli_topics.pop(next(iter(context.pending_cli_topics)))
-        self._bus.emit_nowait(
-            NeuralEvent(
-                kind=EventKind.ORGAN_RESULT,
-                lamp=result.lamp,
-                source=organ.organ_id,
-                payload={
-                    "result": result,
-                    "topic_id": ticket.topic_id,
-                    "learning_outcome": result.learning_outcome,
-                    "task_id": result.task_id,
-                    "organ_id": result.organ_id,
-                    "task": task.to_dict(),
-                    "needs_input": result.needs_input,
-                    "success": result.success,
-                    "expected_result": ticket.expected_result,
-                    "peer_id": ticket.peer_id,
-                    "peer_capability": ticket.peer_capability,
-                    "one_line_summary": result.one_line_summary,
-                    "detail_file_path": result.detail_file_path,
-                    **_scope(ticket.session_id, ticket.request_id),
-                },
+        elif not ask:
+            self._cleanup_review_checkout(result)
+        message = decision.user_reply.strip()[:3200]
+        if approval_rejected(result):
+            message = "这项操作未获批准，已停止自动续做。"
+            if result.success:
+                message += packet.one_line_summary
+        elif not message:
+            message = result.command_summary or result.one_line_summary or (
+                "请提供完成任务所需的材料。" if ask else "任务未取得可交付结果。"
             )
-        )
+        if not approval_rejected(result) and not ask:
+            facts: list[str] = []
+            if packet.stop_reason:
+                facts.append(packet.stop_reason)
+            if result.verification_passed is False:
+                facts.append("验收未通过")
+            elif result.merge_approved is True and not result.success:
+                facts.append("合并未完成")
+            elif result.spinal_violation:
+                facts.append("任务已被安全规则拦截")
+            elif not result.success and decision.user_reply:
+                facts.append("任务未完成")
+            if facts:
+                summary = result.command_summary or packet.one_line_summary
+                message = "。".join([*facts, *([summary] if summary and not any(summary.startswith(fact) for fact in facts) else [])])
+                if not message.endswith(("。", "！", "？", ".", "!", "?")):
+                    message += "。"
+        self._deliver_organ_result({
+            "session_id": ticket.session_id, "request_id": ticket.request_id, "topic_id": ticket.topic_id,
+            "peer_id": ticket.peer_id, "peer_capability": ticket.peer_capability, "task_id": task.task_id,
+        }, replace(result, needs_input=ask, lamp=SignalLamp.RED if packet.stop_reason == "连续两轮出现同一错误"
+                   else result.lamp), message, credit=credit, safe_history=(
+            packet.one_line_summary if not decision.user_reply and (
+                result.command_summary or ticket.expected_result in {"command", "tests"}
+            ) else None
+        ))
 
-    async def _on_organ_result(self, event: NeuralEvent) -> None:
-        result: OrganResult = event.payload["result"]
-        updated = (
-            [] if result.learning_outcome is None
-            else self._plasticity.apply_outcome(self._store, result.used_edge_ids, success=result.learning_outcome)
-        )
-        if updated:
-            self._bus.emit_nowait(
-                NeuralEvent(
-                    kind=EventKind.SYNAPSE_UPDATED,
-                    lamp=SignalLamp.GREEN,
-                    source="plasticity",
-                    payload={
-                        "reason": "task_success" if result.learning_outcome else "task_failure",
-                        "updated_synapses": [s.to_dict() for s in updated],
-                    },
-                )
-            )
+    def _note_visible_organ_result(
+        self, session_id: str | None, topic_id: str | None, credit: tuple[str, str] | None,
+    ) -> None:
+        if topic_id is None:
+            return
+        outcomes = self._context(session_id).last_dynamic_pass
+        if credit is None:
+            outcomes.pop(topic_id, None)
+        else:
+            outcomes[topic_id] = credit
+            if len(outcomes) > 8:
+                outcomes.pop(next(iter(outcomes)))
+        self._save_context(session_id)
 
-        msg = result.one_line_summary
-        context = self._context(event.payload.get("session_id"))
-        topic = event.payload.get("topic_id")
-        request_id = event.payload.get("request_id") or event.payload.get("task", {}).get("request_id")
-        context.desktop.append_turn("assistant", msg, topic_id=topic, request_id=request_id)
+    def _deliver_organ_result(
+        self, payload: dict[str, Any], result: OrganResult, message: str, *, safe_history: str | None = None,
+        credit: tuple[str, str] | None = None,
+    ) -> None:
+        session_id = payload.get("session_id")
+        context = self._context(session_id)
+        topic = payload.get("topic_id")
+        request_id = payload.get("request_id") or payload.get("task", {}).get("request_id")
+        context.desktop.append_turn("assistant", safe_history or message, topic_id=topic, request_id=request_id)
         if result.needs_input and isinstance(topic, str):
             context.desktop.note_missing_input(topic)
-        if isinstance(topic, str) and (peer_id := event.payload.get("peer_id")):
+        if isinstance(topic, str) and (peer_id := payload.get("peer_id")):
             if result.needs_input:
-                context.pending_peer_topics[topic] = (peer_id, event.payload["peer_capability"])
+                context.pending_peer_topics[topic] = (peer_id, payload["peer_capability"])
                 if len(context.pending_peer_topics) > 8:
                     context.pending_peer_topics.pop(next(iter(context.pending_peer_topics)))
             else:
                 context.pending_peer_topics.pop(topic, None)
-        self._save_context(event.payload.get("session_id"))
-        extra = {"task_id": result.task_id, **_scope(event.payload.get("session_id"), event.payload.get("request_id"))}
+        self._save_context(session_id)
+        extra = {"task_id": payload.get("task_id", result.task_id), **_scope(session_id, request_id)}
+        lamp = SignalLamp.RED if result.spinal_violation else SignalLamp.YELLOW if approval_rejected(result) else result.lamp
         busy = self._answering or self._bus.waiting_for_conversation
-        if result.lamp == SignalLamp.YELLOW and (self._focus_dnd_mode or busy) and not result.needs_input:
-            self._deferred_yellow_notices.append((msg, extra))
-        elif result.lamp != SignalLamp.GREEN or result.needs_input:
-            self._emit_reply(msg, result.lamp, extra=extra)
+        if lamp == SignalLamp.YELLOW and (self._focus_dnd_mode or busy) and not result.needs_input:
+            self._deferred_yellow_notices.append(_DeferredOrganNotice(message, extra, topic, credit))
+        elif lamp != SignalLamp.GREEN or result.needs_input:
+            self._note_visible_organ_result(session_id, topic, credit)
+            self._emit_reply(message, lamp, extra=extra)
 
     async def _on_approval_resolved(self, event: NeuralEvent) -> None:
         task_id = str(event.payload.get("task_id", ""))
@@ -1217,13 +1773,42 @@ class SupervisorBrain:
         pending = self._tool_approvals.pop(task_id, None)
         scope = _scope(ticket.session_id, ticket.request_id)
         release = {"task_id": task_id, "approved": approved, **scope}
-        if pending:
-            release["parent_task_id"] = pending.parent_task_id
+        spawn = self._spawn_approvals.pop(task_id, None)
+        if spawn and spawn.existing:
+            release["parent_task_id"] = spawn.existing.task_id
+        if pending and (parent := self._active_tasks.get(pending.parent_task_id)):
+            release["parent_task_id"] = parent.task_id
         self._bus.emit_nowait(NeuralEvent(EventKind.SPINAL_RELEASED, SignalLamp.GREEN, "spinal_guard", release))
+        if spawn is not None:
+            fallback = self._organs.get(spawn.fallback.organ_id) if spawn.fallback else None
+            if approved and self._dispatch_trial(spawn.proposal, spawn.ticket, fallback, existing=spawn.existing, approved=True):
+                self._save_context(ticket.session_id)
+            elif approved and fallback is not None and self._supports_expected_result(fallback, spawn.ticket.expected_result):
+                self._dispatch_or_hold(fallback, spawn.ticket, "" if spawn.existing else f"交给{fallback.display_name}处理。",
+                                       "", spawn.ticket.request_id, existing=spawn.existing)
+            elif spawn.existing is not None:
+                self._set_attempt_row(spawn.existing, spawn.ticket, {
+                    "status": "cancelled", "summary": "试用专员未创建。",
+                })
+                result = OrganResult(
+                    spawn.ticket.task_id, spawn.ticket.organ_id, False, "试用专员未创建。", baseline_approved=False, exit_code=-1,
+                )
+                self._finish_review(spawn.ticket, result, spawn.existing, BrainReviewDecision(BrainReviewAction.DELIVER),
+                                    build_report(spawn.ticket, result, spawn.existing.organ_name, ""))
+            else:
+                message = "试用专员未创建，任务已取消。"
+                self._context(ticket.session_id).desktop.append_turn(
+                    "assistant", message, topic_id=ticket.topic_id, request_id=ticket.request_id,
+                )
+                self._save_context(ticket.session_id)
+                self._emit_reply(message, SignalLamp.YELLOW, extra={"task_id": task_id, **scope})
+            return
         if pending is not None:
             parent_id = pending.parent_task_id
             if not approved:
                 self._rejected_actions.add((parent_id, pending.action))
+                if pending.rule in {"destructive_delete", "financial_transfer", "external_broadcast"}:
+                    self._spinal_violations.add(pending.attempt_id)
             task = self._active_tasks.get(parent_id)
             if task and not any(p.parent_task_id == parent_id for p in self._tool_approvals.values()):
                 task.status = "running"
@@ -1234,9 +1819,20 @@ class SupervisorBrain:
             return
 
         organ = self._held_organs.pop(task_id, None) or self._organs.get(ticket.organ_id)
+        existing = self._held_followups.pop(task_id, None)
+        if ticket.organ_id.startswith("dyn_"):
+            organ = self._organs.get(ticket.organ_id)
         if approved and organ is not None:
-            self._start_task(organ, ticket, f"已批准，{organ.display_name}开始处理。")
+            self._start_task(organ, ticket, f"已批准，{organ.display_name}开始处理。" if existing is None else "",
+                             existing=existing)
             self._save_context(ticket.session_id)
+        elif existing is not None:
+            self._set_attempt_row(existing, ticket, {"status": "cancelled", "summary": "续做已取消。"})
+            result = OrganResult(
+                ticket.task_id, ticket.organ_id, False, "续做已取消。", baseline_approved=False, exit_code=-1,
+            )
+            decision = BrainReviewDecision(BrainReviewAction.DELIVER)
+            self._finish_review(ticket, result, existing, decision, build_report(ticket, result, existing.organ_name, ""))
         else:
             item = ActiveTaskItem(
                 task_id=ticket.task_id,

@@ -62,6 +62,8 @@ class CodeHandsOrgan:
             needs_input=out.needs_input,
             artifact_paths=out.artifact_paths,
             learning_outcome=out.learning_outcome,
+            structured_findings=out.structured_findings, command_summary=out.command_summary,
+            spinal_violation=out.spinal_violation, approval_denied=out.approval_denied,
             branch_name=out.branch_name,
             commit_sha=out.commit_sha,
             changed_files=out.changed_files,
