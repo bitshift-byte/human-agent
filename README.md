@@ -36,6 +36,22 @@ npm --prefix web run build
 
 前端热更新、同源代理及独立端口配置见 [web/vite.config.ts](web/vite.config.ts)（默认 `npm --prefix web run dev` 监听 5173 端口）。
 
+### 独立桌面版
+
+打开对应平台的安装包。首次启动按向导填写模型地址和模型名，也可以使用本地 Ollama 预设，随后选择普通项目文件夹。会话、日志和产物写入用户应用数据目录，模型密钥存入系统凭据库。关闭工作台窗口后引擎继续运行。从托盘选择「退出 Human Agent」会停止引擎并刷盘。
+
+在目标平台从源码构建时，先安装 Node.js、Rust、Python 3.13、uv 和对应平台的 Tauri 构建工具。以下命令生成 Apple Silicon 测试包。Windows x64 使用 `msi`，Ubuntu x64 使用 `appimage` 并在构建机安装 Bubblewrap。
+
+```bash
+npm --prefix web ci
+npm --prefix web run build
+npm --prefix desktop ci
+python3.13 desktop/scripts/prepare_sidecar.py
+PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH" npm --prefix desktop run build -- --bundles dmg -- --locked
+```
+
+输出位于 `desktop/src-tauri/target/release/bundle/`。正式签名由 `desktop-v*` 发布标签触发，签名凭据通过仓库 Secrets 提供。没有发布凭据时可以手动运行流水线生成测试包。 [三端构建配置](.github/workflows/build-desktop.yml)
+
 ---
 
 ## 2. 配置真实大模型（默认 OpenAI 兼容接口）
@@ -57,7 +73,7 @@ OPENAI_MODEL=gpt-4o-mini
 
 省略 `OPENAI_API_KEY` 时，可以使用本地问候、偏好记录和审批演示。专员执行需要连接模型。可在 `data/logs/supervisor.log` 查看调度记录，在 `data/logs/neural_events.jsonl` 查看每次决策的工具名、尝试次数和错误，在 `data/logs/<任务号>_react_trace.json` 核对专员实际调用的工具。
 
-运行命令需要本机 Docker Linux 引擎和预先下载的运行镜像。
+命令默认使用平台原生隔离，Linux 需要可用的 Bubblewrap 和用户命名空间。选择 `HUMAN_AGENT_SANDBOX=docker` 时，先启动 Docker Linux 引擎并下载运行镜像。
 
 ```bash
 docker pull python:3.13-slim
@@ -104,15 +120,19 @@ HUMAN_AGENT_INSTANCE_ID=beta HUMAN_AGENT_INSTANCE_NAME=乙 HUMAN_AGENT_INSTANCE_
 
 | 配置 | 作用 |
 | --- | --- |
-| `HUMAN_AGENT_SPACE_URL` | 共享 Redis 连接，省略时使用单实例模式。跨机器部署使用受信任的 Redis 和加密连接 |
-| `HUMAN_AGENT_SPACE_NAME` | 同一 Redis 内的房间，默认 `office` |
-| `HUMAN_AGENT_INSTANCE_ID` | 房间内稳定且唯一的实例 ID |
+| `HUMAN_AGENT_SPACE_MODE` | `disabled`、`lan`、`relay` 或 `redis`。桌面版默认使用局域网发现，源码模式默认单实例 |
+| `HUMAN_AGENT_SPACE_URL` | Redis 可选部署的共享连接。设定后兼容原 Redis 模式，先安装项目的 `redis` 可选依赖 |
+| `HUMAN_AGENT_SPACE_RELAY_URL`、`HUMAN_AGENT_SPACE_ROOM_CODE` | 跨网中继地址和房间码。远端地址使用 `wss://` |
+| `HUMAN_AGENT_SPACE_NAME` | 同一传输内的房间，默认 `office` |
+| `HUMAN_AGENT_INSTANCE_ID` | Redis 实例 ID。局域网和中继从持久公钥生成稳定 ID |
 | `HUMAN_AGENT_INSTANCE_NAME`、`HUMAN_AGENT_INSTANCE_TITLE` | 可公开的显示名和头衔 |
 | `HUMAN_AGENT_INSTANCE_CAPABILITIES` | 可公开的专长，逗号分隔。支持 `engineering`、`testing`、`research`、`report`、`data_analysis` 和 `legal` |
 | `HUMAN_AGENT_PEER_SHARE_DIR` | 供同伴只读查阅的目录。默认在该工作区下创建 `data/peer_share` |
 | `HUMAN_AGENT_SLEEP_ENABLED` | 默认启用。设为 `false` 停止自动触发 |
 | `HUMAN_AGENT_SLEEP_TIME` | 每日触发时间，默认 `03:00`，支持 `HH:MM` 与 `HH:MM:SS` |
 | `HUMAN_AGENT_TIMEZONE` | IANA 时区，默认 `Asia/Shanghai` |
+
+有两台局域网工作台时可用 `HUMAN_AGENT_SPACE_MODE=lan` 自动发现同伴。自托管测试中继可运行 `.venv/bin/python scripts/peer_relay_server.py --host 127.0.0.1 --port 8764`，远程通过 TLS 或反向代理提供 WSS。 [协作架构与回执](.agents/notes/implemented/architecture/2026-12-07-desktop-peer-transports.md)
 
 夜间复盘和同伴归档各有 SQLite 执行回执。计划时间起六小时内可补跑，忙碌或可恢复错误会推迟。值守进程需要在当天启动。Redis 离线时，本地复盘仍按计划运行，同伴归档独立重试。`GET /api/state` 的 `status.peer_space` 和 `status.nightly_sleep` 可查在线同伴、下次触发时间和最后一次回执。
 

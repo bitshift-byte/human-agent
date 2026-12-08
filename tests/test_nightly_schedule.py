@@ -92,6 +92,30 @@ class TestNightlyScheduler(unittest.IsolatedAsyncioTestCase):
         with closing(sqlite3.connect(self.db_path)) as conn:
             self.assertEqual(conn.execute("SELECT name FROM legacy_data").fetchone(), ("retained",))
 
+    async def test_desktop_shutdown_cancels_a_slow_nightly_job_and_preserves_retry(self) -> None:
+        started = asyncio.Event()
+
+        async def slow_model() -> bool:
+            started.set()
+            await asyncio.Event().wait()
+            return True
+
+        async def recovered_model() -> bool:
+            return True
+
+        now = datetime(2026, 12, 4, 20, tzinfo=UTC)
+        with patch.object(scheduler.NightlyScheduler, "_now", return_value=now):
+            first = self.make_scheduler(slow_model)
+            first.start()
+            await asyncio.wait_for(started.wait(), 2)
+            await asyncio.wait_for(first.stop(cancel_running=True), 2)
+            self.assertEqual(first.status()["last_occurrence"]["state"], "deferred")
+            reopened = self.make_scheduler(recovered_model)
+            reopened.start()
+            await reopened._run_if_due()
+            receipt = reopened.status()["last_occurrence"]
+            self.assertEqual((receipt["state"], receipt["attempts"]), ("succeeded", 2))
+
     async def test_restart_outside_window_skips_expired_occurrence(self) -> None:
         async def run() -> bool:
             self.fail("An expired occurrence must not invoke the callback")

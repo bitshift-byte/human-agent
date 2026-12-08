@@ -3,10 +3,17 @@
 from __future__ import annotations
 
 import asyncio
+import os
+import re
+import signal
+from threading import Thread
+from contextlib import contextmanager, suppress
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
 from human_agent.adapters.collaboration import WorkspacePeerService
+from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.peer_space import PeerSpaceSettings
 from human_agent.adapters.sleep import OrganProfileDistiller
@@ -16,16 +23,17 @@ from human_agent.adapters.storage.sqlite import (
     seed_starter_brain,
     wire_default_organ_synapses,
 )
-from human_agent.adapters.subagent_runtime import WorktreeManager
+from human_agent.adapters.subagent_runtime import build_worktree_manager, save_worktree_patch
 from human_agent.adapters.subagent_runtime.cli_runner import (
-    ClaudeDriver, CliSubAgentRuntime, CodexDriver, NativeCliSandbox, OpenCodeDriver, save_worktree_patch,
+    ClaudeDriver, CliSubAgentRuntime, CodexDriver, NativeCliSandbox, OpenCodeDriver,
 )
-from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceFiles, execute_workspace_command
-from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
+from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceFiles, build_command_sandbox
+from human_agent.adapters.subagent_runtime.langgraph_runner import BuiltinCodeRuntime, LangGraphSubAgentRuntime
 from human_agent.adapters.telemetry.file_logger import TelemetryLogger
 from human_agent.channels.cli import run_cli_loop
 from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings
 from human_agent.contracts import EventKind, NeuralEvent, SignalLamp
+from human_agent.ports import CliTicketRuntime, RuntimeSettingsPort, TicketRuntime
 from human_agent.core.bus import NerveBus
 from human_agent.core.orchestration import CerebellumOrchestrator
 from human_agent.core.supervisor import SupervisorBrain
@@ -33,6 +41,7 @@ from human_agent.dashboard.api import DashboardServer
 from human_agent.organs.registry import discover_organ_plugins
 
 from .env_loader import load_dotenv_if_present
+from .paths import DesktopPaths
 from .run_lock import workspace_run_lock, workspace_run_lock_paths
 
 
@@ -57,18 +66,36 @@ def assemble_system(
     echo_logs_to_console: bool = False,
     host: str = "127.0.0.1",
     port: int = 8765,
+    *,
+    acp_runtime: CliTicketRuntime | None = None,
+    desktop_paths: DesktopPaths | None = None,
+    runtime_settings: RuntimeSettingsPort | None = None,
+    auth_token: str | None = None,
+    shutdown: Callable[[], None] | None = None,
 ) -> AssembledSystem:
-    load_dotenv_if_present(workspace_dir)
+    if desktop_paths is None:
+        load_dotenv_if_present(workspace_dir)
+    elif not auth_token or host != "127.0.0.1":
+        raise ValueError("桌面服务需要回环地址和访问令牌。")
     peer_settings = PeerSpaceSettings.from_env()
     nightly_settings = NightlySettings.from_env()
-    resolved_db = db_path if db_path is not None else (workspace_dir / "data" / "brain.db")
+    resolved_db = db_path if db_path is not None else (desktop_paths.brain if desktop_paths else workspace_dir / "data" / "brain.db")
+    if desktop_paths is not None and Path(resolved_db).is_symlink():
+        raise ValueError("桌面版数据库不能是符号链接。")
+    workspace = workspace_dir.resolve()
+    logs = desktop_paths.logs if desktop_paths else workspace / "data" / "logs"
+    artifacts = desktop_paths.artifacts if desktop_paths else workspace / "data" / "artifacts"
+    log_prefix = "app-logs" if desktop_paths else None
+    if desktop_paths:
+        for folder in (logs, artifacts):
+            desktop_paths.private_directory(folder)
     store = SQLiteGraphStore(resolved_db)
     seed_starter_brain(store)
     organ_records = store.open_organ_records()
     conversations = store.open_conversations() if enable_dashboard else None
 
     bus = NerveBus()
-    telemetry = TelemetryLogger(logs_dir=workspace_dir / "data" / "logs", echo_console=echo_logs_to_console)
+    telemetry = TelemetryLogger(logs_dir=logs, echo_console=echo_logs_to_console)
     telemetry.attach(bus)
 
     def _on_llm_trace(trace_payload: dict) -> None:
@@ -91,66 +118,82 @@ def assemble_system(
     telemetry.write_banner(f"大脑模型驱动已就绪：{llm.provider_name}")
     brain = SupervisorBrain(bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records)
     app_root = Path(__file__).resolve().parents[2]
-    workspace = workspace_dir.resolve()
     contains_app = workspace.is_relative_to(app_root) or app_root.is_relative_to(workspace)
     database_paths = (Path(resolved_db).resolve(),) if str(resolved_db) != ":memory:" else ()
-    protected_paths = (*database_paths, *workspace_run_lock_paths(workspace, resolved_db))
+    identity_paths = (peer_settings.identity_key_path.resolve(),) if peer_settings and peer_settings.identity_key_path else ()
+    app_paths = (desktop_paths.root,) if desktop_paths else ()
+    protected_paths = (*database_paths, *identity_paths, *app_paths, *workspace_run_lock_paths(workspace, resolved_db))
+    command_sandbox = build_command_sandbox(os.environ.get("HUMAN_AGENT_SANDBOX", "auto"))
     subagent_runtime = LangGraphSubAgentRuntime(
         workspace_dir=workspace_dir, on_progress=brain.report_task_progress,
         on_tool_action=brain.authorize_tool_action, on_stream=brain.report_task_stream,
-        protected_paths=protected_paths,
+        protected_paths=protected_paths, command_sandbox=command_sandbox,
         write_roots=(app_root / "data" / "artifacts", app_root / "data" / "logs") if contains_app else None,
+        logs_dir=logs, logical_log_prefix=log_prefix, artifacts_dir=artifacts if desktop_paths else None,
     )
 
-    logs = workspace / "data" / "logs"
-    artifacts = workspace / "data" / "artifacts"
     db_sidecars = tuple(Path(f"{path}{suffix}") for path in database_paths for suffix in ("-wal", "-shm", "-journal"))
-    worktrees = WorktreeManager(
+    worktrees = build_worktree_manager(
         workspace, managed_paths=(logs, artifacts, workspace / ".human-agent", *protected_paths, *db_sidecars),
+        backend=os.environ.get("HUMAN_AGENT_WORKTREE_BACKEND", "snapshot" if desktop_paths else "auto"),
     )
-    native_sandbox = NativeCliSandbox()
-    cli_runtimes = {}
-    for folder, driver in (
-        ("codex_hands", CodexDriver()), ("claude_code_hands", ClaudeDriver()), ("opencode_hands", OpenCodeDriver()),
-    ):
-        cli = CliSubAgentRuntime(
-            workspace, logs, driver, worktrees, sandbox=native_sandbox, protected_paths=protected_paths,
-            on_progress=brain.report_task_progress, on_tool_action=brain.authorize_tool_action,
-            on_artifacts=brain.report_task_artifacts, on_stream=brain.report_task_stream,
+    runtime_overrides: dict[str, TicketRuntime] = {
+        "code_hands": BuiltinCodeRuntime(
+            subagent_runtime, worktrees, workspace, logs, authorize=brain.authorize_tool_action,
+            on_artifacts=brain.report_task_artifacts, allow_project_writes=not contains_app,
+            verify=command_sandbox.execute, logical_log_prefix=log_prefix,
         )
-        available, detail = cli.availability()
-        if not available:
-            telemetry.write_banner(detail)
-        cli_runtimes[folder] = cli
-    for organ in discover_organ_plugins(workspace_dir, runtime=subagent_runtime, runtime_overrides=cli_runtimes):
+    }
+    plan_organs = {"organ_search_eyes", "organ_code_hands"}
+    default_cli = "0" if desktop_paths or os.environ.get("HUMAN_AGENT_DESKTOP") == "1" else "1"
+    if os.environ.get("HUMAN_AGENT_ENABLE_CLI_ORGANS", default_cli) == "1":
+        native_sandbox = NativeCliSandbox()
+        for organ_id, folder, driver in (
+            ("organ_codex", "codex_hands", CodexDriver()),
+            ("organ_claude_code", "claude_code_hands", ClaudeDriver()),
+            ("organ_opencode", "opencode_hands", OpenCodeDriver()),
+        ):
+            cli = CliSubAgentRuntime(
+                workspace, logs, driver, worktrees, sandbox=native_sandbox, protected_paths=protected_paths,
+                on_progress=brain.report_task_progress, on_tool_action=brain.authorize_tool_action,
+                on_artifacts=brain.report_task_artifacts, on_stream=brain.report_task_stream,
+                verify=command_sandbox.execute,
+            )
+            available, detail = cli.availability()
+            if available:
+                plan_organs.add(organ_id)
+            else:
+                telemetry.write_banner(detail)
+            runtime_overrides[folder] = cli
+    if acp_runtime is not None and acp_runtime.availability()[0]:
+        runtime_overrides["cli_hands"] = acp_runtime
+        plan_organs.add("organ_acp")
+    for organ in discover_organ_plugins(workspace_dir, runtime=subagent_runtime, runtime_overrides=runtime_overrides):
         brain.register_organ(organ)
     brain.sync_organ_profiles()
-    board = store.open_proprioception(workspace)
+    board = store.open_proprioception(desktop_paths.root if desktop_paths else workspace)
     board.interrupt_unfinished()
-    plan_organs = {"organ_search_eyes"}
-    for organ_id, folder in (
-        ("organ_codex", "codex_hands"), ("organ_claude_code", "claude_code_hands"), ("organ_opencode", "opencode_hands"),
-    ):
-        if cli_runtimes[folder].availability()[0]:
-            plan_organs.add(organ_id)
-    if len(plan_organs) > 1:
-        def verify_commit(commit: str, command: str) -> tuple[int | None, str]:
-            with worktrees.snapshot_commit(commit) as checkout:
-                output, evidence = execute_workspace_command(WorkspaceFiles(checkout), command)
-            return evidence["exit_code"], output
 
-        async def verify_worktree(spec, command: str, commit: str) -> tuple[int | None, str]:
-            return await asyncio.to_thread(verify_commit, commit, command)
+    def verify_commit(commit: str, command: str) -> tuple[int | None, str]:
+        with worktrees.snapshot_commit(commit) as checkout:
+            output, evidence = command_sandbox.execute(WorkspaceFiles(checkout), command)
+        return evidence["exit_code"], output
 
-        async def save_patch(task_id, spec, base_ref, commit):
-            return await asyncio.to_thread(save_worktree_patch, worktrees, workspace, logs, task_id, spec, base_ref, commit)
+    async def verify_worktree(spec, command: str, commit: str) -> tuple[int | None, str]:
+        return await asyncio.to_thread(verify_commit, commit, command)
 
-        brain.set_orchestration(CerebellumOrchestrator(
-            worktrees, board, execute_step=brain.execute_plan_step,
-            authorize=brain.authorize_tool_action, on_step=brain.report_plan_step,
-            verify=verify_worktree, save_patch=save_patch, organ_ids=plan_organs, organ_records=organ_records,
-            on_artifacts=brain.report_task_artifacts,
-        ))
+    async def save_patch(task_id, spec, base_ref, commit):
+        return await asyncio.to_thread(
+            save_worktree_patch, worktrees, workspace, logs, task_id, spec, base_ref, commit,
+            logical_log_prefix=log_prefix,
+        )
+
+    brain.set_orchestration(CerebellumOrchestrator(
+        worktrees, board, execute_step=brain.execute_plan_step,
+        authorize=brain.authorize_tool_action, on_step=brain.report_plan_step,
+        verify=verify_worktree, save_patch=save_patch, organ_ids=plan_organs, organ_records=organ_records,
+        on_artifacts=brain.report_task_artifacts,
+    ))
 
     wire_default_organ_synapses(store)
 
@@ -159,11 +202,12 @@ def assemble_system(
         peers = WorkspacePeerService(
             peer_settings, workspace=workspace, graph=store, bus=bus,
             on_progress=brain.report_task_progress, protected_paths=protected_paths,
+            runtime_dir=desktop_paths.root if desktop_paths else None,
         )
         brain.set_peer_collaboration(peers)
 
     consolidator = SleepConsolidator(
-        store=store, bus=bus, logs_dir=workspace_dir / "data" / "logs", organ_distiller=OrganProfileDistiller(organ_records),
+        store=store, bus=bus, logs_dir=logs, organ_distiller=OrganProfileDistiller(organ_records),
     )
 
     async def consolidate_at_night() -> bool:
@@ -199,7 +243,8 @@ def assemble_system(
             workspace_dir=workspace_dir,
             conversations=conversations,
             frontend_dir=app_root / "web" / "dist",
-            nightly_status=nightly_status,
+            nightly_status=nightly_status, runtime_settings=runtime_settings, auth_token=auth_token,
+            shutdown=shutdown, app_file_dirs={"app-logs": logs, "app-artifacts": artifacts} if desktop_paths else None,
         )
         if enable_dashboard
         else None
@@ -231,7 +276,83 @@ async def run_application(
         await _run_system(sys_bundle)
 
 
-async def _run_system(sys_bundle: AssembledSystem) -> None:
+@contextmanager
+def _stop_on_signals(shutdown: asyncio.Event) -> Iterator[None]:
+    loop = asyncio.get_running_loop()
+    callbacks = {}
+    for name in ("SIGTERM", "SIGINT"):
+        signum = getattr(signal, name)
+        previous = signal.getsignal(signum)
+        try:
+            loop.add_signal_handler(signum, shutdown.set)
+        except NotImplementedError:
+            signal.signal(signum, lambda *_: loop.call_soon_threadsafe(shutdown.set))
+        callbacks[signum] = previous
+    try:
+        yield
+    finally:
+        for signum, previous in callbacks.items():
+            with suppress(NotImplementedError):
+                loop.remove_signal_handler(signum)
+            signal.signal(signum, previous)
+
+
+async def run_desktop_application() -> None:
+    data = DesktopPaths.open()
+    token = os.environ.pop("HUMAN_AGENT_AUTH_TOKEN", "")
+    if not re.fullmatch(r"[a-fA-F0-9]{64}", token):
+        raise ValueError("桌面服务需要由桌面壳提供 256 位会话令牌。")
+    port = int(os.environ.get("HUMAN_AGENT_SERVER_PORT", "0"))
+    if not 0 <= port <= 65535:
+        raise ValueError("桌面服务端口无效。")
+
+    app_root = Path(__file__).resolve().parents[2]
+    installed = Path(os.environ.pop("HUMAN_AGENT_DESKTOP_INSTALL_DIR", str(app_root))).resolve()
+    if not app_root.is_relative_to(installed):
+        installed = app_root
+    settings = RuntimeSettingsStore(data.configuration, SystemKeyring(data.root), installed_app=installed)
+    config, api_key, room = settings.active()
+    workspace = settings.configured_workspace(config) or data.workspace_during_setup
+    mode = config.peer_mode if config.peer_mode != "relay" or room else "disabled"
+    local_model = settings.is_local_model(config)
+    os.environ.update(
+        OPENAI_BASE_URL=config.base_url, OPENAI_MODEL=config.model, OPENAI_API_KEY=api_key or ("ollama" if local_model else ""),
+        OPENAI_ROUTER_MODEL="", OPENAI_EMBEDDING_MODEL="", OPENAI_SLEEP_MODEL=config.model,
+        HUMAN_AGENT_SANDBOX=config.sandbox, HUMAN_AGENT_SPACE_MODE=mode,
+        HUMAN_AGENT_SPACE_RELAY_URL=config.relay_url, HUMAN_AGENT_SPACE_ROOM_CODE=room or "",
+        HUMAN_AGENT_ENABLE_CLI_ORGANS="0",
+    )
+    for name in ("HUMAN_AGENT_SPACE_URL", "HUMAN_AGENT_SPACE_IDENTITY_PATH"):
+        os.environ.pop(name, None)
+    bundled_tools = app_root / "human_agent" / "bin"
+    os.environ["PATH"] = os.pathsep.join([str(bundled_tools), os.environ.get("PATH", "")])
+    shutdown = asyncio.Event()
+    with workspace_run_lock(workspace, data.brain), _stop_on_signals(shutdown):
+        if os.environ.pop("HUMAN_AGENT_DESKTOP_PARENT_PIPE", "") == "1":
+            _stop_when_shell_exits(shutdown)
+        bundle = assemble_system(
+            workspace, db_path=data.brain, port=port, desktop_paths=data,
+            runtime_settings=settings, auth_token=token, shutdown=shutdown.set,
+        )
+        await _run_system(bundle, shutdown=shutdown)
+
+
+def _stop_when_shell_exits(shutdown: asyncio.Event) -> None:
+    loop = asyncio.get_running_loop()
+
+    def watch() -> None:
+        # The desktop shell owns the write end of the engine's stdin pipe.
+        # Use the raw descriptor so a blocked daemon thread holds no Python IO lock.
+        with suppress(OSError):
+            while os.read(0, 1):
+                pass
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(shutdown.set)
+
+    Thread(target=watch, name="desktop-shell-pipe", daemon=True).start()
+
+
+async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | None = None) -> None:
     sys_bundle.bus.start()
     try:
         if sys_bundle.peers is not None:
@@ -244,21 +365,28 @@ async def _run_system(sys_bundle: AssembledSystem) -> None:
             await run_cli_loop(sys_bundle.bus)
         else:
             url = await sys_bundle.dashboard.start()
-            print(f"🧠 Human Agent 实时脑电图看板已启动：{url}")
-            print(f"对话工作台：{url}/workspace/")
-            print(f"📋 可读排查日志：{sys_bundle.telemetry.text_log_path}")
-            print(f"📦 全量事件黑匣子：{sys_bundle.telemetry.jsonl_path}")
-            print("   （按 Ctrl+C 停止服务）")
-            await asyncio.Event().wait()
+            if shutdown is not None:
+                print(f"HA_DESKTOP_READY {sys_bundle.dashboard.bound_port}", flush=True)
+            else:
+                print(f"🧠 Human Agent 实时脑电图看板已启动：{url}")
+                print(f"对话工作台：{url}/workspace/")
+                print(f"📋 可读排查日志：{sys_bundle.telemetry.text_log_path}")
+                print(f"📦 全量事件黑匣子：{sys_bundle.telemetry.jsonl_path}")
+                print("   （按 Ctrl+C 停止服务）")
+            await (shutdown or asyncio.Event()).wait()
     finally:
-        if sys_bundle.dashboard is not None:
-            await sys_bundle.dashboard.stop()
-        await sys_bundle.nightly.stop()
-        if sys_bundle.peer_archive is not None:
-            await sys_bundle.peer_archive.stop()
-        await sys_bundle.bus.stop()
-        await sys_bundle.brain.stop()
-        if sys_bundle.peers is not None:
-            await sys_bundle.peers.stop()
-        sys_bundle.telemetry.close()
-        sys_bundle.store.close()
+        try:
+            if sys_bundle.dashboard is not None:
+                await sys_bundle.dashboard.stop()
+            await sys_bundle.nightly.stop(cancel_running=shutdown is not None)
+            if sys_bundle.peer_archive is not None:
+                await sys_bundle.peer_archive.stop()
+            if sys_bundle.peers is not None:
+                await sys_bundle.peers.stop()
+            await sys_bundle.brain.stop()
+            await sys_bundle.bus.stop()
+            if shutdown is not None:
+                sys_bundle.store.checkpoint_wal()
+        finally:
+            sys_bundle.telemetry.close()
+            sys_bundle.store.close()

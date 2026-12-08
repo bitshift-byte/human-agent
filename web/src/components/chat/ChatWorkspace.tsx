@@ -7,6 +7,7 @@ import { TurnItem } from "@/components/chat/TurnItem";
 import { Composer } from "@/components/chat/Composer";
 import { RightInspector } from "@/components/chat/RightInspector";
 import { Button } from "@/components/ui/primitives";
+import type { DesktopApprovalLink } from "@/lib/desktop";
 
 const STARTER_PROMPTS = [
   {
@@ -50,7 +51,10 @@ function getInspectorToggle() {
   return document.querySelector<HTMLElement>("[data-right-inspector-trigger]");
 }
 
-export function ChatWorkspace() {
+export function ChatWorkspace({
+  approvalTarget,
+  onApprovalFocused,
+}: { approvalTarget?: DesktopApprovalLink | null; onApprovalFocused?: () => void }) {
   const turns = useNeuralStore((s) => s.turns);
   const sessionReady = useNeuralStore((s) => s.sessionReady);
   const activeSession = useNeuralStore((s) => s.activeSession);
@@ -136,6 +140,14 @@ export function ChatWorkspace() {
     lastVisibleTurn?.approvals?.length,
     scrollToBottom,
   ]);
+
+  useEffect(() => {
+    if (!sessionReady || !approvalTarget || (approvalTarget.sessionId && approvalTarget.sessionId !== activeSessionId)) return;
+    const frame = requestAnimationFrame(() => {
+      if (focusApprovalCard(approvalTarget.approvalId)) onApprovalFocused?.();
+    });
+    return () => cancelAnimationFrame(frame);
+  }, [activeSessionId, approvalTarget, onApprovalFocused, sessionReady, turns]);
 
   const handleLoadOlder = async () => {
     prependHeightRef.current = scrollerRef.current?.scrollHeight ?? null;

@@ -9,13 +9,13 @@ from pathlib import Path
 
 WORKSPACE = Path(__file__).resolve().parent
 VENV_PY = WORKSPACE / ".venv" / "bin" / "python"
-if VENV_PY.is_file() and Path(sys.prefix).resolve() != VENV_PY.parent.parent.resolve():
+if os.environ.get("HUMAN_AGENT_DESKTOP") != "1" and VENV_PY.is_file() and Path(sys.prefix).resolve() != VENV_PY.parent.parent.resolve():
     os.execv(str(VENV_PY), [str(VENV_PY), *sys.argv])
 
 import argparse
 import asyncio
 
-from human_agent.bootstrap import WorkspaceAlreadyRunningError, run_application
+from human_agent.bootstrap import WorkspaceAlreadyRunningError, run_application, run_desktop_application
 
 
 def main() -> None:
@@ -27,12 +27,15 @@ def main() -> None:
     args = parser.parse_args()
 
     try:
-        asyncio.run(run_application(
-            workspace_dir=args.workspace.resolve(), cli_only=args.cli, port=args.port, db_path=args.db_path,
-        ))
+        if os.environ.get("HUMAN_AGENT_DESKTOP") == "1":
+            asyncio.run(run_desktop_application())
+        else:
+            asyncio.run(run_application(
+                workspace_dir=args.workspace.resolve(), cli_only=args.cli, port=args.port, db_path=args.db_path,
+            ))
     except KeyboardInterrupt:
         print("\n已安全休眠退出。")
-    except WorkspaceAlreadyRunningError as exc:
+    except (WorkspaceAlreadyRunningError, ValueError) as exc:
         parser.exit(1, f"{exc}\n")
 
 

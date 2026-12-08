@@ -16,7 +16,9 @@ from threading import RLock
 from tempfile import TemporaryDirectory
 
 from human_agent.contracts import WorktreeSpec, scope_contains
-from human_agent.ports import WorktreeError
+from human_agent.ports import WorktreeError, WorktreeManagerPort
+
+from .snapshot_worktree import SnapshotWorktreeManager
 
 _COMPONENT = r"[A-Za-z0-9_-]{1,96}"
 _BRANCH = re.compile(rf"ha/{_COMPONENT}/{_COMPONENT}")
@@ -439,3 +441,17 @@ class WorktreeManager:
             self._git(self.workspace, "worktree", "remove", str(path))
             if delete_branch:
                 self._git(self.workspace, "branch", "-d", spec.branch_name)
+
+
+def build_worktree_manager(
+    workspace: Path, managed_paths: Collection[Path] = (), *, backend: str = "auto",
+) -> WorktreeManagerPort:
+    if backend not in {"auto", "git", "snapshot"}:
+        raise ValueError("HUMAN_AGENT_WORKTREE_BACKEND 请选择 auto、git 或 snapshot。")
+    if backend == "git":
+        return WorktreeManager(workspace, managed_paths)
+    if backend == "auto" and shutil.which("git"):
+        git = WorktreeManager(workspace, managed_paths)
+        if git.is_git_repo():
+            return git
+    return SnapshotWorktreeManager(workspace, managed_paths)

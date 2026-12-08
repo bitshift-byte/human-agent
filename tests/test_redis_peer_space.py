@@ -8,7 +8,12 @@ from collections.abc import Callable
 from unittest.mock import patch
 from uuid import uuid4
 
-from redis.asyncio import Redis
+try:
+    from redis.asyncio import Redis
+except ModuleNotFoundError as exc:
+    if exc.name != "redis":
+        raise
+    raise unittest.SkipTest("Redis compatibility requires the redis extra") from exc
 
 from human_agent.adapters.peer_space import PeerSpaceSettings, RedisPeerSpace
 from human_agent.contracts import PeerReply, PeerRequest

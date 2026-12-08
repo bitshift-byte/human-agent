@@ -2,15 +2,19 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Protocol, runtime_checkable
 
 from human_agent.contracts import OrganTicket, SubAgentRunOutput, TaskContextPack
 
 
-class CliTicketRuntime(Protocol):
-    def availability(self) -> tuple[bool, str]: ...
-
+@runtime_checkable
+class TicketRuntime(Protocol):
     async def run_ticket(self, ticket: OrganTicket, system_skill_md: str = "") -> SubAgentRunOutput: ...
+
+
+class CliTicketRuntime(TicketRuntime, Protocol):
+    def availability(self) -> tuple[bool, str]: ...
 
 
 @runtime_checkable
@@ -29,4 +33,6 @@ class SubAgentRuntime(Protocol):
         workspace_override: str | None = None,
         force_read_only: bool = False,
         context_pack: TaskContextPack | None = None,
+        writable: bool = True,
+        scope_paths: Collection[str] = (),
     ) -> SubAgentRunOutput: ...

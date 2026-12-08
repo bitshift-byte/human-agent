@@ -12,7 +12,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
-from human_agent.adapters.peer_space import PeerSpaceSettings, RedisPeerSpace
+from human_agent.adapters.peer_space import PeerSpaceSettings, build_peer_transport
 from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
 from human_agent.contracts import (
     PEER_CAPABILITIES, EventKind, NeuralEvent, OrganResult, OrganTicket, PeerCandidate, PeerProfile, PeerReply,
@@ -34,6 +34,8 @@ def _receipt_id(requester_id: str, request_id: str) -> str:
 
 
 def _room_key(settings: PeerSpaceSettings) -> str:
+    if settings.mode != "redis":
+        return f"mesh:{settings.room_hash}"
     url = urlsplit(settings.url)
     endpoint = url.path if url.scheme == "unix" else (url.hostname, url.port or 6379)
     database = parse_qs(url.query).get("db", [url.path.lstrip("/") if url.scheme != "unix" else ""])[0] or "0"
@@ -62,9 +64,13 @@ class WorkspacePeerService:
     def __init__(
         self, settings: PeerSpaceSettings, *, workspace: Path, graph: GraphStore, bus: NerveBus,
         on_progress: Callable[[str, str, str], None], protected_paths: Collection[Path] = (),
+        runtime_dir: Path | None = None,
     ) -> None:
-        self._transport = RedisPeerSpace(settings)
-        self._instance_id = settings.instance_id
+        self._transport = build_peer_transport(
+            settings, workspace, state_root=runtime_dir / "peer-spaces" if runtime_dir else None,
+        )
+        self._instance_id = str(self._transport.status()["instance_id"])
+        self._mode = settings.mode
         self._directory = PeerDirectory(graph, room_key=_room_key(settings))
         self._bus = bus
         self._on_progress = on_progress
@@ -74,19 +80,20 @@ class WorkspacePeerService:
         self._unsubscribe: Callable[[], None] | None = None
         self._active_inbound = 0
 
-        share = self._shared_directory(workspace)
+        share = self._shared_directory(workspace, fallback=runtime_dir / "peer_share" if runtime_dir else None)
         self._receiver = LangGraphSubAgentRuntime(
             share, max_steps=8, protected_paths=protected_paths,
-            logs_dir=workspace / "data" / "logs" / "peer_consultations",
+            logs_dir=(runtime_dir or workspace / "data") / "logs" / "peer_consultations",
         )
 
     @staticmethod
-    def _shared_directory(workspace: Path) -> Path:
+    def _shared_directory(workspace: Path, *, fallback: Path | None = None) -> Path:
         configured = os.getenv("HUMAN_AGENT_PEER_SHARE_DIR", "").strip()
         root = workspace.resolve()
         if not configured:
-            share = (root / "data" / "peer_share").resolve()
-            if not share.is_relative_to(root / "data"):
+            base = fallback.parent if fallback else root / "data"
+            share = (fallback or base / "peer_share").resolve()
+            if not share.is_relative_to(base):
                 raise ValueError("默认共享目录必须位于工作区的 data 目录内")
             share.mkdir(parents=True, exist_ok=True)
         else:
@@ -123,11 +130,15 @@ class WorkspacePeerService:
         return None
 
     def status(self) -> dict[str, Any]:
-        peers = self._directory.discover(self._transport.peers(), self._transport.observations())
-        return {**self._transport.status(), "online_peers": [asdict(profile) for profile in peers]}
+        online = self._transport.peers()
+        recognized = {profile.peer_id: profile for profile in self._directory.discover(online, self._transport.observations())}
+        return {
+            **self._transport.status(),
+            "online_peers": [asdict(recognized.get(profile.peer_id, profile)) for profile in online],
+        }
 
     async def archive(self) -> bool:
-        if not await self._transport.wait_until_connected(4):
+        if self._mode == "redis" and not await self._transport.wait_until_connected(4):
             return False
         archived = await asyncio.to_thread(
             self._directory.archive, self._transport.known_peers(), self._transport.observations(),

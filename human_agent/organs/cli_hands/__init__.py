@@ -39,4 +39,18 @@ class CliHandsOrgan:
         )
 
 
-__all__ = ["CliHandsOrgan"]
+class ACPOrganAdapter(CliHandsOrgan):
+    """Register an ACP runtime that already enforces workspace isolation and approval."""
+
+    def __init__(self, runtime: CliTicketRuntime) -> None:
+        super().__init__("organ_acp", "ACP 扩展专员", Path(__file__).with_name("ACP_SKILL.md"), runtime)
+
+
+requires_cli = True
+
+
+def create_organ(workspace_dir: Path, runtime: CliTicketRuntime) -> ACPOrganAdapter:
+    return ACPOrganAdapter(runtime)
+
+
+__all__ = ["ACPOrganAdapter", "CliHandsOrgan", "create_organ"]

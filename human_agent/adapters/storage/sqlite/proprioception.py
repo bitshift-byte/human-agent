@@ -95,19 +95,23 @@ class SQLiteProprioceptionStore:
             raise ValueError("步骤标识无效。")
         path = self._directory(plan_id) / "notes" / f"{step_id}.txt"
         if not path.exists():
-            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
+            fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0), 0o600)
             os.close(fd)
         return str(path)
 
     def collect_note(self, plan_id: str, step_id: str) -> str:
         path = self._directory(plan_id) / "notes" / f"{step_id}.txt"
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            before = path.lstat()
+            reparse = getattr(before, "st_file_attributes", 0) & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0)
+            if reparse or not stat.S_ISREG(before.st_mode):
+                return ""
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         except OSError:
             return ""
         with os.fdopen(fd, "rb") as source:
             info = os.fstat(source.fileno())
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or not os.path.samestat(before, info):
                 return ""
             return _clean(source.read(_MAX_NOTE_BYTES).decode("utf-8", "replace"))
 

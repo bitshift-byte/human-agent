@@ -8,17 +8,19 @@ import shutil
 import subprocess
 import time
 from pathlib import Path
-from typing import TypedDict
 from uuid import uuid4
 
-from .workspace import WorkspaceBoundaryError, WorkspaceFiles
+from human_agent.contracts import CommandArtifact
+from human_agent.ports import CommandWorkspace
+
+from .command_support import command_refusal, invalid_request
+from .workspace import WorkspaceBoundaryError
 
 IMAGE = "docker.io/library/python:3.13-slim"
 NAME_PREFIX = "human-agent-command-"
 COMMAND_TIMEOUT = 15
 _DOCKER_TIMEOUT = 5
 _MAX_CAPTURE_BYTES = 16 * 1024
-_MAX_COMMAND_CHARS = 8000
 _DOCKER_FEATURES = (
     "{{.OSType}} {{.MemoryLimit}} {{.SwapLimit}} {{.CPUCfsQuota}} {{.PidsLimit}} {{json .SecurityOptions}}"
 )
@@ -27,16 +29,6 @@ _PROXY_VARIABLES = tuple(
     for name in (key, key.lower())
 )
 _ENTRYPOINT = 'printf "%s\n" "$1"; exec /usr/bin/timeout -k 1s "${2}s" /bin/sh -c "$3"'
-
-
-class CommandArtifact(TypedDict):
-    executed: bool
-    exit_code: int | None
-    command: str
-
-
-def command_refusal(command: str, message: str) -> tuple[str, CommandArtifact]:
-    return message, {"executed": False, "exit_code": None, "command": command}
 
 
 def _docker_query(docker: str, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -63,7 +55,7 @@ def _docker_ready(docker: str) -> bool:
     return _docker_query(docker, "image", "inspect", "--format", "{{.Id}}", IMAGE).returncode == 0
 
 
-def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: str) -> list[str]:
+def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: str, timeout_s: int) -> list[str]:
     return [
         docker, "run", "--rm", "--name", name, "--pull=never", "--init",
         "--network=none", "--ipc=none", "--cgroupns=private", "--read-only", "--user=65534:65534",
@@ -75,12 +67,12 @@ def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: st
         "--workdir=/workspace", "--env", "HOME=/tmp", "--env", "PYTHONDONTWRITEBYTECODE=1",
         # Docker's client otherwise injects proxy credentials from its configuration.
         *(arg for key in _PROXY_VARIABLES for arg in ("--env", f"{key}=")),
-        "--entrypoint=/bin/sh", IMAGE, "-c", _ENTRYPOINT, "human-agent", marker, str(COMMAND_TIMEOUT), command,
+        "--entrypoint=/bin/sh", IMAGE, "-c", _ENTRYPOINT, "human-agent", marker, str(timeout_s), command,
     ]
 
 
-def _read_output(arguments: list[str]) -> tuple[int | None, bytes]:
-    deadline = time.monotonic() + COMMAND_TIMEOUT + _DOCKER_TIMEOUT
+def _read_output(arguments: list[str], timeout_s: int) -> tuple[int | None, bytes]:
+    deadline = time.monotonic() + timeout_s + _DOCKER_TIMEOUT
     output = bytearray()
     exit_code: int | None = None
     with subprocess.Popen(
@@ -115,8 +107,11 @@ def _remove_container(docker: str, name: str) -> bool:
     return False
 
 
-def execute_workspace_command(workspace: WorkspaceFiles, command: str) -> tuple[str, CommandArtifact]:
-    if not command.strip() or "\0" in command or len(command) > _MAX_COMMAND_CHARS:
+def execute_workspace_command(
+    workspace: CommandWorkspace, command: str, *, timeout_s: int | None = None,
+) -> tuple[str, CommandArtifact]:
+    timeout_s = COMMAND_TIMEOUT if timeout_s is None else timeout_s
+    if invalid_request(command, timeout_s):
         return command_refusal(command, "命令为空、包含无效字符或超过长度限制。")
 
     docker = shutil.which("docker")
@@ -135,7 +130,7 @@ def execute_workspace_command(workspace: WorkspaceFiles, command: str) -> tuple[
     try:
         with workspace.snapshot() as snapshot:
             try:
-                exit_code, raw = _read_output(_invocation(docker, name, snapshot, marker, command))
+                exit_code, raw = _read_output(_invocation(docker, name, snapshot, marker, command, timeout_s), timeout_s)
             finally:
                 removed = _remove_container(docker, name)
     except WorkspaceBoundaryError as exc:
@@ -153,3 +148,21 @@ def execute_workspace_command(workspace: WorkspaceFiles, command: str) -> tuple[
     if exit_code is None:
         return "容器命令超时，已清理容器。", artifact
     return f"[exit_code={exit_code}]\n{stdout.strip()[:3500]}", artifact
+
+
+class DockerSandboxBackend:
+    def is_available(self) -> tuple[bool, str]:
+        docker = shutil.which("docker")
+        try:
+            if docker and _docker_ready(docker):
+                return True, "本机 Docker 沙箱"
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+        return False, "Docker 隔离不可用。请检查本机 Linux Docker 引擎和 python:3.13-slim 镜像。"
+
+    def execute(
+        self, workspace: CommandWorkspace, command: str, *, allow_write: bool = False, timeout_s: int = 15,
+    ) -> tuple[str, CommandArtifact]:
+        if allow_write:
+            return command_refusal(command, "Docker 兼容模式仅用于只读验收。")
+        return execute_workspace_command(workspace, command, timeout_s=timeout_s)

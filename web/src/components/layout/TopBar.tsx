@@ -4,12 +4,13 @@ import {
   PanelLeft,
   PanelRight,
   Search,
+  Settings2,
   Sun,
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { ActionTooltip, Badge, Button, Kbd } from "@/components/ui/primitives";
 
-export function TopBar() {
+export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => void }) {
   const activePage = useNeuralStore((s) => s.activePage);
   const activeSession = useNeuralStore((s) => s.activeSession);
   const sessions = useNeuralStore((s) => s.sessions);
@@ -110,6 +111,14 @@ export function TopBar() {
           <span className="hidden sm:inline">搜索</span>
           <Kbd className="ml-1 hidden sm:inline-flex">⌘K</Kbd>
         </Button>
+
+        {onOpenRuntimeSettings && (
+          <ActionTooltip label="桌面设置">
+            <Button variant="ghost" size="icon" aria-label="桌面设置" onClick={onOpenRuntimeSettings}>
+              <Settings2 className="h-4 w-4" strokeWidth={1.75} />
+            </Button>
+          </ActionTooltip>
+        )}
 
         <ActionTooltip label={theme === "dark" ? "切换浅色模式" : "切换深色模式"}>
           <Button

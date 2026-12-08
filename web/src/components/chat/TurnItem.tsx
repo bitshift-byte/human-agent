@@ -387,7 +387,7 @@ function ApprovalGateCard({
   const badgeText =
     status === "approved"
       ? isMerge
-        ? "已合并"
+        ? "已批准"
         : isBaseline
         ? "已建立基线"
         : "已允许"
@@ -564,7 +564,7 @@ function ApprovalGateCard({
                 ? "已初始化 Git 基线并继续执行"
                 : "已允许执行"
               : isMerge
-              ? "未合并（改动保留在任务分支）"
+              ? "未合并（项目文件保持原样）"
               : isBaseline
               ? "未初始化（目录保持未改动）"
               : "已拒绝"}

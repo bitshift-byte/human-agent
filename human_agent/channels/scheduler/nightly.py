@@ -98,6 +98,7 @@ class NightlyScheduler:
         self._scheduler: AsyncIOScheduler | None = None
         self._connection: sqlite3.Connection | None = None
         self._stopping = False
+        self._active_run: asyncio.Task | None = None
         self._last_occurrence: dict | None = None
         self._pending_success: datetime | None = None
 
@@ -134,10 +135,12 @@ class NightlyScheduler:
         self._scheduler = scheduler
         self._stopping = False
 
-    async def stop(self) -> None:
+    async def stop(self, *, cancel_running: bool = False) -> None:
         self._stopping = True
         if self._scheduler is not None:
             self._scheduler.pause()
+        if cancel_running and self._active_run is not None:
+            self._active_run.cancel()
         # The APScheduler 3.x asyncio executor cancels in-flight jobs on shutdown.
         async with self._run_lock:
             try:
@@ -258,12 +261,20 @@ class NightlyScheduler:
                     return
 
                 detail = "夜间整理需要重试。"
+                self._active_run = asyncio.current_task()
                 try:
                     succeeded = await self._run()
+                except asyncio.CancelledError:
+                    if not self._stopping:
+                        raise
+                    self._write_receipt(connection, occurrence, "deferred", detail="应用退出，启动后可补跑。")
+                    return
                 except Exception as exc:
                     _LOG.exception("Nightly %s occurrence %s failed", self._job_name, occurrence.isoformat())
                     succeeded = False
                     detail = f"夜间整理遇到错误（{type(exc).__name__}）。"
+                finally:
+                    self._active_run = None
                 if succeeded:
                     # Retain a finished callback's result if its receipt write must be retried.
                     self._pending_success = occurrence

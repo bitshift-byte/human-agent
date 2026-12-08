@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import {
   BellOff,
   BellRing,
@@ -12,9 +12,85 @@ import {
   Plus,
   Sparkles,
 } from "lucide-react";
-import { useNeuralStore } from "@/store/useNeuralStore";
+import { fetchJson, useNeuralStore } from "@/store/useNeuralStore";
 import { cn } from "@/lib/utils";
 import { ActionTooltip, Button, Kbd } from "@/components/ui/primitives";
+
+interface PeerSpaceStatus {
+  enabled: boolean;
+  connected?: boolean;
+  online_peers?: { peer_id: string; name: string; title: string; capabilities: string[] }[];
+}
+
+const capabilityLabels: Record<string, string> = {
+  engineering: "工程",
+  testing: "测试",
+  research: "检索",
+  report: "报告",
+  data_analysis: "数据分析",
+  legal: "法务资料",
+};
+
+function SidebarPeers() {
+  const [space, setSpace] = useState<PeerSpaceStatus | null>(null);
+
+  useEffect(() => {
+    const lifetime = new AbortController();
+    let pending = false;
+    async function refresh() {
+      if (pending) return;
+      pending = true;
+      const request = new AbortController();
+      const cancel = () => request.abort();
+      const deadline = window.setTimeout(cancel, 4000);
+      lifetime.signal.addEventListener("abort", cancel, { once: true });
+      try {
+        const next = await fetchJson<PeerSpaceStatus>("/api/peers", { signal: request.signal });
+        if (!lifetime.signal.aborted) setSpace(next);
+      } catch {
+        if (!lifetime.signal.aborted) {
+          setSpace((previous) => previous?.enabled ? { enabled: true, connected: false } : previous);
+        }
+      } finally {
+        window.clearTimeout(deadline);
+        lifetime.signal.removeEventListener("abort", cancel);
+        pending = false;
+      }
+    }
+    void refresh();
+    const timer = window.setInterval(() => void refresh(), 5000);
+    return () => {
+      lifetime.abort();
+      window.clearInterval(timer);
+    };
+  }, []);
+
+  if (!space?.enabled) return null;
+  const peers = space.online_peers ?? [];
+  return (
+    <section aria-label="在线同伴" className="mt-2 border-t border-[var(--border-subtle)] px-2 pt-2">
+      <h2 className="text-[11px] font-medium text-[var(--fg-muted)]">在线同伴</h2>
+      {peers.length ? (
+        <ul tabIndex={0} aria-label="同伴列表" className="mt-1 max-h-28 space-y-1 overflow-y-auto rounded-sm focus-visible:outline">
+          {peers.map((peer) => {
+            const detail = [peer.title, ...peer.capabilities.map((capability) => capabilityLabels[capability])]
+              .filter(Boolean).join(" · ");
+            return (
+              <li key={peer.peer_id} className="flex flex-col px-0.5 py-0.5 text-xs">
+                <span className="truncate text-[var(--fg-primary)]" title={peer.name}>{peer.name}</span>
+                {detail && <span className="truncate text-[10px] text-[var(--fg-muted)]" title={detail}>{detail}</span>}
+              </li>
+            );
+          })}
+        </ul>
+      ) : (
+        <p className="py-1 text-[11px] text-[var(--fg-muted)]">
+          {space.connected ? "暂未发现同伴" : "协作网络未连接"}
+        </p>
+      )}
+    </section>
+  );
+}
 
 export function Sidebar() {
   const [organsOpen, setOrgansOpen] = useState(false);
@@ -162,6 +238,8 @@ export function Sidebar() {
             )}
           </div>
         </div>
+
+        <SidebarPeers />
 
         {/* Collapsible Registered Organs Summary */}
         {registeredOrgans.length > 0 && (

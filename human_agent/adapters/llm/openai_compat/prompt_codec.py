@@ -30,7 +30,7 @@ class DispatchArgs(BaseModel):
         default="inspect", description="修改代码填 code_change，运行测试填 tests，运行其他命令填 command，原有专员交付文件填 file，只读检查填 inspect。",
     )
     verify_command: Annotated[str, StringConstraints(max_length=8000)] | None = Field(
-        default=None, description="需要客观运行的验收命令。在隔离容器中执行，未明确时可填 null。",
+        default=None, description="需要客观运行的验收命令。在隔离沙箱中执行，未明确时可填 null。",
     )
     scope_paths: list[NonBlank] = Field(default_factory=list, max_length=30,
         description="用户指定仅修改这些文件或目录时，在此填仓库相对路径。")
@@ -264,7 +264,7 @@ current_input 是本轮请求，也决定最新目标。current_goal 和 recent_
 问答、从用户提供的材料提取信息、查看任务进度，直接回答。
 需要查工作区、整理周报、编写并运行脚本等外部操作时，调用 dispatch_organ。高风险工单由调度器负责审批。
 派单时附上用户给出的路径、适用偏好和实际交付目标。分析一份合同、基于资料整理报告等任务需要读到特定材料。若用户没有在对话中提供完整原文，填写 source_needed，让专员先查找并读取。无需读取原文的工单将 source_needed 填为 null。
-派单时填写 expected_result。指定 Codex、Claude Code 或 OpenCode 修改仓库文件时填 code_change。仅运行测试填 tests，执行其他命令填 command，原有专员交付文件填 file，只检查或回答填 inspect。用户提供验收命令时原样填写 verify_command。applied_habit_ids 只填写已体现在工单要求里的偏好 ID。
+派单时填写 expected_result。要求修改或创建项目代码时填 code_change。仅运行测试填 tests，执行其他命令填 command，原有专员交付文件填 file，只检查或回答填 inspect。用户提供验收命令时原样填写 verify_command。applied_habit_ids 只填写已体现在工单要求里的偏好 ID。
 用户明确要求记住长期偏好或纠正已有习惯时，调用 remember_habit。core_summary 只写用户明确要求长期沿用的内容。用户没有指定的标题、限制和措辞要留空。只在本轮生效的格式要求直接用于本轮回复。
 用户明确要求停用一条偏好时，只有确定指向已召回的一条偏好，才调用 forget_habit。目标不清楚时先问。停用操作单独调用。
 相同偏好已经保存时，简短确认即可。
@@ -309,7 +309,7 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
     if desktop.plan_organ_ids and not greeting:
         system += (
             "\n用户指定多个专员、串行接力或并行执行时使用 dispatch_plan。"
-            "为并行写步骤给出互不重叠的 scope_paths。"
+            "没有指定外部助手时，可用多个 organ_code_hands 并行写不同文件。为并行写步骤给出互不重叠的 scope_paths。"
             "相关偏好中有已验证的专员协作顺序时，任务适用即可复用。"
             "用户给出联合验收命令时原样填写编排级 verify_command。"
             "只有明确需要验收失败后续修时才填写 on_failure_retry_step。"

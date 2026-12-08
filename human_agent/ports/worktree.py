@@ -1,4 +1,4 @@
-"""Git worktree operations required for isolated execution and approved integration."""
+"""Workspace revision operations for isolated execution and approved integration."""
 
 from __future__ import annotations
 

@@ -1,5 +1,7 @@
 """Public contract exports — the single shared vocabulary across all packages."""
 
+from .command_models import CommandArtifact
+from .desktop_models import DesktopRuntimeConfig
 from .conversation_models import (
     DEFAULT_SESSION_ID, ChatApproval, ChatReply, ChatSession, ChatTurn, cjk_fts_tokens, conversation_keywords,
     conversation_literal_patterns, conversation_numbered_references, is_substantive_exchange, missing_history_prefix,
@@ -50,6 +52,8 @@ from .task_display import (
 )
 
 __all__ = [
+    "CommandArtifact",
+    "DesktopRuntimeConfig",
     "ActionType",
     "ActivatedNode",
     "ActivationTrace",

@@ -7,7 +7,7 @@ import inspect
 from collections.abc import Mapping
 from pathlib import Path
 
-from human_agent.ports import CliTicketRuntime, OrganPlugin, SubAgentRuntime
+from human_agent.ports import OrganPlugin, SubAgentRuntime, TicketRuntime
 
 RESERVED_DIRS = {"registry", "__pycache__"}
 
@@ -17,7 +17,7 @@ def discover_organ_plugins(
     runtime: SubAgentRuntime | None = None,
     organs_root: Path | None = None,
     *,
-    runtime_overrides: Mapping[str, CliTicketRuntime] | None = None,
+    runtime_overrides: Mapping[str, TicketRuntime] | None = None,
 ) -> list[OrganPlugin]:
     """Scan all sibling subdirectories under `organs/` and instantiate plugins via `create_organ`."""
     root = organs_root or Path(__file__).resolve().parent.parent

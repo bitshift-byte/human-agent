@@ -120,6 +120,10 @@ class SQLiteGraphStore:
     def open_organ_records(self) -> SQLiteOrganRecordStore:
         return SQLiteOrganRecordStore(self)
 
+    def checkpoint_wal(self) -> None:
+        with self._lock:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+
     def close(self) -> None:
         with self._lock:
             self._conn.close()

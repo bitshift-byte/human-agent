@@ -25,6 +25,8 @@ from human_agent.contracts import (
     SubAgentRunOutput, TaskContextPack, TaskTextFilter, display_command_summary, display_tool_path, visible_task_text,
 )
 
+from human_agent.ports import CommandSandboxPort
+
 from .evidence import command_outcome, resolve_expected_result
 from .targets import (
     has_source_identity, output_paths, path_is, requested_verbatim_command, required_sources, source_matches, web_references,
@@ -35,6 +37,8 @@ TOOL_LABELS = {
     "list_workspace_dir": "查看目录",
     "rg_search": "搜索内容",
     "read_file_slice": "读取文件",
+    "view_file_outline": "查看文件提纲",
+    "apply_patch": "应用补丁",
     "write_workspace_file": "写入文件",
     "fetch_webpage_text": "读取网页",
     "run_workspace_command": "执行命令",
@@ -45,6 +49,8 @@ TOOL_KINDS = {
     "list_workspace_dir": "search",
     "rg_search": "search",
     "read_file_slice": "read",
+    "view_file_outline": "read",
+    "apply_patch": "write",
     "write_workspace_file": "write",
     "fetch_webpage_text": "web",
     "run_workspace_command": "command",
@@ -71,8 +77,10 @@ class _TaskProgress(AsyncCallbackHandler):
     def __init__(
         self, workspace: Path, emit: Callable[[str], None], source_needed: str | None, user_request: str,
         emit_stream: Callable[[dict[str, Any]], None] | None = None,
+        artifacts_dir: Path | None = None,
     ) -> None:
         self._workspace = workspace.resolve()
+        self._artifacts_dir = artifacts_dir
         self._emit = emit
         self._emit_stream = emit_stream
         self._has_used_tools = False
@@ -134,13 +142,13 @@ class _TaskProgress(AsyncCallbackHandler):
         title = TOOL_LABELS.get(name, "使用工具")
         tool_kind = TOOL_KINDS.get(name, "action")
         detail = ""
-        if name in {"list_workspace_dir", "rg_search", "read_file_slice", "write_workspace_file"}:
+        if name in {"list_workspace_dir", "rg_search", "read_file_slice", "view_file_outline", "write_workspace_file", "apply_patch"}:
             if isinstance(path, str):
                 detail = display_tool_path(path, self._workspace)
             elif name in {"list_workspace_dir", "rg_search"}:
                 detail = "."
             if isinstance(path, str) and path not in {"", "."}:
-                if name == "write_workspace_file":
+                if name in {"apply_patch", "write_workspace_file"} and args.get("operation") != "delete":
                     self._writes[run_id] = path
                 if name == "read_file_slice" and Path(path).name not in {"supervisor.log", "neural_events.jsonl"}:
                     self._source_reads[run_id] = (path, True)
@@ -180,11 +188,19 @@ class _TaskProgress(AsyncCallbackHandler):
                 content = "\n".join(line.partition(": ")[2] for line in content.splitlines()[1:])
             self._read_excerpts.setdefault(source, []).append(content)
         if path:
-            saved = (self._workspace / path.lstrip("/")).resolve()
-            if saved.is_relative_to(self._workspace) and saved.is_file():
-                artifact = saved.relative_to(self._workspace).as_posix()
-                if artifact not in self.artifact_paths:
-                    self.artifact_paths.append(artifact)
+            relative = Path(path.lstrip("/"))
+            target = self._workspace
+            display = relative.as_posix()
+            if self._artifacts_dir is not None:
+                for prefix in (Path("data/artifacts"), Path("data/logs")):
+                    if relative.is_relative_to(prefix):
+                        target = self._artifacts_dir
+                        relative = relative.relative_to(prefix)
+                        display = f"app-artifacts/{relative.as_posix()}"
+                        break
+            saved = (target / relative).resolve()
+            if saved.is_relative_to(target) and saved.is_file() and display not in self.artifact_paths:
+                self.artifact_paths.append(display)
 
     async def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         self._writes.pop(run_id, None)
@@ -226,6 +242,9 @@ class LangGraphSubAgentRuntime:
         protected_paths: Collection[Path] = (),
         write_roots: Collection[Path] | None = None,
         logs_dir: Path | None = None,
+        logical_log_prefix: str | None = None,
+        artifacts_dir: Path | None = None,
+        command_sandbox: CommandSandboxPort | None = None,
     ) -> None:
         self._workspace = workspace_dir
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
@@ -239,7 +258,10 @@ class LangGraphSubAgentRuntime:
         self._on_stream = on_stream
         self._protected_paths = protected_paths
         self._write_roots = write_roots
+        self._command_sandbox = command_sandbox
         self._logs_dir = logs_dir if logs_dir is not None else workspace_dir / "data" / "logs"
+        self._logical_log_prefix = logical_log_prefix
+        self._artifacts_dir = artifacts_dir
 
     async def run_task(
         self,
@@ -255,10 +277,14 @@ class LangGraphSubAgentRuntime:
         workspace_override: str | None = None,
         force_read_only: bool = False,
         context_pack: TaskContextPack | None = None,
+        writable: bool = True,
+        scope_paths: Collection[str] = (),
     ) -> SubAgentRunOutput:
         self._logs_dir.mkdir(parents=True, exist_ok=True)
         trace_file = self._logs_dir / f"{task_id}_react_trace.json"
-        trace_path = str(trace_file.relative_to(self._workspace)) if trace_file.is_relative_to(self._workspace) else None
+        trace_path = (f"{self._logical_log_prefix}/{trace_file.name}" if self._logical_log_prefix
+                      else trace_file.relative_to(self._workspace).as_posix()
+                      if trace_file.is_relative_to(self._workspace) else None)
 
         if not self._api_key:
             return SubAgentRunOutput(False, "当前处于离线模式，连接模型后才能运行专员。")
@@ -272,22 +298,38 @@ class LangGraphSubAgentRuntime:
                 self._on_stream(task_id, organ_id, entry)
 
         workspace = Path(workspace_override) if workspace_override else self._workspace
-        progress = _TaskProgress(workspace, emit, source_needed, user_request, emit_stream if self._on_stream else None)
+        artifacts_dir = None if workspace_override or toolset_kind == "peer" else self._artifacts_dir
+        progress = _TaskProgress(workspace, emit, source_needed, user_request,
+                                 emit_stream if self._on_stream else None, artifacts_dir)
         peer_review = toolset_kind == "peer"
         read_only = force_read_only or _READ_ONLY.search(user_request) is not None
         inspect_only = force_read_only or peer_review
         verbatim_command = None if inspect_only else requested_verbatim_command(user_request)
-        expected_result = "inspect" if inspect_only else resolve_expected_result(expected_result, user_request)
-        required_outputs = set() if inspect_only else output_paths(user_request)
+        code_edit = expected_result == "code_change" and not inspect_only
+        if not code_edit:
+            expected_result = "inspect" if inspect_only else resolve_expected_result(expected_result, user_request)
+        required_outputs = set() if inspect_only or code_edit else output_paths(user_request)
         if expected_result == "inspect" and required_outputs:
             expected_result = "file"
         allowed_urls = web_references(user_request)
+        write_roots = self._write_roots if self._write_roots is not None else (list(map(Path, scope_paths)) or None)
+        protected = self._protected_paths
+        if workspace_override:
+            origin = self._workspace.resolve()
+            protected = [path.relative_to(origin) for path in self._protected_paths if path.is_relative_to(origin)]
         tools = build_workspace_tools(
             workspace, toolset_kind, can_write=(lambda: progress.has_source) if source_needed else None,
-            allowed_web_urls=allowed_urls, protected_paths=self._protected_paths, write_roots=self._write_roots,
+            allowed_web_urls=allowed_urls, protected_paths=protected, write_roots=write_roots,
+            command_sandbox=self._command_sandbox, artifacts_dir=artifacts_dir,
         )
+        hidden_tools = set()
+        if not writable or force_read_only:
+            hidden_tools.update({"write_workspace_file", "apply_patch"})
         if force_read_only:
-            tools = [tool for tool in tools if tool.name not in {"write_workspace_file", "run_workspace_command"}]
+            hidden_tools.add("run_workspace_command")
+        if code_edit:
+            hidden_tools.add("write_workspace_file")
+        tools = [tool for tool in tools if tool.name not in hidden_tools]
         tools.append(request_missing_input)
 
         @wrap_tool_call
@@ -295,7 +337,7 @@ class LangGraphSubAgentRuntime:
             call = request.tool_call
             name = call["name"]
             args = call["args"]
-            if name == "write_workspace_file" and read_only:
+            if name in {"write_workspace_file", "apply_patch"} and (read_only or not writable):
                 return ToolMessage("用户要求只读，未写入文件。", tool_call_id=call["id"], name=name, status="error")
             action = None
             if name == "run_workspace_command" and isinstance(args.get("command"), str):
@@ -305,8 +347,9 @@ class LangGraphSubAgentRuntime:
                         f"用户要求只运行指定的命令。请将以下命令原样提交：{verbatim_command}",
                         tool_call_id=call["id"], name=name, status="error",
                     )
-            elif name == "write_workspace_file" and isinstance(args.get("rel_path"), str):
-                action = f"写入文件 {args['rel_path']}"
+            elif name in {"write_workspace_file", "apply_patch"} and isinstance(args.get("rel_path"), str):
+                verb = "删除" if name == "apply_patch" and args.get("operation") == "delete" else "写入"
+                action = f"{verb}文件 {args['rel_path']}"
             if action is not None and self._on_tool_action is not None:
                 if not await self._on_tool_action(task_id, organ_id, action):
                     reason = "这项操作未获批准。"
@@ -336,6 +379,10 @@ class LangGraphSubAgentRuntime:
             static_system_prompt += "\n当前工单需要实际运行目标命令。最后一次命令应是用户要求运行的命令。"
         elif expected_result == "file":
             static_system_prompt += "\n当前工单需要交付文件。使用 write_workspace_file 保存实际结果。"
+        if code_edit:
+            static_system_prompt += "\n当前工单需要代码变更。只使用 apply_patch 修改，先读到唯一上下文再提交补丁。"
+        if scope_paths:
+            static_system_prompt += "\n当前可写路径：" + "、".join(scope_paths)
         if self._write_roots is not None:
             static_system_prompt += "\n这个工作区包含正在运行的应用。可以读取其代码。新生成的文件默认放在 data/artifacts/。"
         if read_only:
@@ -457,7 +504,12 @@ class LangGraphSubAgentRuntime:
                     trace_path, steps_taken=len(serialized_msgs), needs_input=True,
                 )
             missing_outputs = {
-                target for target in required_outputs if not any(path_is(path, target) for path in progress.artifact_paths)
+                target for target in required_outputs if not any(
+                    path_is(path, target) or (
+                        path.startswith("app-artifacts/") and target.startswith(("data/artifacts/", "data/logs/"))
+                        and Path(path).parts[1:] == Path(target).parts[2:]
+                    ) for path in progress.artifact_paths
+                )
             }
             if expected_result in {"command", "tests"}:
                 outcome, summary = command_outcome(expected_result, messages, user_request)

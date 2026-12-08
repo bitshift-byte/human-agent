@@ -1,0 +1,177 @@
+name: Build desktop installers
+
+on:
+  workflow_dispatch:
+  push:
+    tags: ["desktop-v*"]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            bundle: dmg
+            files: desktop/src-tauri/target/release/bundle/dmg/*.dmg
+          - runner: windows-latest
+            bundle: msi
+            files: desktop/src-tauri/target/release/bundle/msi/*.msi
+          - runner: ubuntu-24.04
+            bundle: appimage
+            files: desktop/src-tauri/target/release/bundle/appimage/*.AppImage*
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.18"
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf bubblewrap
+      - name: Build web workspace
+        run: |
+          npm --prefix web ci
+          npm --prefix web run build
+      - name: Install desktop CLI
+        run: npm --prefix desktop ci
+      - name: Stage Python runtime and binaries
+        run: python desktop/scripts/prepare_sidecar.py
+      - name: Verify desktop shell
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Build DMG
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
+          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
+        run: |
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+          if [[ "$GITHUB_REF_TYPE" == "tag" || -n "$APPLE_CERTIFICATE" ]]; then
+            : "${APPLE_CERTIFICATE:?Missing macOS release certificate}"
+            : "${APPLE_CERTIFICATE_PASSWORD:?Missing macOS certificate password}"
+            : "${APPLE_SIGNING_IDENTITY:?Missing macOS signing identity}"
+            : "${APPLE_ID:?Missing Apple account for notarization}"
+            : "${APPLE_PASSWORD:?Missing Apple notarization password}"
+            : "${APPLE_TEAM_ID:?Missing Apple Team ID}"
+            signing_dir="$(mktemp -d "$RUNNER_TEMP/human-agent-signing.XXXXXX")"
+            keychain="$signing_dir/build.keychain-db"
+            trap 'security delete-keychain "$keychain" || true; rm -rf -- "$signing_dir"' EXIT
+            keychain_password="$(openssl rand -hex 24)"
+            security create-keychain -p "$keychain_password" "$keychain"
+            security set-keychain-settings -t 7200 -u "$keychain"
+            security unlock-keychain -p "$keychain_password" "$keychain"
+            printf '%s' "$APPLE_CERTIFICATE" | base64 -D > "$signing_dir/certificate.p12"
+            security import "$signing_dir/certificate.p12" -k "$keychain" \
+              -P "$APPLE_CERTIFICATE_PASSWORD" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$keychain_password" "$keychain"
+            security list-keychains -d user -s "$keychain"
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD
+            while IFS= read -r -d '' binary; do
+              case "$(file -b "$binary")" in
+                *Mach-O*) codesign --force --options runtime --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$binary" ;;
+              esac
+            done < <(find desktop/src-tauri/engine -type f -print0)
+          else
+            unset APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID
+            export APPLE_SIGNING_IDENTITY=-
+          fi
+          npm --prefix desktop run build -- --bundles dmg,app -- --locked
+          codesign --verify --deep --strict "desktop/src-tauri/target/release/bundle/macos/Human Agent.app"
+          if [[ "$APPLE_SIGNING_IDENTITY" != "-" ]]; then
+            xcrun stapler validate "desktop/src-tauri/target/release/bundle/macos/Human Agent.app"
+            for installer in desktop/src-tauri/target/release/bundle/dmg/*.dmg; do
+              codesign --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$installer"
+              codesign --verify "$installer"
+              xcrun notarytool submit "$installer" --apple-id "$APPLE_ID" \
+                --password "$APPLE_PASSWORD" --team-id "$APPLE_TEAM_ID" --wait
+              xcrun stapler staple "$installer"
+              xcrun stapler validate "$installer"
+            done
+          fi
+      - name: Build MSI
+        if: runner.os == 'Windows'
+        shell: pwsh
+        env:
+          WINDOWS_CERTIFICATE: ${{ secrets.WINDOWS_CERTIFICATE }}
+          WINDOWS_CERTIFICATE_PASSWORD: ${{ secrets.WINDOWS_CERTIFICATE_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $config = Join-Path $env:RUNNER_TEMP "human-agent-signing.json"
+          $pfx = Join-Path $env:RUNNER_TEMP "human-agent-signing.pfx"
+          $thumbprints = @()
+          try {
+            $options = @()
+            if ($env:GITHUB_REF_TYPE -eq "tag" -or $env:WINDOWS_CERTIFICATE) {
+              if (!$env:WINDOWS_CERTIFICATE -or !$env:WINDOWS_CERTIFICATE_PASSWORD) {
+                throw "Missing MSI release certificate or password."
+              }
+              [IO.File]::WriteAllBytes($pfx, [Convert]::FromBase64String($env:WINDOWS_CERTIFICATE))
+              $password = ConvertTo-SecureString $env:WINDOWS_CERTIFICATE_PASSWORD -AsPlainText -Force
+              $thumbprints = @(Import-PfxCertificate -FilePath $pfx -Password $password -CertStoreLocation Cert:\CurrentUser\My |
+                Where-Object HasPrivateKey | Select-Object -ExpandProperty Thumbprint)
+              if ($thumbprints.Count -ne 1) { throw "Expected one signing certificate." }
+              @{ bundle = @{ windows = @{
+                certificateThumbprint = $thumbprints[0]
+                digestAlgorithm = "sha256"
+                timestampUrl = "http://timestamp.digicert.com"
+                tsp = $true
+              } } } | ConvertTo-Json -Depth 5 | Set-Content -Path $config -Encoding utf8NoBOM
+              $options = @("--config", $config)
+            }
+            npm.cmd --prefix desktop run build -- --bundles msi @options -- --locked
+            if ($LASTEXITCODE -ne 0) { throw "Tauri MSI build failed." }
+            if ($thumbprints.Count -eq 1) {
+              Get-ChildItem "desktop/src-tauri/target/release/bundle/msi" -Filter *.msi | ForEach-Object {
+                $signature = Get-AuthenticodeSignature $_.FullName
+                if ($signature.Status -ne "Valid" -or $signature.SignerCertificate.Thumbprint -ne $thumbprints[0]) {
+                  throw "MSI release signature failed verification."
+                }
+              }
+            }
+          } finally {
+            Remove-Item -LiteralPath $pfx, $config -Force -ErrorAction SilentlyContinue
+            foreach ($thumbprint in $thumbprints) { Remove-Item -LiteralPath "Cert:\CurrentUser\My\$thumbprint" }
+          }
+      - name: Build AppImage
+        if: runner.os == 'Linux'
+        shell: bash
+        env:
+          LINUX_SIGNING_KEY: ${{ secrets.LINUX_SIGNING_KEY }}
+          LINUX_SIGNING_PASSWORD: ${{ secrets.LINUX_SIGNING_PASSWORD }}
+        run: |
+          npm --prefix desktop run build -- --bundles appimage -- --locked
+          if [[ "$GITHUB_REF_TYPE" != "tag" && -z "$LINUX_SIGNING_KEY" ]]; then exit 0; fi
+          : "${LINUX_SIGNING_KEY:?Missing Linux release signing key}"
+          export GNUPGHOME
+          GNUPGHOME="$(mktemp -d "$RUNNER_TEMP/human-agent-signing.XXXXXX")"
+          trap 'rm -rf -- "$GNUPGHOME"' EXIT
+          printf '%s\n' "$LINUX_SIGNING_KEY" | gpg --batch --import
+          fingerprint="$(gpg --batch --with-colons --list-secret-keys | awk -F: '$1=="sec" { getline; if ($1=="fpr") print $10 }')"
+          [[ "$fingerprint" =~ ^[0-9A-F]{40}$ ]]
+          for installer in desktop/src-tauri/target/release/bundle/appimage/*.AppImage; do
+            printf '%s\n' "$LINUX_SIGNING_PASSWORD" | gpg --batch --pinentry-mode loopback \
+              --passphrase-fd 0 --local-user "$fingerprint" --armor --detach-sign "$installer"
+            gpg --batch --verify "$installer.asc" "$installer"
+          done
+      - uses: actions/upload-artifact@v4
+        with:
+          name: human-agent-${{ matrix.bundle }}
+          path: ${{ matrix.files }}
+          if-no-files-found: error

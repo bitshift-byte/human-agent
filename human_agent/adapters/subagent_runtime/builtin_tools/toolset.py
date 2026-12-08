@@ -3,58 +3,90 @@
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import stat
 import subprocess
 import sys
 from collections.abc import Callable, Collection
 from pathlib import Path
-from typing import Any
+from threading import Lock
+from typing import Any, Literal
 
 from langchain_core.tools import ToolException, tool
+
+from human_agent.ports import CommandSandboxPort
 
 from ..command_sandbox import (
     CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, command_refusal, execute_workspace_command,
 )
+from .structured_edits import PatchHunk, apply_text_patch, file_outline, read_text
 from .web_reader import explicit_web_urls, read_public_webpage
 
-_MAX_READ_BYTES = 4 * 1024 * 1024
+_PACKAGED_BIN = Path(__file__).resolve().parents[3] / "bin"
+_FILE_TYPES = {
+    "py": ("py", "pyi"), "python": ("py", "pyi"), "ts": ("ts", "tsx", "mts", "cts"),
+    "typescript": ("ts", "tsx", "mts", "cts"), "js": ("js", "jsx", "mjs", "cjs"),
+    "md": ("md", "markdown"), "markdown": ("md", "markdown"),
+}
 _PYTHON_SEARCH = """
 import re
 import sys
 from pathlib import Path
+from threading import Lock
 
 pattern = re.compile(sys.argv[1], re.IGNORECASE)
 target = Path(sys.argv[2])
+context = int(sys.argv[3])
+extensions = sys.argv[4].split(",") if sys.argv[4] else []
 files = [target] if target.is_file() else sorted(target.rglob("*"))
 hits = 0
 for path in files:
     if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
         continue
+    if extensions and path.suffix.lower().lstrip(".") not in extensions:
+        continue
     try:
         lines = path.read_text(encoding="utf-8").splitlines()
     except (OSError, UnicodeError):
         continue
-    for number, line in enumerate(lines, 1):
+    matched = []
+    for index, line in enumerate(lines):
         if pattern.search(line):
-            print(f"{path}:{number}: {line[:240]}")
+            matched.append(index)
             hits += 1
             if hits >= 30:
-                sys.exit(0)
+                break
+    shown = {line for index in matched for line in range(max(0, index-context), min(len(lines), index+context+1))}
+    for index in sorted(shown):
+        separator = ":" if index in matched else "-"
+        print(f"{path}{separator}{index + 1}{separator} {lines[index][:240]}")
+    if hits >= 30:
+        break
 sys.exit(0 if hits else 1)
 """
 
 
-def _search_snapshot(workspace: WorkspaceFiles, snapshot: Path, relative: Path, pattern: str) -> str:
-    rg = shutil.which("rg")
+def _search_snapshot(
+    workspace: WorkspaceFiles, snapshot: Path, relative: Path, pattern: str,
+    extensions: tuple[str, ...], context: int,
+) -> str:
+    binary = "rg.exe" if os.name == "nt" else "rg"
+    bundled = _PACKAGED_BIN / binary
+    rg = str(bundled) if bundled.is_file() and os.access(bundled, os.X_OK) else shutil.which("rg")
+    if extensions and (snapshot / relative).is_file() and relative.suffix.lower().lstrip(".") not in extensions:
+        return f"未匹配到 '{pattern}'"
     if rg and not Path(rg).resolve().is_relative_to(workspace.root):
         arguments = [
-            str(Path(rg).resolve()), "--no-config", "--no-ignore", "--color=never", "-n", "--max-count=30",
-            "--max-filesize=2M", "--max-columns=240", "--max-columns-preview", "-e", pattern, "--", str(relative),
+            str(Path(rg).resolve()), "--no-config", "--no-ignore", "--hidden", "--color=never", "--ignore-case",
+            "--with-filename", "-n", "--max-count=30", "--max-filesize=2M",
+            "--max-columns=240", "--max-columns-preview", "--context", str(context),
+            *(arg for ext in extensions for arg in ("--iglob", f"*.{ext}")),
+            "-e", pattern, "--", str(relative),
         ]
     else:
         # Keep fallback regex evaluation in a fixed helper process with a deadline.
-        arguments = [sys.executable, "-I", "-c", _PYTHON_SEARCH, pattern, str(relative)]
+        arguments = [sys.executable, "-I", "-c", _PYTHON_SEARCH, pattern, str(relative), str(context), ",".join(extensions)]
     try:
         proc = subprocess.run(
             arguments, cwd=snapshot, capture_output=True, text=True, errors="replace", timeout=8,
@@ -75,10 +107,23 @@ def build_workspace_tools(
     allowed_web_urls: Collection[str] = (),
     protected_paths: Collection[Path] = (),
     write_roots: Collection[Path] | None = None,
+    command_sandbox: CommandSandboxPort | None = None,
+    artifacts_dir: Path | None = None,
 ) -> list[Any]:
     """Bind tools to a workspace and the current ticket's capability checks."""
     workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots)
+    artifacts = WorkspaceFiles(artifacts_dir) if artifacts_dir is not None else None
     web_urls = explicit_web_urls(allowed_web_urls)
+    edit_lock = Lock()
+
+    def location(value: str) -> tuple[WorkspaceFiles, Path]:
+        relative = workspace.relative_path(value)
+        if artifacts is not None:
+            for prefix in (Path("data/artifacts"), Path("data/logs")):
+                if relative.is_relative_to(prefix):
+                    name = relative.relative_to(prefix)
+                    return artifacts, artifacts.relative_path(name.as_posix())
+        return workspace, relative
 
     @tool
     def list_workspace_dir(rel_path: str = ".") -> str:
@@ -100,14 +145,18 @@ def build_workspace_tools(
         return "\n".join(rows) or "（空目录）"
 
     @tool
-    def rg_search(pattern: str, rel_path: str = ".") -> str:
-        """在工作区可访问的代码或文档中搜索文本。"""
+    def rg_search(pattern: str, rel_path: str = ".", file_type: str | None = None, context: int = 0) -> str:
+        """搜索工作区文本。file_type 可填扩展名（如 py、ts、md），context 指定前后各显示 0 至 5 行。"""
         if not pattern or "\0" in pattern or len(pattern) > 4000:
             raise ToolException("搜索表达式为空、包含无效字符或超过长度限制。")
+        extension = (file_type or "").lower().lstrip(".")
+        if not 0 <= context <= 5 or (extension and not re.fullmatch(r"[a-z0-9]{1,16}", extension)):
+            raise ToolException("上下文行数或文件类型无效。")
+        extensions = _FILE_TYPES.get(extension, (extension,)) if extension else ()
         try:
             relative = workspace.relative_path(rel_path)
             with workspace.snapshot(relative) as snapshot:
-                return _search_snapshot(workspace, snapshot, relative, pattern)
+                return _search_snapshot(workspace, snapshot, relative, pattern, extensions, context)
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except OSError as exc:
@@ -117,12 +166,8 @@ def build_workspace_tools(
     def read_file_slice(rel_path: str, start_line: int = 1, end_line: int = 120) -> str:
         """读取工作区内文本文件的指定行范围（默认 1~120 行）。"""
         try:
-            relative = workspace.relative_path(rel_path)
-            with workspace.open_file(relative) as stream:
-                raw = stream.read(_MAX_READ_BYTES + 1)
-            if len(raw) > _MAX_READ_BYTES:
-                raise ToolException("该文件超过文本读取上限，请提供较小的文本文件。")
-            lines = raw.decode("utf-8").splitlines()
+            source, relative = location(rel_path)
+            lines = read_text(source, relative).splitlines()
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except UnicodeDecodeError as exc:
@@ -143,13 +188,44 @@ def build_workspace_tools(
         if can_write is not None and not can_write():
             raise ToolException("请先读取任务所需的原文。找不到时请告诉用户需要提供什么。")
         try:
-            relative = workspace.relative_path(rel_path)
-            workspace.write_text(relative, content)
+            destination, relative = location(rel_path)
+            with edit_lock:
+                destination.write_text(relative, content)
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except (OSError, UnicodeError) as exc:
             raise ToolException("无法写入指定工作区文件。") from exc
-        return f"已成功写入文件: {relative} ({len(content)} 字符)"
+        return f"已成功写入文件: {rel_path} ({len(content)} 字符)"
+
+    @tool
+    def view_file_outline(rel_path: str) -> str:
+        """返回 Python、TypeScript 或 Markdown 的声明和标题行号。"""
+        try:
+            source, relative = location(rel_path)
+            return file_outline(relative, read_text(source, relative))
+        except WorkspaceBoundaryError as exc:
+            raise ToolException(str(exc)) from exc
+        except (OSError, UnicodeError) as exc:
+            raise ToolException(f"无法读取文件提纲：{rel_path}") from exc
+
+    @tool
+    def apply_patch(
+        rel_path: str, hunks: list[PatchHunk] | None = None, operation: Literal["modify", "create", "delete"] = "modify",
+        content: str | None = None,
+    ) -> str:
+        """用唯一的旧文本块 old_block 替换为 new_block。多块按文件顺序。创建传 content，删除须匹配完整原文。"""
+        if can_write is not None and not can_write():
+            raise ToolException("请先核对工单要求的原文，随后再编辑。")
+        if Path(rel_path).is_absolute():
+            raise ToolException("补丁只接受工作区相对路径。")
+        try:
+            relative = workspace.relative_path(rel_path)
+            with edit_lock:
+                return apply_text_patch(workspace, relative, hunks or [], operation, content)
+        except WorkspaceBoundaryError as exc:
+            raise ToolException(str(exc)) from exc
+        except (OSError, UnicodeError) as exc:
+            raise ToolException(f"无法编辑此文本文件：{rel_path}") from exc
 
     @tool
     def fetch_webpage_text(url: str) -> str:
@@ -158,7 +234,7 @@ def build_workspace_tools(
 
     @tool(response_format="content_and_artifact")
     def run_workspace_command(command: str) -> tuple[str, CommandArtifact]:
-        """在无网络的只读工作区快照中执行命令（如 python3、wc），返回退出码与输出。"""
+        """在断网的只读工作区快照中执行命令，返回退出码与输出。"""
         if can_run_command is not None:
             try:
                 allowed = can_run_command(command)
@@ -167,13 +243,15 @@ def build_workspace_tools(
             if allowed is not True:
                 message = allowed if isinstance(allowed, str) and allowed else "本工单未授权执行此命令。"
                 return command_refusal(command, message)
+        if command_sandbox is not None:
+            return command_sandbox.execute(workspace, command)
         return execute_workspace_command(workspace, command)
 
-    file_tools = [list_workspace_dir, rg_search, read_file_slice, write_workspace_file]
-    for workspace_tool in [*file_tools, fetch_webpage_text]:
+    read_tools = [list_workspace_dir, rg_search, read_file_slice, view_file_outline]
+    for workspace_tool in [*read_tools, write_workspace_file, apply_patch, fetch_webpage_text]:
         workspace_tool.handle_tool_error = True
     if toolset_kind == "peer":
         return [list_workspace_dir, rg_search, read_file_slice]
     if toolset_kind == "engineering":
-        return [*file_tools, run_workspace_command]
-    return [*file_tools, fetch_webpage_text]
+        return [*read_tools, write_workspace_file, apply_patch, run_workspace_command]
+    return [*read_tools, write_workspace_file, fetch_webpage_text]

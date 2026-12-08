@@ -103,7 +103,15 @@ class SleepConsolidator:
     async def run_sleep_cycle_async(self, *, scheduled_night: str | None = None) -> SleepReport:
         """Full async sleep cycle: LLM Reflexion episodic distillation + structural graph pruning."""
         async with self._sleep_lock:
-            changes = await asyncio.to_thread(self._organ_distiller.run) if self._organ_distiller else []
+            changes: list[str] = []
+            if self._organ_distiller:
+                work = asyncio.create_task(asyncio.to_thread(self._organ_distiller.run))
+                try:
+                    changes = await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    # The worker uses this process's SQLite connection.
+                    await work
+                    raise
             try:
                 new_habit_ids = await self._distill_from_episodic_logs(scheduled_night=scheduled_night)
             except (APIError, ValidationError, IndexError) as exc:

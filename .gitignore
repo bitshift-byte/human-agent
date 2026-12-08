@@ -8,3 +8,8 @@ data/
 .human-agent-workspace.lock
 .DS_Store
 *.tsbuildinfo
+desktop/node_modules/
+desktop/src-tauri/target/
+desktop/src-tauri/engine/
+desktop/src-tauri/binaries/
+desktop/src-tauri/gen/

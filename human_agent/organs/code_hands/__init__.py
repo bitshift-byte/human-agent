@@ -2,12 +2,12 @@
 
 from pathlib import Path
 
-from human_agent.ports import SubAgentRuntime
+from human_agent.ports import SubAgentRuntime, TicketRuntime
 
 from .organ import CodeHandsOrgan
 
 
-def create_organ(workspace_dir: Path, runtime: SubAgentRuntime) -> CodeHandsOrgan:
+def create_organ(workspace_dir: Path, runtime: SubAgentRuntime | TicketRuntime) -> CodeHandsOrgan:
     return CodeHandsOrgan(workspace_dir, runtime)
 
 

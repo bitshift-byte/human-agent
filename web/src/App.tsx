@@ -1,4 +1,4 @@
-import { Suspense, lazy, useEffect } from "react";
+import { Suspense, lazy, useEffect, useState } from "react";
 import { AlertCircle, Loader2, X } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { TooltipProvider } from "@/components/ui/primitives";
@@ -6,6 +6,8 @@ import { Sidebar } from "@/components/layout/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { CommandPalette } from "@/components/layout/CommandPalette";
 import { ChatWorkspace } from "@/components/chat/ChatWorkspace";
+import { DesktopRuntimeGate } from "@/components/desktop/RuntimeSettings";
+import { isDesktopRuntime, readDesktopApprovalLink } from "@/lib/desktop";
 
 const NeuronsPage = lazy(() =>
   import("@/components/neurons/NeuronsPage").then((m) => ({
@@ -13,7 +15,7 @@ const NeuronsPage = lazy(() =>
   }))
 );
 
-export function App() {
+function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => void }) {
   const connectSSE = useNeuralStore((s) => s.connectSSE);
   const activePage = useNeuralStore((s) => s.activePage);
   const leftSidebarOpen = useNeuralStore((s) => s.leftSidebarOpen);
@@ -25,6 +27,22 @@ export function App() {
   const setRightInspectorOpen = useNeuralStore((s) => s.setRightInspectorOpen);
   const setCommandPaletteOpen = useNeuralStore((s) => s.setCommandPaletteOpen);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
+  const selectSession = useNeuralStore((s) => s.selectSession);
+  const [approvalTarget, setApprovalTarget] = useState(() => readDesktopApprovalLink());
+
+  useEffect(() => {
+    if (!isDesktopRuntime()) return;
+    const followApproval = (event: Event) => {
+      const fields = (event as CustomEvent<{ session_id?: unknown; approval_id?: unknown }>).detail;
+      const link = readDesktopApprovalLink(fields);
+      if (!link) return;
+      setApprovalTarget(link);
+      if (link.sessionId) selectSession(link.sessionId);
+      else setActivePage("chat");
+    };
+    window.addEventListener("ha-desktop-approval", followApproval);
+    return () => window.removeEventListener("ha-desktop-approval", followApproval);
+  }, [selectSession, setActivePage]);
 
   useEffect(() => {
     const disconnect = connectSSE();
@@ -66,7 +84,6 @@ export function App() {
   ]);
 
   return (
-    <TooltipProvider>
       <div className="relative flex h-screen w-screen overflow-hidden bg-[var(--bg-app)] text-[var(--fg-primary)]">
         {leftSidebarOpen && (
           <>
@@ -87,7 +104,7 @@ export function App() {
         )}
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <TopBar />
+          <TopBar onOpenRuntimeSettings={onOpenRuntimeSettings} />
 
           {errorBanner && (
             <div className="flex items-center justify-between gap-2 border-b border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-4 py-2 text-xs text-[var(--status-danger)]">
@@ -106,7 +123,7 @@ export function App() {
           )}
 
           {activePage === "chat" ? (
-            <ChatWorkspace />
+            <ChatWorkspace approvalTarget={approvalTarget} onApprovalFocused={() => setApprovalTarget(null)} />
           ) : (
             <Suspense
               fallback={
@@ -123,6 +140,19 @@ export function App() {
 
         <CommandPalette />
       </div>
+  );
+}
+
+export function App() {
+  return (
+    <TooltipProvider>
+      {isDesktopRuntime() ? (
+        <DesktopRuntimeGate>
+          {(openSettings) => <Workbench onOpenRuntimeSettings={openSettings} />}
+        </DesktopRuntimeGate>
+      ) : (
+        <Workbench />
+      )}
     </TooltipProvider>
   );
 }

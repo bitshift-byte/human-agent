@@ -22,6 +22,7 @@ from human_agent.contracts import (
 )
 from human_agent.ports import WorktreeError, WorktreeManagerPort
 
+from ..worktree_artifacts import save_worktree_patch
 from ..command_sandbox import CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command
 from .driver import SESSION_ID, CliDriver, CliInvocation, StreamEvent
 from .sandbox import NativeCliSandbox
@@ -59,17 +60,6 @@ def _display_detail(event: StreamEvent, cwd: Path) -> str:
                 break
             paths.append(path)
     return "、".join(paths)
-
-
-def save_worktree_patch(
-    worktrees: WorktreeManagerPort, workspace: Path, logs_dir: Path, task_id: str,
-    spec: WorktreeSpec, base_ref: str, commit_sha: str,
-) -> str | None:
-    patch = worktrees.diff(spec, base_ref, head_ref=commit_sha)
-    patch_path = logs_dir / f"{task_id}_changes.patch"
-    with _open_log(patch_path) as stream:
-        stream.write(patch)
-    return patch_path.relative_to(workspace).as_posix() if patch_path.is_relative_to(workspace) else None
 
 
 async def _stop_group(process: asyncio.subprocess.Process) -> None:

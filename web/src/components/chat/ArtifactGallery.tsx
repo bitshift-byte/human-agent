@@ -17,6 +17,7 @@ import {
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { fetchApi, invokeDesktop, isDesktopRuntime } from "@/lib/desktop";
 
 type ArtifactKind = "image" | "html" | "markdown" | "patch" | "text" | "binary";
 
@@ -91,6 +92,48 @@ function kindLabel(kind: ArtifactKind): string {
   }
 }
 
+function RichArtifact({ item, className, lazy }: { item: ArtifactItem; className: string; lazy?: boolean }) {
+  const desktop = isDesktopRuntime();
+  const [loaded, setLoaded] = useState<{ source: string; url?: string; html?: string; error?: string } | null>(null);
+
+  useEffect(() => {
+    if (!desktop) return;
+    const request = new AbortController();
+    let location: string | undefined;
+    void fetchApi(item.inlineUrl, { signal: request.signal }).then(async (response) => {
+      if (!response.ok) throw new Error(`读取失败 (${response.status})`);
+      if (item.kind === "html") {
+        const content = await response.text();
+        const csp = "default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+        const meta = `<meta http-equiv="Content-Security-Policy" content="${csp}">`;
+        if (!request.signal.aborted) setLoaded({ source: item.inlineUrl, html: meta + content });
+      } else {
+        const blob = await response.blob();
+        if (request.signal.aborted) return;
+        location = URL.createObjectURL(blob);
+        setLoaded({ source: item.inlineUrl, url: location });
+      }
+    }).catch(() => {
+      if (!request.signal.aborted) setLoaded({ source: item.inlineUrl, error: "无法读取预览" });
+    });
+    return () => {
+      request.abort();
+      if (location) URL.revokeObjectURL(location);
+    };
+  }, [desktop, item.inlineUrl, item.kind]);
+
+  const current = loaded?.source === item.inlineUrl ? loaded : null;
+  if (desktop && item.kind === "html" && current?.html) return (
+    <iframe srcDoc={current.html} title={item.name} sandbox="" referrerPolicy="no-referrer" className={className} />
+  );
+  const url = desktop ? current?.url : item.inlineUrl;
+  if (!url) return <span role="status" className="p-3 text-xs">{current?.error || "正在读取预览…"}</span>;
+  if (item.kind === "html") return (
+    <iframe src={url} title={item.name} sandbox="allow-scripts" referrerPolicy="no-referrer" className={className} />
+  );
+  return <img src={url} alt={item.name} loading={lazy ? "lazy" : undefined} className={className} />;
+}
+
 function TextPreviewModalContent({
   item,
   onLoadedText,
@@ -106,7 +149,7 @@ function TextPreviewModalContent({
     setContent(null);
     setError(null);
     onLoadedText?.(null);
-    fetch(item.inlineUrl)
+    fetchApi(item.inlineUrl)
       .then(async (res) => {
         if (!res.ok) throw new Error(`读取失败 (${res.status})`);
         return res.text();
@@ -200,6 +243,9 @@ export function ArtifactGallery({
   onClearOpenRequest?: () => void;
 }) {
   const [previewItem, setPreviewItem] = useState<ArtifactItem | null>(null);
+  const [downloadError, setDownloadError] = useState<string | null>(null);
+  const [saving, setSaving] = useState(false);
+  const desktop = isDesktopRuntime();
   const [loadedText, setLoadedText] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
   const previewTrigger = useRef<HTMLElement | null>(null);
@@ -245,6 +291,19 @@ export function ArtifactGallery({
     (it) => it.kind !== "image" && it.kind !== "html"
   );
 
+  const downloadArtifact = async (item: ArtifactItem) => {
+    if (saving) return;
+    setDownloadError(null);
+    setSaving(true);
+    try {
+      await invokeDesktop("desktop_save_artifact", { taskId, index: item.index, displayName: item.name });
+    } catch (error) {
+      setDownloadError(typeof error === "string" ? error : "无法保存文件。");
+    } finally {
+      setSaving(false);
+    }
+  };
+
   const handleCopyText = async () => {
     if (!loadedText) return;
     try {
@@ -258,6 +317,7 @@ export function ArtifactGallery({
 
   return (
     <div ref={galleryRef} className="min-w-0 space-y-2">
+      {downloadError && <p role="alert" className="text-xs text-[var(--status-danger)]">{downloadError}</p>}
       {/* Inline Rich Previews: Images & Sandboxed HTML */}
       {richItems.length > 0 && (
         <div className="space-y-2.5">
@@ -290,7 +350,7 @@ export function ArtifactGallery({
                     <Maximize2 className="h-3 w-3" />
                     <span>放大</span>
                   </button>
-                  <a
+                  {!desktop && <a
                     href={item.inlineUrl}
                     target="_blank"
                     rel="noreferrer"
@@ -299,10 +359,11 @@ export function ArtifactGallery({
                     aria-label={`在新标签页打开 ${item.name}`}
                   >
                     <ExternalLink className="h-3 w-3" />
-                  </a>
+                  </a>}
                   <a
-                    href={item.downloadUrl}
-                    download={item.name}
+                    href={desktop ? "#" : item.downloadUrl}
+                    onClick={desktop ? (event) => { event.preventDefault(); void downloadArtifact(item); } : undefined}
+                    download={desktop ? undefined : item.name}
                     className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
                     title="下载文件"
                     aria-label={`下载 ${item.name}`}
@@ -319,21 +380,11 @@ export function ArtifactGallery({
                   onClick={(event) => openPreview(item, event.currentTarget)}
                   className="flex w-full cursor-zoom-in items-center justify-center bg-[var(--bg-app)] p-3 focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-neural)]"
                 >
-                  <img
-                    src={item.inlineUrl}
-                    alt={item.name}
-                    loading="lazy"
-                    className="max-h-64 min-w-0 w-auto rounded object-contain"
-                  />
+                  <RichArtifact item={item} lazy className="max-h-64 min-w-0 w-auto rounded object-contain" />
                 </button>
               ) : (
                 <div className="bg-white">
-                  <iframe
-                    src={item.inlineUrl}
-                    title={item.name}
-                    sandbox="allow-scripts"
-                    className="h-72 w-full border-0"
-                  />
+                  <RichArtifact item={item} className="h-72 w-full border-0" />
                 </div>
               )}
             </div>
@@ -393,8 +444,9 @@ export function ArtifactGallery({
                     </button>
                   )}
                   <a
-                    href={item.downloadUrl}
-                    download={item.name}
+                    href={desktop ? "#" : item.downloadUrl}
+                    onClick={desktop ? (event) => { event.preventDefault(); void downloadArtifact(item); } : undefined}
+                    download={desktop ? undefined : item.name}
                     className="inline-flex items-center rounded-md border border-[var(--border-subtle)] p-1 text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
                     title="下载原文件"
                     aria-label={`下载原文件 ${item.name}`}
@@ -472,7 +524,7 @@ export function ArtifactGallery({
                 )}
                 {previewItem && (
                   <>
-                    <a
+                    {!desktop && <a
                       href={previewItem.inlineUrl}
                       target="_blank"
                       rel="noreferrer"
@@ -480,10 +532,11 @@ export function ArtifactGallery({
                     >
                       <ExternalLink className="h-3.5 w-3.5" />
                       <span>新窗口</span>
-                    </a>
+                    </a>}
                     <a
-                      href={previewItem.downloadUrl}
-                      download={previewItem.name}
+                      href={desktop ? "#" : previewItem.downloadUrl}
+                      onClick={desktop ? (event) => { event.preventDefault(); void downloadArtifact(previewItem); } : undefined}
+                      download={desktop ? undefined : previewItem.name}
                       className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                     >
                       <Download className="h-3.5 w-3.5" />
@@ -504,22 +557,14 @@ export function ArtifactGallery({
             </div>
 
             <div className="flex-1 overflow-auto p-4">
+              {downloadError && <p role="alert" className="mb-2 text-xs text-[var(--status-danger)]">{downloadError}</p>}
               {previewItem?.kind === "image" ? (
                 <div className="flex min-h-[300px] items-center justify-center">
-                  <img
-                    src={previewItem.inlineUrl}
-                    alt={previewItem.name}
-                    className="max-h-[75vh] w-auto rounded object-contain"
-                  />
+                  <RichArtifact item={previewItem} className="max-h-[75vh] w-auto rounded object-contain" />
                 </div>
               ) : previewItem?.kind === "html" ? (
                 <div className="h-[72vh] w-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-white">
-                  <iframe
-                    src={previewItem.inlineUrl}
-                    title={previewItem.name}
-                    sandbox="allow-scripts"
-                    className="h-full w-full border-0"
-                  />
+                  <RichArtifact item={previewItem} className="h-full w-full border-0" />
                 </div>
               ) : previewItem ? (
                 <TextPreviewModalContent

@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
+import hmac
 import json
 import logging
 import mimetypes
@@ -22,7 +23,7 @@ from human_agent.channels.scheduler import HeartbeatScheduler
 from human_agent.contracts import DEFAULT_SESSION_ID, ChatTurn, EventKind, NeuralEvent, SignalLamp
 from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
-from human_agent.ports import ConversationStore, GraphStore
+from human_agent.ports import ConversationStore, CredentialStoreError, GraphStore, RuntimeSettingsPort
 
 from .workspace import TURN_EVENT_KINDS, completion_feedback_preview, display_task, display_tool_step, project_turn
 
@@ -33,6 +34,12 @@ _PAGE_SIZE = 30
 _MAX_REQUEST_BYTES = 768 * 1024
 StreamQueue = asyncio.Queue[tuple[str | None, dict[str, Any]]]
 _STORAGE_ERROR = "会话存储发生错误。请重启服务后检查未完成的任务。"
+_DESKTOP_CSP = (
+    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; worker-src 'self' blob:; "
+    "connect-src 'self' ipc: http://ipc.localhost https://ipc.localhost; "
+    "object-src 'none'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'"
+)
 
 
 def _identifier(value: Any) -> bool:
@@ -47,11 +54,20 @@ class _ArtifactChanged(Exception):
     pass
 
 
-def _read_artifact(path: Path, revision: str | None) -> bytes:
+class _ArtifactTooLarge(Exception):
+    pass
+
+
+def _read_artifact(path: Path, revision: str | None, limit: int | None) -> bytes:
     with path.open("rb") as file:
-        if revision is not None and _revision(os.fstat(file.fileno())) != revision:
+        info = os.fstat(file.fileno())
+        if revision is not None and _revision(info) != revision:
             raise _ArtifactChanged
-        data = file.read()
+        if limit is not None and info.st_size > limit:
+            raise _ArtifactTooLarge
+        data = file.read() if limit is None else file.read(limit + 1)
+        if limit is not None and len(data) > limit:
+            raise _ArtifactTooLarge
         if revision is not None and _revision(os.fstat(file.fileno())) != revision:
             raise _ArtifactChanged
         return data
@@ -73,6 +89,11 @@ class DashboardServer:
         conversations: ConversationStore | None = None,
         frontend_dir: Path | None = None,
         nightly_status: Callable[[], dict[str, Any]] | None = None,
+        *,
+        runtime_settings: RuntimeSettingsPort | None = None,
+        auth_token: str | None = None,
+        shutdown: Callable[[], None] | None = None,
+        app_file_dirs: Mapping[str, Path] | None = None,
     ) -> None:
         self._bus = bus
         self._store = store
@@ -80,6 +101,10 @@ class DashboardServer:
         self._consolidator = consolidator
         self._scheduler = scheduler
         self._nightly_status = nightly_status
+        self._runtime_settings = runtime_settings
+        self._auth_token = auth_token.encode() if auth_token else None
+        self._shutdown = shutdown
+        self._app_file_dirs = {name: path.resolve() for name, path in (app_file_dirs or {}).items()}
         self._host = host
         self._port = port
         self._hosts = {"127.0.0.1", "localhost", "[::1]", f"[{host}]" if ":" in host else host.lower()}
@@ -87,7 +112,7 @@ class DashboardServer:
         web_dist = (self._workspace_dir / "web" / "dist").resolve() if self._workspace_dir else None
         self._static_dir = (
             web_dist
-            if web_dist is not None and (web_dist / "index.html").is_file()
+            if self._auth_token is None and web_dist is not None and (web_dist / "index.html").is_file()
             else Path(__file__).resolve().parent.parent / "static"
         )
         self._frontend_dir = frontend_dir.resolve() if frontend_dir else None
@@ -95,6 +120,8 @@ class DashboardServer:
         self._workspace_error: str | None = None
         self._instance_id = uuid4().hex
         self._sse_clients: dict[StreamQueue, tuple[asyncio.StreamWriter, str | None]] = {}
+        self._client_writers: set[asyncio.StreamWriter] = set()
+        self._stopping = False
         self._pending_approvals: set[str] = set()
         self._task_drafts: dict[tuple[str, str], dict[str, str]] = {}
         self._reply_drafts: dict[tuple[str, str], str] = {}
@@ -292,6 +319,7 @@ class DashboardServer:
     async def start(self) -> str:
         server = await asyncio.start_server(self._handle_client, self._host, self._port, start_serving=False)
         self._server = server
+        self._stopping = False
         try:
             if self._history is not None:
                 self._history.interrupt_unfinished()
@@ -304,15 +332,20 @@ class DashboardServer:
         return f"http://{self._host}:{self.bound_port}"
 
     async def stop(self) -> None:
+        self._stopping = True
         self._unsub_tap()
-        for writer, _ in self._sse_clients.values():
-            writer.close()
-        if self._server is not None:
-            self._server.close()
-            await self._server.wait_closed()
-            self._server = None
+        server, self._server = self._server, None
+        if server is not None:
+            server.close()
+            for writer in tuple(self._client_writers):
+                writer.transport.abort()
+            await server.wait_closed()
 
     async def _handle_client(self, reader: asyncio.StreamReader, writer: asyncio.StreamWriter) -> None:
+        if self._stopping:
+            writer.close()
+            return
+        self._client_writers.add(writer)
         try:
             request_line = await asyncio.wait_for(reader.readline(), timeout=10.0)
             if not request_line:
@@ -341,6 +374,12 @@ class DashboardServer:
                 await self._send_json(writer, 403, {"error": "请从同源页面使用看板"})
                 return
 
+            if self._auth_token is not None and (path == "/api" or path.startswith("/api/")):
+                token = headers.get("x-ha-desktop-token", "").encode()
+                if not hmac.compare_digest(token, self._auth_token):
+                    await self._send_json(writer, 401, {"error": "桌面会话未授权，请重新打开应用。"})
+                    return
+
             content_length = int(headers.get("content-length", "0"))
             if not 0 <= content_length <= _MAX_REQUEST_BYTES:
                 await self._send_json(writer, 413, {"error": "请求内容太长"})
@@ -352,12 +391,48 @@ class DashboardServer:
                     await self._send_json(writer, 400, {"error": "请提供 JSON 对象"})
                     return
 
+            if self._runtime_settings is not None and path == "/api/settings/runtime":
+                try:
+                    if method == "GET":
+                        fields = await asyncio.to_thread(self._runtime_settings.read_public)
+                    elif method == "POST":
+                        fields = await asyncio.to_thread(self._runtime_settings.save, data)
+                    else:
+                        await self._send_json(writer, 405, {"error": "不支持此设置请求。"})
+                        return
+                except ValueError as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
+                except CredentialStoreError as exc:
+                    await self._send_json(writer, 503, {"error": str(exc)})
+                except OSError:
+                    await self._send_json(writer, 503, {"error": "无法保存本机应用设置。"})
+                else:
+                    await self._send_json(writer, 200, fields)
+                return
+
+            if self._auth_token is not None and method == "GET" and path == "/api/system/notifications":
+                holds = self._brain.get_status_snapshot()["held_approvals"]
+                await self._send_json(writer, 200, {"approvals": [
+                    {field: hold.get(field) for field in ("task_id", "session_id", "organ_name")}
+                    for hold in holds
+                ]})
+                return
+
+            if self._shutdown is not None and method == "POST" and path == "/api/system/shutdown":
+                await self._send_json(writer, 200, {"ok": True})
+                self._shutdown()
+                return
+
             if method == "GET" and path == "/api/events":
                 await self._serve_sse(writer)
                 return
 
             if method == "GET" and path == "/api/state":
                 await self._send_json(writer, 200, self.build_full_state())
+                return
+
+            if method == "GET" and path == "/api/peers":
+                await self._send_json(writer, 200, self._brain.get_status_snapshot()["peer_space"])
                 return
 
             if self._history is not None:
@@ -503,6 +578,7 @@ class DashboardServer:
             if not writer.is_closing():
                 await self._send_json(writer, 503, {"error": "服务暂时无法处理请求，请重试"})
         finally:
+            self._client_writers.discard(writer)
             writer.close()
 
     async def _submit_chat(self, writer: asyncio.StreamWriter, data: dict[str, Any]) -> None:
@@ -585,15 +661,19 @@ class DashboardServer:
         if content_type.startswith("text/") or content_type in ("application/javascript", "application/json"):
             content_type += "; charset=utf-8"
 
-        await self._send_file(writer, candidate.read_bytes(), content_type)
+        policy = _DESKTOP_CSP if self._auth_token is not None and candidate.suffix.lower() == ".html" else None
+        await self._send_file(writer, candidate.read_bytes(), content_type, csp=policy)
 
     def _artifact_path(self, rel: str) -> Path | None:
-        if self._workspace_dir is None:
+        relative = Path(rel)
+        if relative.is_absolute() or any(part.startswith(".") for part in relative.parts):
             return None
-        path = (self._workspace_dir / rel).resolve()
-        if path.is_relative_to(self._workspace_dir) and not any(
-            part.startswith(".") for part in path.relative_to(self._workspace_dir).parts
-        ):
+        prefix, _, tail = rel.partition("/")
+        root = self._app_file_dirs.get(prefix, self._workspace_dir)
+        if root is None:
+            return None
+        path = (root / (tail if prefix in self._app_file_dirs else rel)).resolve()
+        if path.is_relative_to(root) and not any(part.startswith(".") for part in path.relative_to(root).parts):
             return path
         return None
 
@@ -634,15 +714,19 @@ class DashboardServer:
 
     async def _serve_task_file(self, writer: asyncio.StreamWriter, url_path: str, *, inline: bool = False) -> None:
         task_id, _, index = url_path.removeprefix("/api/task-files/").partition("/")
-        if index.isascii() and index.isdecimal() and len(index) < 4:
+        if _identifier(task_id) and index.isascii() and index.isdecimal() and len(index) < 4:
             saved = self._history.get_artifact(task_id, int(index)) if self._history is not None else None
             rel, revision = saved or (self._brain.get_task_artifact(task_id, int(index)), None)
             path = self._artifact_path(rel) if rel else None
             if path is not None and path.is_file():
                 try:
-                    raw = await asyncio.to_thread(_read_artifact, path, revision)
+                    limit = 64 * 1024 * 1024 if self._auth_token is not None else None
+                    raw = await asyncio.to_thread(_read_artifact, path, revision, limit)
                 except _ArtifactChanged:
                     await self._send_json(writer, 409, {"error": "这份任务文件已被修改，原版本不可用。"})
+                    return
+                except _ArtifactTooLarge:
+                    await self._send_json(writer, 413, {"error": "任务文件超过 64 MiB 的桌面读取上限。"})
                     return
                 except FileNotFoundError:
                     pass

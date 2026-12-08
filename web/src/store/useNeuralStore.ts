@@ -1,4 +1,6 @@
 import { create } from "zustand";
+import { fetchApi, readDesktopApprovalLink } from "@/lib/desktop";
+import { openEventStream, type AppEventStream } from "@/lib/eventStream";
 import type {
   ActivationTrace,
   ActiveTaskItem,
@@ -37,11 +39,12 @@ function readInitialRoute(): {
     return { sessionId: null, page: "chat", node: null };
   }
   const query = new URLSearchParams(window.location.search);
-  const rawSession = query.get("session");
+  const approvalLink = readDesktopApprovalLink();
+  const rawSession = approvalLink?.sessionId ?? query.get("session");
   return {
     sessionId:
       rawSession && VALID_SESSION_ID.test(rawSession) ? rawSession : null,
-    page: query.get("view") === "neurons" ? "neurons" : "chat",
+    page: !approvalLink && query.get("view") === "neurons" ? "neurons" : "chat",
     node: query.get("node"),
   };
 }
@@ -269,8 +272,8 @@ function describeError(err: unknown, fallback: string): string {
   return err instanceof Error && err.message ? err.message : fallback;
 }
 
-async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
-  const res = await fetch(url, { cache: "no-store", ...init });
+export async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
+  const res = await fetchApi(url, { cache: "no-store", ...init });
   const body = await res.json().catch(() => null);
   if (!res.ok || !body) {
     throw new Error(body?.error || `请求失败 (${res.status})`);
@@ -278,7 +281,7 @@ async function fetchJson<T>(url: string, init?: RequestInit): Promise<T> {
   return body as T;
 }
 
-let workspaceEventSource: EventSource | null = null;
+let workspaceEventSource: AppEventStream | null = null;
 let workspaceRetryTimer: number | null = null;
 let historyAbortController: AbortController | null = null;
 let autoSelectedFirstSession = false;
@@ -378,7 +381,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     const url =
       "/api/workspace/events" +
       (sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : "");
-    const es = new EventSource(url);
+    const es = openEventStream(url);
     workspaceEventSource = es;
 
     const isCurrent = () => workspaceEventSource === es;
@@ -642,7 +645,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
 
     connectSSE: () => {
       let disposed = false;
-      let es: EventSource | null = null;
+      let es: AppEventStream | null = null;
       let retryTimer: number | null = null;
 
       // 1. Connect durable workspace session stream
@@ -748,7 +751,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
 
       const connectGlobal = () => {
         if (disposed) return;
-        es = new EventSource("/api/events");
+        es = openEventStream("/api/events");
 
         es.addEventListener("snapshot", (msg) => {
           try {
@@ -759,7 +762,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           }
         });
 
-        es.onmessage = (msg) => {
+        es.onmessage = (msg: MessageEvent<string>) => {
           try {
             const ev = JSON.parse(msg.data) as NeuralEvent;
             handleLiveEvent(ev);
