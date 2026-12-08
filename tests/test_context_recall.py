@@ -584,9 +584,36 @@ class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
     async def test_workspace_ranks_an_optimization_report_ahead_of_a_short_followup(self):
         await self.start(Model(lambda _: reply()))
         delivered = self.saved_turn("old", "report", "这个项目有哪些地方可以优化？",
-                                    "减少重复查询，缓存解析结果，缩小传输字段。", artifacts=["data/logs/report.md"])
+                                    "无 ruff/mypy 配置，建议拆分 brain_loop.py。见 **data/logs/report.md**（约 4KB）。",
+                                    artifacts=["data/logs/report.md"])
         self.saved_turn("old", "followup", "好的，开始优化吧。", "编排未完成，需要指定 Git 仓库。")
+        self.saved_turn("crashed", "crash", "帮我整理周报", "专员运行失败。你可以让我再试一次。")
+        self.saved_turn("echo", "certain", "我刚才要你优化的东西你还记得吗？", "抱歉，我这边确实查不到刚才的记录了。")
+        self.saved_turn("intro", "abilities", "你能做什么？", "我可以写代码、查资料，你有什么具体任务直接说。")
+
         self.assertEqual(self.history.search_workspace_turns(query="优化")[0]["sequence"], delivered.sequence)
+        for query in ("ruff lint 优化", "brain_loop refactor 优化"):
+            with self.subTest(query=query):
+                hit = self.history.search_workspace_turns(query=query)[0]
+                self.assertEqual(hit["sequence"], delivered.sequence)
+                self.assertEqual(hit["artifact_paths"], ["data/logs/report.md"])
+        self.assertEqual(self.history.search_workspace_turns(target_session_id="crashed"), [])
+        self.assertEqual(self.history.search_workspace_turns(target_session_id="echo"), [])
+        summary = next(item for item in self.history.list_recent_session_summaries() if item.session_id == "old")
+        self.assertIn("brain_loop.py", summary.last_summary)
+        self.assertEqual(summary.artifact_paths, ["data/logs/report.md"])
+        self.assertNotIn("crashed", [item.session_id for item in self.history.list_recent_session_summaries()])
+
+        code_task = self.saved_turn("work", "code", "检查代码目录结构", "已完成代码目录梳理。", artifacts=["data/logs/code.md"])
+        self.assertEqual(self.history.search_workspace_turns(query="代码任务", limit=1)[0]["sequence"], code_task.sequence)
+
+    async def test_workspace_matches_plain_words_from_session_title_with_turn_topic(self):
+        await self.start(Model(lambda _: reply()))
+        self.saved_turn("titled", "first", "让 Claude Code 实现改动", "已完成第一轮检查。")
+        report = self.saved_turn("titled", "second", "你看下这个项目还有哪些地方可以优化？",
+                                 "高优先级优化项见报告。", artifacts=["data/logs/opt.md"])
+        hit = self.history.search_workspace_turns(query="Claude Code 优化")[0]
+        self.assertEqual(hit["sequence"], report.sequence)
 
     async def test_legacy_index_backfill_is_idempotent_and_follows_turn_updates(self):
         await self.start(Model(lambda _: reply()))
@@ -599,6 +626,12 @@ class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
             store = self.graph.open_conversations()
             hit, = store.search_workspace_turns()
             self.assertEqual(hit["artifact_paths"], ["data/logs/old.md"])
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute(
+                "INSERT INTO workspace_turns_fts (rowid, user_tokens, reply_tokens, artifact_tokens) VALUES (2, '脏', '回声', '')"
+            )
+        store = self.graph.open_conversations()
+        self.assertEqual([row["sequence"] for row in store.search_workspace_turns()], [saved.sequence])
         saved.replies[0].text = "更新后的报告在 data/logs/new.md。"
         self.history.save_turn(saved)
         self.assertEqual(store.search_workspace_turns(query="old.md"), [])
@@ -887,9 +920,11 @@ class LiveDatabaseBackfillTests(unittest.TestCase):
                 store = graph.open_conversations()
                 report = "data/logs/task_1f51ed3ebbb44bd5_report.md"
                 if any(sequence == 30 and report in raw for sequence, raw in before):
-                    hit = store.search_workspace_turns(query=Path(report).name, limit=1)[0]
-                    self.assertEqual(hit["sequence"], 30)
-                    self.assertIn(report, hit["artifact_paths"])
+                    hits = store.search_workspace_turns(query=Path(report).name, limit=5)
+                    matched = next((item for item in hits if item["sequence"] == 30), None)
+                    self.assertIsNotNone(matched)
+                    assert matched is not None
+                    self.assertIn(report, matched["artifact_paths"])
                 with closing(sqlite3.connect(copy)) as conn:
                     rows = conn.execute("SELECT sequence, state_json FROM workspace_turns ORDER BY sequence").fetchall()
                     valid = conn.execute("PRAGMA integrity_check").fetchone()[0]

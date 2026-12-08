@@ -11,7 +11,7 @@ from typing import Any
 
 from human_agent.contracts import (
     ChatSession, ChatTurn, SessionSummary, cjk_fts_tokens, conversation_keywords, conversation_literal_patterns,
-    is_substantive_exchange, utc_now_iso,
+    conversation_word_patterns, is_substantive_exchange, utc_now_iso,
 )
 
 _SESSION_SELECT = """
@@ -21,12 +21,13 @@ _SESSION_SELECT = """
     FROM workspace_sessions AS s
 """
 _ARTIFACT_PATH = re.compile(
-    r'''(?<![A-Za-z0-9_./])(?:data/(?:logs|artifacts)|artifacts)/[^\s`"'<>|\\)\]，。；：！？、）】]+''',
+    r'''(?<![A-Za-z0-9_./])(?:data/(?:logs|artifacts)|artifacts)/[^\s`"'*<>|\\()\[\]（），。；：！？、】]+''',
 )
 _TASK_ACK = re.compile(
     r"^(?:(?:好的|收到)[，,。！!\s]*)?(?:我(?:先|这就)?去(?:查|找|看看|检查)(?:一下)?|已接单|等待审批|任务已取消|"
     r"(?:我先|已|已经)?(?:交给|交由|派给|安排)[^。！？!?\n]{0,48})[。！？!?]*$",
 )
+_INCOMPLETE_OUTCOME = re.compile(r"^(?:编排未完成[。，,]|(?:好的[，,。\s]*)?任务已取消[。！!]?)")
 _GENERIC_BIGRAMS = frozenset({"任务", "历史", "之前", "刚才", "刚刚", "东西", "资料", "记录", "内容", "相关", "项目", "会话"})
 _INSERT_FTS = """INSERT INTO workspace_turns_fts (rowid, user_tokens, reply_tokens, artifact_tokens)
                  VALUES (?, ?, ?, ?)"""
@@ -47,7 +48,7 @@ def _recall_record(turn: ChatTurn) -> dict[str, Any]:
     for task in turn.tasks:
         if task.status == "completed" and task.task_id not in reported_tasks:
             text = (task.final_text or task.one_line_status).strip()
-            if text and not _TASK_ACK.fullmatch(text):
+            if text and not _TASK_ACK.fullmatch(text) and is_substantive_exchange(turn.user_text, text):
                 answers.append(text)
     reply_text = "\n".join(dict.fromkeys(answers))
     paths = [path for task in turn.tasks if task.status not in {"running", "held", "interrupted", "cancelled"}
@@ -57,10 +58,19 @@ def _recall_record(turn: ChatTurn) -> dict[str, Any]:
             path = match[0].rstrip(".,;:!?…")
             if ".." not in Path(path).parts:
                 paths.append(path)
+    unique_paths = list(dict.fromkeys(paths))[:5]
+    has_completed_task = any(task.status == "completed" for task in turn.tasks)
+    only_failed_tasks = bool(turn.tasks) and not has_completed_task and not unique_paths and all(
+        task.status in {"failed", "cancelled", "rejected", "interrupted"} for task in turn.tasks
+    )
+    incomplete_outcome = only_failed_tasks or bool(
+        reply_text and not unique_paths and _INCOMPLETE_OUTCOME.match(reply_text)
+    )
     return {
         "session_id": turn.session_id, "request_id": turn.request_id, "sequence": turn.sequence,
         "created_at": turn.created_at, "user_text": turn.user_text, "assistant_reply_summary": reply_text,
-        "artifact_paths": list(dict.fromkeys(paths))[:5],
+        "artifact_paths": unique_paths, "has_deliverable": bool(unique_paths) or has_completed_task,
+        "incomplete_outcome": incomplete_outcome,
     }
 
 
@@ -94,14 +104,32 @@ class SQLiteConversationStore:
             self._backfill_turn_index()
 
     def _backfill_turn_index(self) -> None:
+        indexed = {
+            row["rowid"]: (row["user_tokens"], row["reply_tokens"], row["artifact_tokens"])
+            for row in self._conn.execute(
+                "SELECT rowid, user_tokens, reply_tokens, artifact_tokens FROM workspace_turns_fts"
+            )
+        }
         rows = self._conn.execute("""
-            SELECT t.sequence, t.state_json FROM workspace_turns AS t
-            WHERE t.incomplete = 0 AND json_extract(t.state_json, '$.status') = 'replied'
-              AND NOT EXISTS (SELECT 1 FROM workspace_turns_fts WHERE rowid = t.sequence)
+            SELECT sequence, state_json FROM workspace_turns
+            WHERE incomplete = 0 AND json_extract(state_json, '$.status') = 'replied'
         """).fetchall()
-        self._conn.executemany(_INSERT_FTS, (
-            values for row in rows if (values := _index_values(self._turn(row))) is not None
-        ))
+        valid_ids: set[int] = set()
+        updates: list[tuple[int, str, str, str]] = []
+        for row in rows:
+            values = _index_values(self._turn(row))
+            if values is None:
+                continue
+            seq = values[0]
+            valid_ids.add(seq)
+            if indexed.get(seq) != values[1:]:
+                updates.append(values)
+        stale = [(rowid,) for rowid in indexed.keys() - valid_ids]
+        if stale:
+            self._conn.executemany("DELETE FROM workspace_turns_fts WHERE rowid = ?", stale)
+        if updates:
+            self._conn.executemany("DELETE FROM workspace_turns_fts WHERE rowid = ?", [(v[0],) for v in updates])
+            self._conn.executemany(_INSERT_FTS, updates)
 
     def list_sessions(self) -> list[ChatSession]:
         with self._lock:
@@ -226,26 +254,49 @@ class SQLiteConversationStore:
     def list_recent_session_summaries(
         self, exclude_session_id: str | None = None, limit: int = 3,
     ) -> list[SessionSummary]:
+        capped = max(0, min(limit, 3))
+        if capped == 0:
+            return []
         with self._lock:
-            rows = self._conn.execute("""
-                SELECT s.title, s.updated_at, t.sequence, t.state_json
-                FROM workspace_sessions AS s JOIN workspace_turns AS t ON t.sequence = (
-                    SELECT recent.sequence FROM workspace_turns AS recent
-                    JOIN workspace_turns_fts AS f ON f.rowid = recent.sequence
-                    WHERE recent.session_id = s.session_id AND recent.incomplete = 0
-                      AND json_extract(recent.state_json, '$.status') = 'replied'
-                    ORDER BY recent.sequence DESC LIMIT 1
-                )
+            sessions = self._conn.execute("""
+                SELECT s.session_id, s.title, s.updated_at
+                FROM workspace_sessions AS s
                 WHERE (:excluded IS NULL OR s.session_id != :excluded)
-                ORDER BY s.updated_at DESC, t.sequence DESC LIMIT :limit
-            """, {"excluded": exclude_session_id, "limit": max(0, min(limit, 3))}).fetchall()
+                  AND EXISTS (
+                      SELECT 1 FROM workspace_turns AS recent
+                      JOIN workspace_turns_fts AS f ON f.rowid = recent.sequence
+                      WHERE recent.session_id = s.session_id AND recent.incomplete = 0
+                        AND json_extract(recent.state_json, '$.status') = 'replied'
+                  )
+                ORDER BY s.updated_at DESC, s.last_sequence DESC, s.rowid DESC LIMIT :limit
+            """, {"excluded": exclude_session_id, "limit": capped}).fetchall()
+            turn_rows = {
+                session["session_id"]: self._conn.execute("""
+                    SELECT recent.sequence, recent.state_json
+                    FROM workspace_turns AS recent
+                    JOIN workspace_turns_fts AS f ON f.rowid = recent.sequence
+                    WHERE recent.session_id = ? AND recent.incomplete = 0
+                      AND json_extract(recent.state_json, '$.status') = 'replied'
+                    ORDER BY recent.sequence DESC LIMIT 6
+                """, (session["session_id"],)).fetchall()
+                for session in sessions
+            }
         summaries = []
-        for row in rows:
-            turn = self._turn(row)
-            record = _recall_record(turn)
+        for session in sessions:
+            candidates = [
+                (turn, _recall_record(turn))
+                for turn in (self._turn(row) for row in turn_rows[session["session_id"]])
+            ]
+            if not candidates:
+                continue
+            # Prefer the latest deliverable or completed answer over a trailing aborted attempt.
+            turn, record = next(
+                (pair for pair in candidates if not pair[1]["incomplete_outcome"]),
+                candidates[0],
+            )
             answer = record["assistant_reply_summary"] or turn.user_text
             summaries.append(SessionSummary(
-                turn.session_id, " ".join(row["title"].split())[:24], row["updated_at"],
+                turn.session_id, " ".join(session["title"].split())[:24], session["updated_at"],
                 " ".join(answer.split())[:48], record["artifact_paths"],
             ))
         return summaries
@@ -263,8 +314,11 @@ class SQLiteConversationStore:
         if limit <= 0 or (keyword and not tokens):
             return []
         search_tokens = tokens - _GENERIC_BIGRAMS or tokens
-        args = {"excluded": exclude_session_id, "target": target_session_id, "limit": limit,
-                "match": " OR ".join(f'"{token}"' for token in sorted(search_tokens))}
+        args = {
+            "excluded": exclude_session_id, "target": target_session_id, "limit": limit,
+            "candidate_limit": max(64, limit * 16),
+            "match": " OR ".join(f'"{token}"' for token in sorted(search_tokens)),
+        }
         source = """
             FROM workspace_turns_fts JOIN workspace_turns AS t ON t.sequence = workspace_turns_fts.rowid
             JOIN workspace_sessions AS s ON s.session_id = t.session_id
@@ -277,6 +331,7 @@ class SQLiteConversationStore:
                 SELECT t.sequence, t.state_json, s.title, user_tokens, reply_tokens, artifact_tokens,
                        bm25(workspace_turns_fts, 2.0, 1.0, 3.0) AS relevance
                 {source} AND workspace_turns_fts MATCH :match
+                ORDER BY relevance ASC, t.sequence DESC LIMIT :candidate_limit
             """
         else:
             sql = f"""SELECT t.sequence, t.state_json, s.title {source}
@@ -284,22 +339,36 @@ class SQLiteConversationStore:
         with self._lock:
             rows = self._conn.execute(sql, args).fetchall()
 
-        patterns = conversation_literal_patterns(keyword)
+        strict_patterns = conversation_literal_patterns(keyword)
+        word_patterns = conversation_word_patterns(keyword)
 
         ranked = []
         for row in rows:
             item = _recall_record(self._turn(row))
             item["session_title"] = row["title"]
-            rank = (0, 0, 0, 0.0, -row["sequence"])
+            rank = (0, 0, 0, 0, 0, 0.0, -row["sequence"])
             if keyword:
-                fields = [text.casefold() for text in (
+                body_fields = [text.casefold() for text in (
                     item["user_text"], item["assistant_reply_summary"], "\n".join(item["artifact_paths"]),
                 )]
-                if not all(any(pattern.search(text) for text in fields) for pattern in patterns):
+                if not all(any(pattern.search(text) for text in body_fields) for pattern in strict_patterns):
+                    continue
+                all_fields = [*body_fields, row["title"].casefold()]
+                word_hits = sum(any(pattern.search(text) for text in all_fields) for pattern in word_patterns)
+                if word_patterns and word_hits == 0:
                     continue
                 indexed = set(f'{row["user_tokens"]} {row["reply_tokens"]} {row["artifact_tokens"]}'.split())
-                rank = (-sum(keyword in text for text in fields), -len(tokens & indexed), -bool(item["artifact_paths"]),
-                        row["relevance"], -row["sequence"])
+                title_tokens = set(cjk_fts_tokens(row["title"].casefold()))
+                matched_tokens = len(search_tokens & (indexed | title_tokens))
+                rank = (
+                    -sum(keyword in text for text in body_fields),
+                    -word_hits,
+                    -matched_tokens,
+                    -int(item["has_deliverable"]),
+                    int(item["incomplete_outcome"]),
+                    row["relevance"],
+                    -row["sequence"],
+                )
             ranked.append((rank, item))
         ranked.sort(key=lambda match: match[0])
         return [item for _, item in ranked[:limit]]

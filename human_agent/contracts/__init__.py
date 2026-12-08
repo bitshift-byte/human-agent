@@ -4,7 +4,8 @@ from .command_models import CommandArtifact
 from .desktop_models import DesktopRuntimeConfig
 from .conversation_models import (
     DEFAULT_SESSION_ID, ChatApproval, ChatReply, ChatSession, ChatTurn, cjk_fts_tokens, conversation_keywords,
-    conversation_literal_patterns, conversation_numbered_references, is_substantive_exchange, missing_history_prefix,
+    conversation_literal_patterns, conversation_numbered_references, conversation_word_patterns,
+    is_substantive_exchange, missing_history_prefix,
 )
 from .decision_models import (
     ActionType,
@@ -110,6 +111,7 @@ __all__ = [
     "conversation_keywords",
     "conversation_literal_patterns",
     "conversation_numbered_references",
+    "conversation_word_patterns",
     "compact_task_feedback",
     "display_command_summary",
     "display_tool_path",
