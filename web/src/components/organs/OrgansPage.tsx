@@ -4,6 +4,8 @@ import { Badge, Button } from "@/components/ui/primitives";
 import { fetchJson, useNeuralStore } from "@/store/useNeuralStore";
 import type { ManagedOrgan } from "@/types/neural";
 import { OrganEditor, PROFILE_LABELS } from "./OrganEditor";
+import { McpServersPanel } from "./McpServersPanel";
+import { SkillsPanel } from "./SkillsPanel";
 
 const GROUPS = [
   { key: "builtin", title: "内置专员" },
@@ -86,6 +88,7 @@ function OrganCard({
 }
 
 export function OrgansPage() {
+  const [tab, setTab] = useState<"organs" | "skills" | "mcp">("organs");
   const [organs, setOrgans] = useState<ManagedOrgan[]>([]);
   const [editor, setEditor] = useState<ManagedOrgan | null | undefined>(undefined);
   const [pending, setPending] = useState<Set<string>>(new Set());
@@ -137,53 +140,88 @@ export function OrgansPage() {
     <main className="@container min-h-0 min-w-0 flex-1 overflow-y-auto">
       <div className="mx-auto flex w-full max-w-[98rem] flex-col gap-5 px-4 py-5 sm:px-6 sm:py-7">
         <div className="flex flex-wrap items-center justify-between gap-3">
-          <h1 className="text-xl font-semibold tracking-tight text-[var(--fg-primary)]">专员管理</h1>
-          <div className="flex items-center gap-2">
-            <Button type="button" variant="secondary" size="icon" aria-label="刷新专员列表" disabled={loading || pending.size > 0}
-              onClick={() => { setLoading(true); setError(""); setRefresh((value) => value + 1); }}>
-              <RefreshCw className="size-3.5" aria-hidden="true" />
-            </Button>
-            <Button ref={createButton} type="button" variant="primary" size="md" disabled={loading}
-              onClick={(event) => { editorOpener.current = event.currentTarget; setEditor(null); }}>
-              <Plus className="size-4" aria-hidden="true" />新建专员
-            </Button>
+          <div className="flex flex-wrap items-center gap-3">
+            <h1 className="text-xl font-semibold tracking-tight text-[var(--fg-primary)]">专员管理</h1>
+            <div role="tablist" aria-label="专员与扩展视图" className="inline-flex rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-0.5">
+              {([
+                { key: "organs", label: "专员列表" },
+                { key: "skills", label: "外部技能 (SKILL.md)" },
+                { key: "mcp", label: "MCP 工具服务" },
+              ] as const).map((item) => (
+                <button
+                  key={item.key}
+                  type="button"
+                  role="tab"
+                  aria-selected={tab === item.key}
+                  onClick={() => setTab(item.key)}
+                  className={`rounded-md px-2.5 py-1 text-xs font-medium transition-colors ${
+                    tab === item.key
+                      ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-xs"
+                      : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
           </div>
+          {tab === "organs" && (
+            <div className="flex items-center gap-2">
+              <Button type="button" variant="secondary" size="icon" aria-label="刷新专员列表" disabled={loading || pending.size > 0}
+                onClick={() => { setLoading(true); setError(""); setRefresh((value) => value + 1); }}>
+                <RefreshCw className="size-3.5" aria-hidden="true" />
+              </Button>
+              <Button ref={createButton} type="button" variant="primary" size="md" disabled={loading}
+                onClick={(event) => { editorOpener.current = event.currentTarget; setEditor(null); }}>
+                <Plus className="size-4" aria-hidden="true" />新建专员
+              </Button>
+            </div>
+          )}
         </div>
 
-        {error && <p role="alert" className="rounded-lg bg-[var(--status-danger-soft)] px-3 py-2 text-sm text-[var(--status-danger)]">{error}</p>}
-        {loading && (
-          <p role="status" className="flex items-center gap-2 text-sm text-[var(--fg-secondary)]">
-            <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden="true" />正在读取专员…
-          </p>
+        {tab === "skills" && (
+          <SkillsPanel onImported={() => { setRefresh((value) => value + 1); }} />
         )}
-        {(!loading || organs.length > 0) && (
-          <div className="grid items-start gap-3 @[36rem]:grid-cols-2 @[68rem]:grid-cols-4">
-            {GROUPS.map(({ key, title }) => {
-              const members = organs.filter((organ) => group(organ) === key);
-              return (
-                <section key={key} aria-labelledby={`organs-${key}`}
-                  className="min-w-0 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
-                  <div className="flex items-center justify-between px-0.5">
-                    <h2 id={`organs-${key}`} className="text-xs font-semibold text-[var(--fg-primary)]">{title}</h2>
-                    <span className="text-xs tabular-nums text-[var(--fg-secondary)]">{members.length}</span>
-                  </div>
-                  {members.length === 0 && <p className="px-0.5 pb-1 text-xs text-[var(--fg-secondary)]">暂无专员</p>}
-                  {members.map((organ) => (
-                    <OrganCard key={organ.organ_id} organ={organ} busy={pending.has(organ.organ_id)}
-                      edit={(button) => { editorOpener.current = button; setEditor(organ); }} perform={(action) => void perform(organ, action)} />
-                  ))}
-                </section>
-              );
-            })}
-          </div>
-        )}
-        {Boolean(report?.organ_lifecycle_changes?.length) && (
-          <section className="space-y-2" aria-label="本轮夜间整理">
-            <h2 className="text-sm font-semibold">本轮夜间整理</h2>
-            <ul className="space-y-1 text-xs text-[var(--fg-secondary)]">
-              {report?.organ_lifecycle_changes?.map((entry, index) => <li key={`${entry}-${index}`}>{entry}</li>)}
-            </ul>
-          </section>
+        {tab === "mcp" && <McpServersPanel />}
+
+        {tab === "organs" && (
+          <>
+            {error && <p role="alert" className="rounded-lg bg-[var(--status-danger-soft)] px-3 py-2 text-sm text-[var(--status-danger)]">{error}</p>}
+            {loading && (
+              <p role="status" className="flex items-center gap-2 text-sm text-[var(--fg-secondary)]">
+                <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden="true" />正在读取专员…
+              </p>
+            )}
+            {(!loading || organs.length > 0) && (
+              <div className="grid items-start gap-3 @[36rem]:grid-cols-2 @[68rem]:grid-cols-4">
+                {GROUPS.map(({ key, title }) => {
+                  const members = organs.filter((organ) => group(organ) === key);
+                  return (
+                    <section key={key} aria-labelledby={`organs-${key}`}
+                      className="min-w-0 space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+                      <div className="flex items-center justify-between px-0.5">
+                        <h2 id={`organs-${key}`} className="text-xs font-semibold text-[var(--fg-primary)]">{title}</h2>
+                        <span className="text-xs tabular-nums text-[var(--fg-secondary)]">{members.length}</span>
+                      </div>
+                      {members.length === 0 && <p className="px-0.5 pb-1 text-xs text-[var(--fg-secondary)]">暂无专员</p>}
+                      {members.map((organ) => (
+                        <OrganCard key={organ.organ_id} organ={organ} busy={pending.has(organ.organ_id)}
+                          edit={(button) => { editorOpener.current = button; setEditor(organ); }} perform={(action) => void perform(organ, action)} />
+                      ))}
+                    </section>
+                  );
+                })}
+              </div>
+            )}
+            {Boolean(report?.organ_lifecycle_changes?.length) && (
+              <section className="space-y-2" aria-label="本轮夜间整理">
+                <h2 className="text-sm font-semibold">本轮夜间整理</h2>
+                <ul className="space-y-1 text-xs text-[var(--fg-secondary)]">
+                  {report?.organ_lifecycle_changes?.map((entry, index) => <li key={`${entry}-${index}`}>{entry}</li>)}
+                </ul>
+              </section>
+            )}
+          </>
         )}
       </div>
       {editor !== undefined && (

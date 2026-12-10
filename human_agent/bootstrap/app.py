@@ -16,7 +16,9 @@ from human_agent.adapters.collaboration import WorkspacePeerService
 from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
+from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
 from human_agent.adapters.peer_space import PeerSpaceSettings
+from human_agent.adapters.skills import AgentSkillRegistry
 from human_agent.adapters.sleep import DynamicOrganSleep, OrganProfileDistiller
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.adapters.storage.sqlite import (
@@ -35,7 +37,9 @@ from human_agent.adapters.telemetry.file_logger import TelemetryLogger
 from human_agent.channels.cli import run_cli_loop
 from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings
 from human_agent.contracts import EventKind, NeuralEvent, SignalLamp
-from human_agent.ports import CliTicketRuntime, RuntimeSettingsPort, TicketRuntime, WorktreeError
+from human_agent.ports import (
+    CliTicketRuntime, MCPRegistryPort, RuntimeSettingsPort, SkillRegistryPort, TicketRuntime, WorktreeError,
+)
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager
 from human_agent.core.memory import HippocampalMemoryEngine
@@ -62,6 +66,8 @@ class AssembledSystem:
     dashboard: DashboardServer | None = None
     peers: WorkspacePeerService | None = None
     peer_archive: NightlyScheduler | None = None
+    mcp_registry: MCPRegistryPort | None = None
+    skill_registry: SkillRegistryPort | None = None
 
 
 def assemble_system(
@@ -77,6 +83,7 @@ def assemble_system(
     runtime_settings: RuntimeSettingsPort | None = None,
     auth_token: str | None = None,
     shutdown: Callable[[], None] | None = None,
+    include_user_skills: bool | None = None,
 ) -> AssembledSystem:
     if desktop_paths is None:
         load_dotenv_if_present(workspace_dir)
@@ -138,8 +145,21 @@ def assemble_system(
     database_paths = (Path(resolved_db).resolve(),) if str(resolved_db) != ":memory:" else ()
     identity_paths = (peer_settings.identity_key_path.resolve(),) if peer_settings and peer_settings.identity_key_path else ()
     app_paths = (desktop_paths.root,) if desktop_paths else ()
+    mcp_config_path = (
+        (desktop_paths.root / "mcp_servers.json")
+        if desktop_paths is not None
+        else (workspace / ".human-agent" / "mcp_servers.json")
+    )
+    mcp_registry = MCPClientManager(JSONMCPConfigStore(mcp_config_path))
+    use_user_skills = (
+        include_user_skills
+        if include_user_skills is not None
+        else (port != 0 and str(resolved_db) != ":memory:" and os.environ.get("HUMAN_AGENT_DISABLE_USER_SKILLS", "0") != "1")
+    )
+    skill_registry = AgentSkillRegistry.from_workspace(workspace, include_user_home=use_user_skills)
     protected_paths = (
-        *database_paths, *identity_paths, *app_paths, organ_dir, *workspace_run_lock_paths(workspace, resolved_db),
+        *database_paths, *identity_paths, *app_paths, organ_dir, mcp_config_path,
+        *workspace_run_lock_paths(workspace, resolved_db),
     )
     command_sandbox = build_command_sandbox(os.environ.get("HUMAN_AGENT_SANDBOX", "auto"))
     subagent_runtime = LangGraphSubAgentRuntime(
@@ -148,6 +168,7 @@ def assemble_system(
         protected_paths=protected_paths, command_sandbox=command_sandbox,
         write_roots=(app_root / "data" / "artifacts", app_root / "data" / "logs") if contains_app else None,
         logs_dir=logs, logical_log_prefix=log_prefix, artifacts_dir=artifacts if desktop_paths else None,
+        mcp_registry=mcp_registry, skill_registry=skill_registry,
     )
 
     db_sidecars = tuple(Path(f"{path}{suffix}") for path in database_paths for suffix in ("-wal", "-shm", "-journal"))
@@ -298,6 +319,7 @@ def assemble_system(
             frontend_dir=app_root / "web" / "dist",
             nightly_status=nightly_status, runtime_settings=runtime_settings, auth_token=auth_token,
             shutdown=shutdown, app_file_dirs={"app-logs": logs, "app-artifacts": artifacts} if desktop_paths else None,
+            mcp_registry=mcp_registry, skill_registry=skill_registry,
         )
         if enable_dashboard
         else None
@@ -314,6 +336,8 @@ def assemble_system(
         dashboard=dashboard,
         peers=peers,
         peer_archive=peer_archive,
+        mcp_registry=mcp_registry,
+        skill_registry=skill_registry,
     )
 
 

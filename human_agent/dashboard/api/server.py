@@ -23,11 +23,12 @@ from uuid import uuid4
 
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.channels.scheduler import HeartbeatScheduler
-from human_agent.contracts import DEFAULT_SESSION_ID, ChatTurn, EventKind, NeuralEvent, SignalLamp
+from human_agent.contracts import DEFAULT_SESSION_ID, ChatTurn, EventKind, MCPServerConfig, NeuralEvent, SignalLamp
 from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.ports import (
-    ConversationStore, CredentialStoreError, GraphStore, ProprioceptionStore, RuntimeSettingsPort,
+    ConversationStore, CredentialStoreError, GraphStore, MCPRegistryPort, ProprioceptionStore, RuntimeSettingsPort,
+    SkillRegistryPort,
 )
 
 from .workspace import TURN_EVENT_KINDS, completion_feedback_preview, display_task, display_tool_step, project_turn
@@ -111,6 +112,8 @@ class DashboardServer:
         auth_token: str | None = None,
         shutdown: Callable[[], None] | None = None,
         app_file_dirs: Mapping[str, Path] | None = None,
+        mcp_registry: MCPRegistryPort | None = None,
+        skill_registry: SkillRegistryPort | None = None,
     ) -> None:
         self._bus = bus
         self._store = store
@@ -119,6 +122,8 @@ class DashboardServer:
         self._scheduler = scheduler
         self._nightly_status = nightly_status
         self._runtime_settings = runtime_settings
+        self._mcp_registry = mcp_registry
+        self._skill_registry = skill_registry
         self._auth_token = auth_token.encode() if auth_token else None
         self._shutdown = shutdown
         self._app_file_dirs = {name: path.resolve() for name, path in (app_file_dirs or {}).items()}
@@ -513,6 +518,14 @@ class DashboardServer:
                 await self._organ_request(writer, method, path, data)
                 return
 
+            if path == "/api/mcp/servers" or path.startswith("/api/mcp/servers/"):
+                await self._mcp_request(writer, method, path, data)
+                return
+
+            if path == "/api/skills" or path.startswith("/api/skills/"):
+                await self._skill_request(writer, method, path, data)
+                return
+
             if method == "GET" and path == "/api/peers":
                 await self._send_json(writer, 200, self._brain.get_status_snapshot()["peer_space"])
                 return
@@ -870,6 +883,90 @@ class DashboardServer:
             logger.exception("Could not access specialist registry files")
             status, result = 503, {"error": "暂时无法访问专员操作手册。"}
         await self._send_json(writer, status, result)
+
+    async def _mcp_request(
+        self, writer: asyncio.StreamWriter, method: str, path: str, data: dict[str, Any],
+    ) -> None:
+        registry = self._mcp_registry
+        if registry is None:
+            await self._send_json(writer, 404, {"error": "MCP 工具服务管理当前不可用。"})
+            return
+        parts = [unquote(part) for part in path.split("/")[4:] if part]
+        try:
+            if not parts and method == "GET":
+                await self._send_json(writer, 200, {
+                    "servers": [cfg.to_dict(mask_secrets=True) for cfg in registry.list_configs()],
+                    "statuses": [st.to_dict() for st in registry.list_statuses()],
+                })
+                return
+            if not parts and method == "POST":
+                incoming = MCPServerConfig.from_dict(data)
+                existing = next((c for c in registry.list_configs() if c.server_id == incoming.server_id), None)
+                if existing is not None:
+                    for key, val in list(incoming.headers.items()):
+                        if val == "******" and key in existing.headers:
+                            incoming.headers[key] = existing.headers[key]
+                    for key, val in list(incoming.env.items()):
+                        if val == "******" and key in existing.env:
+                            incoming.env[key] = existing.env[key]
+                saved = registry.upsert_server(incoming)
+                await self._send_json(writer, 201, {
+                    "server": saved.to_dict(mask_secrets=True),
+                    "statuses": [st.to_dict() for st in registry.list_statuses()],
+                })
+                return
+            if len(parts) == 1 and method == "DELETE":
+                if not registry.delete_server(parts[0]):
+                    await self._send_json(writer, 404, {"error": "找不到指定的 MCP 服务。"})
+                else:
+                    await self._send_json(writer, 200, {"ok": True})
+                return
+            if len(parts) == 2 and parts[1] == "refresh" and method == "POST":
+                status = await registry.refresh_server(parts[0])
+                await self._send_json(writer, 200, {"status": status.to_dict()})
+                return
+            await self._send_json(writer, 405, {"error": "此 MCP 接口不支持该请求方法。"})
+        except KeyError:
+            await self._send_json(writer, 404, {"error": "找不到指定的 MCP 服务。"})
+        except ValueError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+
+    async def _skill_request(
+        self, writer: asyncio.StreamWriter, method: str, path: str, data: dict[str, Any],
+    ) -> None:
+        registry = self._skill_registry
+        if registry is None:
+            await self._send_json(writer, 404, {"error": "外部技能管理当前不可用。"})
+            return
+        parts = [unquote(part) for part in path.split("/")[3:] if part]
+        try:
+            if not parts and method == "GET":
+                await self._send_json(writer, 200, {
+                    "skills": [item.to_dict() for item in registry.list_skills()],
+                })
+                return
+            if len(parts) == 1 and method == "GET":
+                doc = registry.read_skill(parts[0])
+                if doc is None:
+                    await self._send_json(writer, 404, {"error": "找不到指定的外部技能。"})
+                else:
+                    await self._send_json(writer, 200, {"skill": doc.to_dict()})
+                return
+            if len(parts) == 2 and parts[1] == "import" and method == "POST":
+                manager = self._brain.dynamic_organs
+                if manager is None:
+                    await self._send_json(writer, 404, {"error": "专员管理当前不可用。"})
+                    return
+                profile = str(data.get("capability_profile") or "research_readonly").strip()
+                proposal = registry.import_to_organ_proposal(parts[0], capability_profile=profile)
+                spec = manager.create_manual(proposal)
+                await self._send_json(writer, 201, {"organ": spec.to_dict()})
+                return
+            await self._send_json(writer, 405, {"error": "此外部技能接口不支持该请求方法。"})
+        except KeyError:
+            await self._send_json(writer, 404, {"error": "找不到指定的外部技能。"})
+        except ValueError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
 
     async def _submit_chat(self, writer: asyncio.StreamWriter, data: dict[str, Any]) -> None:
         assert self._history is not None

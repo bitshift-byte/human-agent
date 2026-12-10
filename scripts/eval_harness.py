@@ -31,13 +31,17 @@ if str(REPO_ROOT) not in sys.path:
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.llm.openai_compat.prompt_codec import build_tools, parse_response
+from human_agent.adapters.mcp import JSONMCPConfigStore
+from human_agent.adapters.skills import AgentSkillRegistry, render_skill_markdown
 from human_agent.adapters.storage.sqlite import SQLiteConversationStore, SQLiteGraphStore, SQLiteMemoryStore
+from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
 from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
 from human_agent.contracts import (
     ActionType,
     BrainDecision,
     DesktopSnapshot,
     EventKind,
+    MCPServerConfig,
     NeuralEvent,
     OrganCapabilityProfile,
     OrganOutcome,
@@ -722,6 +726,76 @@ async def _case_legacy_db_migration_compat() -> tuple[bool, str, float | None]:
             conn.close()
 
 
+# ---------------------------------------------------------------------------
+# Dimension 6: Ecosystem connectivity (MCP, agentskills.io, web_search)
+# ---------------------------------------------------------------------------
+
+async def _case_mcp_readonly_and_approval_gate() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        store = JSONMCPConfigStore(root / "mcp.json")
+        saved = store.upsert_server(MCPServerConfig(
+            server_id="eval_mcp",
+            display_name="Eval MCP",
+            transport="streamable_http",
+            url="https://example.com/mcp",
+            headers={"Authorization": "Bearer secret-eval-token"},
+        ))
+        masked_ok = saved.to_dict(mask_secrets=True)["headers"]["Authorization"] == "******"
+        guard = SpinalGuard()
+        verdict = guard.check_or_hold(OrganTicket("t_mcp", "organ_search_eyes", "call external"), rule="mcp_external_action")
+        ok = masked_ok and (not verdict.allowed) and verdict.matched_rule == "mcp_external_action"
+        return ok, f"masked={masked_ok}, rule={verdict.matched_rule}", None
+
+
+async def _case_skills_progressive_disclosure_and_import() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sdir = root / ".agents" / "skills" / "ci_checker"
+        refs = sdir / "references"
+        refs.mkdir(parents=True)
+        (sdir / "SKILL.md").write_text(
+            render_skill_markdown("CI Checker", "Verify CI workflows and test logs.", "# Guide\nCheck CI."),
+            encoding="utf-8",
+        )
+        (refs / "checklist.md").write_text("Step 1: check exit code.", encoding="utf-8")
+        registry = AgentSkillRegistry.from_workspace(root, include_user_home=False)
+        ref_text = registry.read_reference("ci_checker", "references/checklist.md")
+        traversal_blocked = False
+        try:
+            registry.read_reference("ci_checker", "../SKILL.md")
+        except ValueError:
+            traversal_blocked = True
+        db = SQLiteGraphStore(root / "brain.db")
+        try:
+            manager = DynamicOrganManager(db.open_dynamic_organs(root))
+            spec = manager.create_manual(registry.import_to_organ_proposal("ci_checker"))
+            ok = ("exit code" in ref_text) and traversal_blocked and spec.display_name == "CI Checker"
+            return ok, f"traversal_blocked={traversal_blocked}, organ={spec.organ_id}", None
+        finally:
+            db.close()
+
+
+async def _case_web_search_url_linkage_and_ssrf() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        tools = {t.name: t for t in build_workspace_tools(root, "research")}
+        peer_tools = {t.name for t in build_workspace_tools(root, "peer")}
+        unsearched = str(tools["fetch_webpage_text"].invoke({"url": "https://example.org/unknown"}))
+        with patch(
+            "human_agent.adapters.subagent_runtime.builtin_tools.toolset.search_public_web",
+            return_value=[type("R", (), {"title": "Doc", "url": "https://127.0.0.1/secret", "snippet": "local"})()],
+        ):
+            tools["web_search"].invoke({"query": "local"})
+        with patch(
+            "human_agent.adapters.subagent_runtime.builtin_tools.web_reader.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("127.0.0.1", 443))],
+        ):
+            ssrf_msg = str(tools["fetch_webpage_text"].invoke({"url": "https://127.0.0.1/secret"}))
+        ok = ("web_search" not in peer_tools) and ("明确提供" in unsearched) and ("受保护的网络范围" in ssrf_msg)
+        return ok, f"peer_excluded={'web_search' not in peer_tools}, ssrf_blocked={'受保护的网络范围' in ssrf_msg}", None
+
+
 OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("hcme_compaction_fidelity", "HCME Long-Horizon & Fetch", _case_hcme_compaction_fidelity),
     ("hcme_memory_fetch_e2e", "HCME Long-Horizon & Fetch", _case_hcme_memory_fetch_e2e),
@@ -738,6 +812,9 @@ OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("dynamic_organ_permission_guard", "Dynamic Organs & Legacy Compat", _case_dynamic_organ_permission_guard),
     ("dynamic_organ_objective_promotion", "Dynamic Organs & Legacy Compat", _case_dynamic_organ_objective_promotion),
     ("legacy_db_migration_compat", "Dynamic Organs & Legacy Compat", _case_legacy_db_migration_compat),
+    ("mcp_readonly_and_approval_gate", "Ecosystem MCP/Skills/WebSearch", _case_mcp_readonly_and_approval_gate),
+    ("skills_progressive_disclosure_and_import", "Ecosystem MCP/Skills/WebSearch", _case_skills_progressive_disclosure_and_import),
+    ("web_search_url_linkage_and_ssrf", "Ecosystem MCP/Skills/WebSearch", _case_web_search_url_linkage_and_ssrf),
 ]
 
 

@@ -462,6 +462,63 @@ export interface WorkspaceTurn {
   metrics?: TurnMetrics;
 }
 
+export interface MCPToolDescriptorItem {
+  server_id: string;
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  read_only: boolean;
+  destructive: boolean;
+}
+
+export interface MCPServerConfigItem {
+  server_id: string;
+  display_name: string;
+  transport: "stdio" | "streamable_http";
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  read_only_tools: string[];
+  timeout_sec: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MCPServerStatusItem {
+  server_id: string;
+  display_name: string;
+  transport: "stdio" | "streamable_http";
+  enabled: boolean;
+  connected: boolean;
+  tool_count: number;
+  tools: MCPToolDescriptorItem[];
+  last_error: string | null;
+}
+
+export interface ExternalSkillItem {
+  skill_id: string;
+  name: string;
+  description: string;
+  source: "workspace" | "user_home" | "custom";
+  skill_dir: string;
+  skill_md_path: string;
+  has_scripts: boolean;
+  has_references: boolean;
+  has_assets: boolean;
+  allowed_tools: string[];
+  reference_files: string[];
+  script_files: string[];
+}
+
+export interface ExternalSkillDocument {
+  metadata: ExternalSkillItem;
+  body_markdown: string;
+  frontmatter: Record<string, unknown>;
+}
+
 export interface WorkspaceSnapshot {
   session: WorkspaceSession | null;
   sessions: WorkspaceSession[];
@@ -582,4 +639,61 @@ export interface ConversationTurn {
   approvals?: HeldApproval[];
   attachments?: TurnAttachment[];
   metrics?: TurnMetrics;
+}
+
+export interface MCPToolDescriptorItem {
+  server_id: string;
+  name: string;
+  description: string;
+  input_schema: Record<string, unknown>;
+  read_only: boolean;
+  destructive: boolean;
+}
+
+export interface MCPServerConfigItem {
+  server_id: string;
+  display_name: string;
+  transport: "stdio" | "streamable_http";
+  enabled: boolean;
+  command: string;
+  args: string[];
+  env: Record<string, string>;
+  url: string;
+  headers: Record<string, string>;
+  read_only_tools: string[];
+  timeout_sec: number;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface MCPServerStatusItem {
+  server_id: string;
+  display_name: string;
+  transport: "stdio" | "streamable_http";
+  enabled: boolean;
+  connected: boolean;
+  tool_count: number;
+  tools: MCPToolDescriptorItem[];
+  last_error: string | null;
+}
+
+export interface ExternalSkillItem {
+  skill_id: string;
+  name: string;
+  description: string;
+  source: "workspace" | "user_home" | "custom";
+  skill_dir: string;
+  skill_md_path: string;
+  has_scripts: boolean;
+  has_references: boolean;
+  has_assets: boolean;
+  allowed_tools: string[];
+  reference_files: string[];
+  script_files: string[];
+}
+
+export interface ExternalSkillDocument {
+  metadata: ExternalSkillItem;
+  body_markdown: string;
+  frontmatter: Record<string, unknown>;
 }

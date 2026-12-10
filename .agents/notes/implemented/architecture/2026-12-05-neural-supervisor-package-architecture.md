@@ -196,3 +196,17 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 - 离线评测：`env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline`（15/15 通过，HCME 上下文装配耗时 `< 80ms`）；回归测试：`tests/test_eval_harness.py` 与 `tests/test_hcme_memory_engine.py`。
 - 全量单元测试：`env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v` 与前端 `cd web && npx tsc --noEmit && npm run build`。
+
+## 2026-12-10 阶段 1 外部能力接入：MCP Client、`agentskills.io` 与内置联网检索
+
+### 入口与责任边界
+
+- **MCP Client 适配器（`human_agent/adapters/mcp/`）**：`JSONMCPConfigStore` 原子读写 `.human-agent/mcp_servers.json`（桌面模式为应用数据目录），并对含 `authorization`/`token`/`key`/`secret` 的头与环境变量脱敏；`MCPClientManager` 复用官方 `mcp` SDK（`stdio_client` / `streamable_http_client`）缓存工具并判定 `read_only`（基于 `readOnlyHint`、配置白名单及 `destructiveHint`）；`LangGraphSubAgentRuntime` 仅向非 `peer_review` 且存在已启用 MCP 服务的任务挂载 `mcp_search_tools` 与 `mcp_call_tool`，写/外联工具调用经 `SpinalGuard` 的 `mcp_external_action` 规则挂起待批（默认逐次审批）。
+- **`agentskills.io` 开放技能标准（`human_agent/adapters/skills/`）**：`AgentSkillRegistry` 按工作区（`.agents/skills/`、`.human-agent/skills/`）优先于家目录（`~/.agents/skills/`）扫描 `SKILL.md` 与 `references/`、`scripts/`、`assets/`；通过 `skill_search`、`skill_load`、`skill_read_reference` 三层渐进式披露按需加载，禁止 `..` 与符号链接目录逃逸，并支持 `import_to_organ_proposal` 一键导入 `DynamicOrganManager`。
+- **内置 `web_search`（`adapters/subagent_runtime/builtin_tools/web_search.py`）**：支持 `TAVILY_API_KEY`、`BRAVE_API_KEY` 与零配置 DuckDuckGo HTML 解析降级；仅向 `research` 工具集暴露，搜索结果经 `_parse_url` 校验后自动加入当前任务的 `fetch_webpage_text` 允许集合，仍受 `web_reader` 的公开 IP 与禁止重定向 SSRF 保护。
+- **HTTP API 与工作台 UI**：`DashboardServer` 暴露 `/api/mcp/servers*` 与 `/api/skills*`；`web/src/components/organs/` 新增 `SkillsPanel.tsx`、`McpServersPanel.tsx` 并在 `OrgansPage.tsx` 提供三标签切换。
+
+### 验证方式与实测证据
+
+- 集成测试：`tests/test_mcp_integration.py`（真实 `FastMCP` stdio Server、审批拦截与 HTTP CRUD）、`tests/test_agent_skills.py`、`tests/test_web_search.py`、`tests/test_architecture_guardrails.py`。
+- 18 题离线评测：`env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline` 与全量 `unittest discover -s tests -v` + `web` 构建。

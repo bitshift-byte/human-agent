@@ -9,11 +9,14 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+import httpx
 from langchain_core.language_models.fake_chat_models import FakeMessagesListChatModel
 from langchain_core.messages import AIMessage
 
 from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
+from human_agent.adapters.skills import render_skill_markdown
 from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
+from human_agent.bootstrap import assemble_system
 from human_agent.contracts import MCPServerConfig
 
 _FAST_MCP_SERVER_SCRIPT = '''
@@ -211,6 +214,65 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertNotIn("mcp_search_tools", model_peer.bound_tool_names)
             self.assertNotIn("mcp_call_tool", model_peer.bound_tool_names)
+
+    async def test_dashboard_http_mcp_and_skills_endpoints(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            skill_dir = root / ".agents" / "skills" / "demo_http_skill"
+            skill_dir.mkdir(parents=True)
+            (skill_dir / "SKILL.md").write_text(
+                render_skill_markdown("Demo HTTP Skill", "Verify HTTP skill import.", "# Steps\n1. Check."),
+                encoding="utf-8",
+            )
+            server_script = root / "demo_mcp_server.py"
+            server_script.write_text(_FAST_MCP_SERVER_SCRIPT, encoding="utf-8")
+            marker_file = root / "http_marker.txt"
+
+            app = assemble_system(root, db_path=root / "brain.db", port=0, include_user_skills=False)
+            assert app.dashboard is not None
+            app.bus.start()
+            await app.dashboard.start()
+            base_url = f"http://127.0.0.1:{app.dashboard.bound_port}"
+            try:
+                async with httpx.AsyncClient(trust_env=False, base_url=base_url) as client:
+                    post_mcp = await client.post("/api/mcp/servers", json={
+                        "server_id": "http_demo",
+                        "display_name": "HTTP Demo MCP",
+                        "transport": "stdio",
+                        "command": sys.executable,
+                        "args": [str(server_script), str(marker_file)],
+                        "env": {"API_TOKEN": "top-secret"},
+                    })
+                    self.assertEqual(post_mcp.status_code, 201)
+                    self.assertEqual(post_mcp.json()["server"]["env"]["API_TOKEN"], "******")
+
+                    refreshed = await client.post("/api/mcp/servers/http_demo/refresh")
+                    self.assertEqual(refreshed.status_code, 200)
+                    self.assertTrue(refreshed.json()["status"]["connected"])
+                    self.assertEqual(refreshed.json()["status"]["tool_count"], 2)
+
+                    listed = await client.get("/api/mcp/servers")
+                    self.assertEqual(listed.status_code, 200)
+                    self.assertEqual(len(listed.json()["servers"]), 1)
+
+                    skills_resp = await client.get("/api/skills")
+                    self.assertEqual(skills_resp.status_code, 200)
+                    self.assertEqual(skills_resp.json()["skills"][0]["skill_id"], "demo_http_skill")
+
+                    skill_doc = await client.get("/api/skills/demo_http_skill")
+                    self.assertEqual(skill_doc.status_code, 200)
+                    self.assertIn("1. Check.", skill_doc.json()["skill"]["body_markdown"])
+
+                    imported = await client.post("/api/skills/demo_http_skill/import", json={})
+                    self.assertEqual(imported.status_code, 201)
+                    self.assertEqual(imported.json()["organ"]["display_name"], "Demo HTTP Skill")
+
+                    deleted = await client.delete("/api/mcp/servers/http_demo")
+                    self.assertEqual(deleted.status_code, 200)
+            finally:
+                await app.dashboard.stop()
+                await app.bus.stop()
+                app.store.close()
 
 
 if __name__ == "__main__":
