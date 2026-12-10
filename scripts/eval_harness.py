@@ -33,6 +33,7 @@ from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.llm.openai_compat.prompt_codec import build_tools, parse_response
 from human_agent.adapters.mcp import JSONMCPConfigStore
 from human_agent.adapters.skills import AgentSkillRegistry, render_skill_markdown
+from human_agent.adapters.sleep import JSONSkillDraftStore, SleepContextPrecompiler, TrajectorySkillDistiller
 from human_agent.adapters.storage.sqlite import SQLiteConversationStore, SQLiteGraphStore, SQLiteMemoryStore
 from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
 from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
@@ -796,6 +797,118 @@ async def _case_web_search_url_linkage_and_ssrf() -> tuple[bool, str, float | No
         return ok, f"peer_excluded={'web_search' not in peer_tools}, ssrf_blocked={'受保护的网络范围' in ssrf_msg}", None
 
 
+async def _case_sleep_skill_distillation_admission_gate() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        logs = root / "logs"
+        logs.mkdir()
+        (logs / "task_ok_react_trace.json").write_text(json.dumps({
+            "task_id": "t_ok",
+            "organ_id": "organ_code_hands",
+            "instruction": "Run automated verification and collect coverage",
+            "step_count": 4,
+            "messages": [
+                {"type": "human", "content": "Run automated verification"},
+                {"type": "ai", "content": "", "tool_calls": [
+                    {"name": "list_workspace_dir", "args": {}},
+                    {"name": "run_shell_command", "args": {"command": "python -m unittest"}},
+                ]},
+                {"type": "tool", "name": "run_shell_command", "content": "OK",
+                 "command_result": {"executed": True, "exit_code": 0, "command": "python -m unittest"}},
+                {"type": "ai", "content": "验证全部通过。"},
+            ],
+        }), encoding="utf-8")
+        (logs / "task_trivial_react_trace.json").write_text(json.dumps({
+            "task_id": "t_trivial", "organ_id": "organ_search_eyes", "instruction": "hi", "step_count": 1,
+            "messages": [{"type": "ai", "content": "hello"}],
+        }), encoding="utf-8")
+
+        registry = AgentSkillRegistry.from_workspace(root, include_user_home=False)
+        distiller = TrajectorySkillDistiller(
+            logs_dir=logs, draft_store=JSONSkillDraftStore(root / "drafts.json"),
+            workspace_dir=root, skill_registry=registry,
+        )
+        drafts = distiller.run()
+        no_silent_write = not (root / ".human-agent" / "skills").exists()
+        approved = distiller.approve_draft(drafts[0].draft_id) if drafts else None
+        discovered = {s.skill_id for s in registry.list_skills()}
+        ok = (
+            len(drafts) == 1
+            and drafts[0].status == "pending"
+            and no_silent_write
+            and approved is not None
+            and drafts[0].skill_id in discovered
+        )
+        return ok, f"drafts={len(drafts)}, discovered={drafts[0].skill_id in discovered if drafts else False}", None
+
+
+async def _case_sleep_skill_failure_patch_and_reject_memory() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        logs = root / "logs"
+        logs.mkdir()
+        for idx in (1, 2):
+            (logs / f"task_f{idx}_react_trace.json").write_text(json.dumps({
+                "task_id": f"f{idx}", "organ_id": "organ_code_hands", "instruction": "Build project bundle",
+                "step_count": 3,
+                "messages": [
+                    {"type": "ai", "content": "", "tool_calls": [{"name": "run_shell_command", "args": {"command": "npm run build"}}]},
+                    {"type": "tool", "name": "run_shell_command", "content": "SyntaxError: unexpected token",
+                     "command_result": {"executed": True, "exit_code": 1, "command": "npm run build"}},
+                    {"type": "ai", "content": "构建失败。"},
+                ],
+            }), encoding="utf-8")
+        distiller = TrajectorySkillDistiller(
+            logs_dir=logs, draft_store=JSONSkillDraftStore(root / "drafts.json"),
+            workspace_dir=root, skill_registry=AgentSkillRegistry.from_workspace(root, include_user_home=False),
+        )
+        patches = distiller.run()
+        if len(patches) != 1 or patches[0].kind != "refine_patch":
+            return False, f"unexpected patches={len(patches)}", None
+        distiller.reject_draft(patches[0].draft_id, note="skip")
+        (logs / "task_f3_react_trace.json").write_text(json.dumps({
+            "task_id": "f3", "organ_id": "organ_code_hands", "instruction": "Build project bundle",
+            "step_count": 3,
+            "messages": [
+                {"type": "ai", "content": "", "tool_calls": [{"name": "run_shell_command", "args": {"command": "npm run build"}}]},
+                {"type": "tool", "name": "run_shell_command", "content": "SyntaxError: unexpected token",
+                 "command_result": {"executed": True, "exit_code": 1, "command": "npm run build"}},
+                {"type": "ai", "content": "构建失败。"},
+            ],
+        }), encoding="utf-8")
+        reproposed = distiller.run()
+        ok = len(reproposed) == 0
+        return ok, f"patch_created=True, reproposed_after_reject={len(reproposed)}", None
+
+
+async def _case_sleep_context_precompile_bitemporal() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        (root / "human_agent").mkdir()
+        (root / "tests").mkdir()
+        (root / "pyproject.toml").write_text("[project]\nname='eval'\n", encoding="utf-8")
+        mem_store = SQLiteMemoryStore(root / "mem.db")
+        try:
+            engine = HippocampalMemoryEngine(mem_store, project_key="eval_ws")
+            pre = SleepContextPrecompiler(workspace_dir=root, memory_engine=engine, project_key="eval_ws")
+            brief1, n1 = pre.run()
+            brief2, n2 = pre.run()
+            (root / "scripts").mkdir()
+            brief3, _ = pre.run()
+            superseded = [e for e in engine.query_facts(include_historical=True) if e.valid_until is not None]
+            bundle = engine.assemble_context(
+                session_id="s1", topic_id="t1", project_key="eval_ws", query="工作区核心模块与测试命令",
+            )
+            ok = (
+                n1 >= 1 and brief1.fingerprint == brief2.fingerprint and brief3.fingerprint != brief1.fingerprint
+                and len(superseded) == 1 and bundle.assembly_ms < 80.0
+                and any("工作区预编译结构" in f.fact_text for f in bundle.active_facts)
+            )
+            return ok, f"edges={n1}, superseded={len(superseded)}, assembly_ms={bundle.assembly_ms:.2f}", bundle.assembly_ms
+        finally:
+            mem_store.close()
+
+
 OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("hcme_compaction_fidelity", "HCME Long-Horizon & Fetch", _case_hcme_compaction_fidelity),
     ("hcme_memory_fetch_e2e", "HCME Long-Horizon & Fetch", _case_hcme_memory_fetch_e2e),
@@ -815,6 +928,9 @@ OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("mcp_readonly_and_approval_gate", "Ecosystem MCP/Skills/WebSearch", _case_mcp_readonly_and_approval_gate),
     ("skills_progressive_disclosure_and_import", "Ecosystem MCP/Skills/WebSearch", _case_skills_progressive_disclosure_and_import),
     ("web_search_url_linkage_and_ssrf", "Ecosystem MCP/Skills/WebSearch", _case_web_search_url_linkage_and_ssrf),
+    ("sleep_skill_distillation_admission_gate", "Self-Learning & Sleep Compute", _case_sleep_skill_distillation_admission_gate),
+    ("sleep_skill_failure_patch_and_reject_memory", "Self-Learning & Sleep Compute", _case_sleep_skill_failure_patch_and_reject_memory),
+    ("sleep_context_precompile_bitemporal", "Self-Learning & Sleep Compute", _case_sleep_context_precompile_bitemporal),
 ]
 
 

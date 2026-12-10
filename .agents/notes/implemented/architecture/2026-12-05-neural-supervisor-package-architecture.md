@@ -210,3 +210,32 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 - 集成测试：`tests/test_mcp_integration.py`（真实 `FastMCP` stdio Server、审批拦截与 HTTP CRUD）、`tests/test_agent_skills.py`、`tests/test_web_search.py`、`tests/test_architecture_guardrails.py`。
 - 18 题离线评测：`env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline` 与全量 `unittest discover -s tests -v` + `web` 构建。
+
+## 2026-12-10 阶段 2 程序性技能自学习与睡眠预编译（Trajectory Distillation + Sleep-time Compute）
+
+### 设计目标与既有实现边界
+
+- **设计目标**：让夜间/手动睡眠复盘从"仅提炼声明式 `HABIT` 偏好"演进为兼顾 **程序性工作流沉淀（`SKILL.md`）** 与 **工作区上下文预编译** 的双引擎闭环，并严格以确定性程序准入闸门（Admission Gate）防范退化覆写。
+- **既有代码边界**：`SleepConsolidator` 原先只消费 `neural_events.jsonl` 提炼习惯并整理动态专员信用；`HippocampalMemoryEngine.consolidate()` 仅强化多次召回的情景稳定性，尚未从 `*_react_trace.json` 提炼多步工作流或向 `memory.db` 预编译工作区画像。
+
+### 入口与责任边界
+
+- **契约与端口**：`human_agent/contracts/skill_evolution_models.py` 定义 `TraceEvidence`、`SkillDraftProposal` 与 `WorkspaceBrief`（均经 `contracts/__init__.py` 导出）；`SleepReport` 新增带默认值的 `skill_drafts_created` 与 `precompiled_facts`；`human_agent/ports/skill_evolution.py` 定义 `SkillDraftStore` 与 `SkillEvolutionPort`（经 `ports/__init__.py` 导出）。
+- **核心纯逻辑**：
+  - `human_agent/core/skill_evolution/analyzer.py`（仅依赖标准库与 `contracts`）：`extract_trace_evidence` 解析工具序列、命令清单、`command_result.exit_code`（支持前期非零经后续修复并以 `exit_code == 0` 恢复的成功判定）及归一化错误签名；`evaluate_skill_candidates` 执行双路准入闸门——成功且 `step_count >= 3` 或多工具（`>= 2` 种）轨迹生成 `new_skill` 待审阅草案，同类错误签名在至少 `2` 份失败轨迹复现时生成 `refine_patch` 防坑补丁。
+  - `human_agent/core/memory/engine.py` 新增 `collect_project_signals` 与 `store_workspace_brief`（使用基于 `sha256` 的确定性 `ws_map`/`ws_rules`/`ws_pitfalls` 节点与 `record_fact` 双时态失效机制，保持跨进程幂等且支持 `< 80ms` 热启动召回）。
+- **适配器、装配、API 与工作台 UI**：
+  - `human_agent/adapters/sleep/skill_draft_store.py`（`JSONSkillDraftStore`）：线程安全原子 JSON 持久化，保存 `processed_traces` 回执与 `known_fingerprints` 去重/拒绝记忆；损坏 JSON 启动降级为空态。
+  - `human_agent/adapters/sleep/skill_distiller.py`（`TrajectorySkillDistiller`）：仅读未处理轨迹、从不直接覆写现有技能；`approve_draft` 执行严格 `^[a-z0-9][a-z0-9_-]{0,47}$` 目录白名单、符号链接拒绝与 `is_relative_to` 越界防护，将草案写入 `.human-agent/skills/<skill_id>/SKILL.md`（或仅向工作区内已有技能追加防坑章节，绝不修改用户家目录只读技能）。
+  - `human_agent/adapters/sleep/context_precompiler.py`（`SleepContextPrecompiler`）：有界扫描工作区模块、标准入口与测试命令，并聚合近期约束/决策与近 30 份轨迹的高频报错签名写入 HCME v2。
+  - `SleepConsolidator`、`bootstrap/app.py`、`DashboardServer`（`/api/skill-drafts`、`POST /api/skill-drafts/{id}/approve`、`/reject`）与 `web/src/components/organs/SkillsPanel.tsx`（睡眠复盘技能草案审阅卡片）完成全链路集成。
+
+### 失败与回滚行为
+
+- 睡眠期 LLM 情景蒸馏失败（`APIError`/`ValidationError`）仍沿用既有的游标不推进与下次睡眠重试逻辑，不提前消耗 `skill_distiller` 与 `context_precompiler`。
+- 拒绝草案会持久保留其 `fingerprint` 于 `known_fingerprints`，后续相同报错或指令不再重复提议；批准写盘若发现同名 `new_skill` 已存在会拒绝覆盖并返回可读错误，已决草案禁止二次批准/拒绝。
+
+### 验证方式与实测证据
+
+- 新增回归测试：`tests/test_skill_distillation.py`（准入闸门、防静默覆盖、复现防坑补丁、拒绝记忆与 `DashboardServer` `/api/sleep` -> `/api/skill-drafts` -> `/api/skills` 端到端闭环）与 `tests/test_sleep_precompiler.py`（工作区预编译幂等性、结构变更双时态取代及 `< 80ms` 唤醒装配）。
+- 21 题离线评测：`env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline` 全部 21/21 通过（`p50=13.166ms`、`p95=70.914ms`、`max_context_assembly_ms=4.194ms`），全量单测 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v` 共 338 项通过（8 项按平台跳过），前端构建 `cd web && npx tsc --noEmit && npm run build` 零报错。

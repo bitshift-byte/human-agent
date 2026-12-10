@@ -123,6 +123,8 @@ class SleepReport:
     success: bool = True
     organ_profile_changes: list[str] = field(default_factory=list)
     organ_lifecycle_changes: list[str] = field(default_factory=list)
+    skill_drafts_created: int = 0
+    precompiled_facts: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

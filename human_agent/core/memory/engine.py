@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import math
 import re
 import time
@@ -18,6 +19,7 @@ from human_agent.contracts import (
     MemoryNode,
     RecalledEpisode,
     WorkingStateCard,
+    WorkspaceBrief,
     conversation_keywords,
     estimate_text_tokens,
     utc_now_iso,
@@ -562,14 +564,20 @@ class HippocampalMemoryEngine:
         proj = project_key or self._project_key
         for nid in (src_id, dst_id):
             if self._store.get_node(nid) is None:
+                if nid.startswith("pref:"):
+                    node_type, pinned = "preference", True
+                elif nid.startswith("workspace:") or nid.startswith("ws_"):
+                    node_type, pinned = "workspace", True
+                else:
+                    node_type, pinned = "entity", False
                 self._store.upsert_node(
                     MemoryNode(
                         node_id=nid,
-                        node_type="preference" if nid.startswith("pref:") else "entity",
+                        node_type=node_type,
                         project_key=proj,
                         title=nid.split(":", 1)[-1],
                         summary=fact_text,
-                        pinned=nid.startswith("pref:"),
+                        pinned=pinned,
                         created_at=now,
                         updated_at=now,
                     ),
@@ -712,6 +720,79 @@ class HippocampalMemoryEngine:
 
     def query_facts(self, *, include_historical: bool = False, limit: int = 40) -> list[BiTemporalEdge]:
         return self._store.list_edges(include_historical=include_historical, limit=limit)
+
+    def collect_project_signals(
+        self,
+        project_key: str | None = None,
+        *,
+        max_episodes: int = 80,
+    ) -> tuple[list[str], list[str]]:
+        """Collect recent project constraints and decisions for sleep-time pre-compilation."""
+        proj = project_key or self._project_key
+        episodes = self._store.list_recent_episodes(project_key=proj, max_age_hours=720.0, limit=max_episodes)
+        constraints: list[str] = []
+        decisions: list[str] = []
+        for ep in episodes:
+            for match in _CONSTRAINT_RE.finditer(ep.user_text):
+                item = match.group(0).strip()
+                if item and item not in constraints:
+                    constraints.append(item)
+            for match in _DECISION_RE.finditer(f"{ep.user_text}\n{ep.assistant_text}"):
+                item = match.group(0).strip()
+                if item and item not in decisions:
+                    decisions.append(item)
+        return constraints[:8], decisions[:8]
+
+    def store_workspace_brief(
+        self,
+        brief: WorkspaceBrief,
+        *,
+        now_iso: str | None = None,
+    ) -> list[BiTemporalEdge]:
+        """Persist pre-compiled workspace brief via bi-temporal edges (Invalidate-Not-Delete)."""
+        ts = now_iso or brief.compiled_at or utc_now_iso()
+        src_id = f"workspace:{brief.project_key}"
+        edges: list[BiTemporalEdge] = []
+
+        edges.append(self.record_fact(
+            src_id=src_id,
+            relation="workspace_map",
+            dst_id=f"ws_map:{brief.fingerprint[:12]}",
+            fact_text=brief.structure_fact_text(),
+            project_key=brief.project_key,
+            confidence=0.95,
+            weight=0.92,
+            valid_from=ts,
+        ))
+
+        if brief.active_constraints or brief.active_decisions:
+            rules_text = brief.rules_fact_text()
+            rules_sig = hashlib.sha256(rules_text.encode("utf-8")).hexdigest()[:12]
+            edges.append(self.record_fact(
+                src_id=src_id,
+                relation="workspace_rules",
+                dst_id=f"ws_rules:{rules_sig}",
+                fact_text=rules_text,
+                project_key=brief.project_key,
+                confidence=0.9,
+                weight=0.9,
+                valid_from=ts,
+            ))
+
+        if brief.recurring_errors:
+            err_text = brief.pitfalls_fact_text()
+            err_sig = hashlib.sha256(err_text.encode("utf-8")).hexdigest()[:12]
+            edges.append(self.record_fact(
+                src_id=src_id,
+                relation="workspace_pitfalls",
+                dst_id=f"ws_pitfalls:{err_sig}",
+                fact_text=err_text,
+                project_key=brief.project_key,
+                confidence=0.88,
+                weight=0.88,
+                valid_from=ts,
+            ))
+        return edges
 
     def consolidate(self, *, now_iso: str | None = None) -> dict[str, int]:
         """L3 offline sleep consolidation: reinforce frequently recalled episodes & count superseded facts."""

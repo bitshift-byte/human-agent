@@ -66,6 +66,9 @@ from .peer_models import (
     PEER_CAPABILITIES, PEER_CAPABILITY_LABELS, PEER_EDGE_ID_PREFIX, PeerCandidate, PeerCapability,
     PeerObservation, PeerProfile, PeerReply, PeerRequest,
 )
+from .skill_evolution_models import (
+    SkillDraftKind, SkillDraftProposal, SkillDraftStatus, TraceEvidence, WorkspaceBrief,
+)
 from .skill_models import AgentSkillDocument, AgentSkillMetadata
 from .task_display import (
     LEGACY_PLAN_FEEDBACK_LIMIT, TaskTextFilter, compact_task_feedback, display_command_summary, display_tool_path,
@@ -146,6 +149,9 @@ __all__ = [
     "SafetyVerdict",
     "SessionSummary",
     "SignalLamp",
+    "SkillDraftKind",
+    "SkillDraftProposal",
+    "SkillDraftStatus",
     "SleepReport",
     "SubAgentRunOutput",
     "Synapse",
@@ -155,7 +161,9 @@ __all__ = [
     "TopicRelation",
     "TopicRouteDecision",
     "TopicSummary",
+    "TraceEvidence",
     "WorkingStateCard",
+    "WorkspaceBrief",
     "WorktreeSpec",
     "cjk_fts_tokens",
     "conversation_keywords",

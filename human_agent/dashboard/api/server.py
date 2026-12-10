@@ -28,7 +28,7 @@ from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.ports import (
     ConversationStore, CredentialStoreError, GraphStore, MCPRegistryPort, ProprioceptionStore, RuntimeSettingsPort,
-    SkillRegistryPort,
+    SkillEvolutionPort, SkillRegistryPort,
 )
 
 from .workspace import TURN_EVENT_KINDS, completion_feedback_preview, display_task, display_tool_step, project_turn
@@ -114,6 +114,7 @@ class DashboardServer:
         app_file_dirs: Mapping[str, Path] | None = None,
         mcp_registry: MCPRegistryPort | None = None,
         skill_registry: SkillRegistryPort | None = None,
+        skill_evolution: SkillEvolutionPort | None = None,
     ) -> None:
         self._bus = bus
         self._store = store
@@ -124,6 +125,7 @@ class DashboardServer:
         self._runtime_settings = runtime_settings
         self._mcp_registry = mcp_registry
         self._skill_registry = skill_registry
+        self._skill_evolution = skill_evolution
         self._auth_token = auth_token.encode() if auth_token else None
         self._shutdown = shutdown
         self._app_file_dirs = {name: path.resolve() for name, path in (app_file_dirs or {}).items()}
@@ -524,6 +526,10 @@ class DashboardServer:
 
             if path == "/api/skills" or path.startswith("/api/skills/"):
                 await self._skill_request(writer, method, path, data)
+                return
+
+            if path == "/api/skill-drafts" or path.startswith("/api/skill-drafts/"):
+                await self._skill_draft_request(writer, method, path, query, data)
                 return
 
             if method == "GET" and path == "/api/peers":
@@ -965,6 +971,51 @@ class DashboardServer:
             await self._send_json(writer, 405, {"error": "此外部技能接口不支持该请求方法。"})
         except KeyError:
             await self._send_json(writer, 404, {"error": "找不到指定的外部技能。"})
+        except ValueError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+
+    async def _skill_draft_request(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        data: dict[str, Any],
+    ) -> None:
+        evolution = self._skill_evolution
+        if evolution is None:
+            await self._send_json(writer, 404, {"error": "技能自学习复盘队列当前不可用。"})
+            return
+        parts = [unquote(part) for part in path.split("/")[3:] if part]
+        try:
+            if not parts and method == "GET":
+                raw_status = (query.get("status", [""])[0] or "").strip()
+                if raw_status and raw_status not in ("pending", "approved", "rejected"):
+                    await self._send_json(writer, 400, {"error": "无效的草案状态筛选参数。"})
+                    return
+                status_filter = raw_status or None
+                drafts = evolution.list_drafts(status=status_filter)  # type: ignore[arg-type]
+                await self._send_json(writer, 200, {"drafts": [d.to_dict() for d in drafts]})
+                return
+            if len(parts) == 2 and parts[1] == "approve" and method == "POST":
+                note = str(data.get("note") or "").strip()[:300] or None
+                draft = evolution.approve_draft(parts[0], note=note)
+                payload: dict[str, Any] = {"draft": draft.to_dict()}
+                if data.get("import_as_organ") is True and self._skill_registry is not None and self._brain.dynamic_organs is not None:
+                    profile = str(data.get("capability_profile") or "research_readonly").strip()
+                    proposal = self._skill_registry.import_to_organ_proposal(draft.skill_id, capability_profile=profile)
+                    spec = self._brain.dynamic_organs.create_manual(proposal)
+                    payload["organ"] = spec.to_dict()
+                await self._send_json(writer, 200, payload)
+                return
+            if len(parts) == 2 and parts[1] == "reject" and method == "POST":
+                note = str(data.get("note") or "").strip()[:300] or None
+                draft = evolution.reject_draft(parts[0], note=note)
+                await self._send_json(writer, 200, {"draft": draft.to_dict()})
+                return
+            await self._send_json(writer, 405, {"error": "此技能草案接口不支持该请求方法。"})
+        except KeyError:
+            await self._send_json(writer, 404, {"error": "找不到指定的技能草案。"})
         except ValueError as exc:
             await self._send_json(writer, 400, {"error": str(exc)})
 

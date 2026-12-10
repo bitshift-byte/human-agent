@@ -519,6 +519,26 @@ export interface ExternalSkillDocument {
   frontmatter: Record<string, unknown>;
 }
 
+export interface SkillDraftProposalItem {
+  draft_id: string;
+  fingerprint: string;
+  kind: "new_skill" | "refine_patch";
+  skill_id: string;
+  name: string;
+  description: string;
+  skill_markdown: string;
+  diff_preview: string;
+  target_skill_path: string | null;
+  source_traces: string[];
+  evidence_summary: string;
+  confidence: number;
+  status: "pending" | "approved" | "rejected";
+  created_at: string;
+  decided_at: string | null;
+  decision_note: string | null;
+  applied_path: string | null;
+}
+
 export interface WorkspaceSnapshot {
   session: WorkspaceSession | null;
   sessions: WorkspaceSession[];
@@ -696,4 +716,24 @@ export interface ExternalSkillDocument {
   metadata: ExternalSkillItem;
   body_markdown: string;
   frontmatter: Record<string, unknown>;
+}
+
+export interface SkillDraftProposalItem {
+  draft_id: string;
+  fingerprint: string;
+  kind: "new_skill" | "refine_patch";
+  skill_id: string;
+  name: string;
+  description: string;
+  skill_markdown: string;
+  diff_preview: string;
+  target_skill_path: string | null;
+  source_traces: string[];
+  evidence_summary: string;
+  confidence: number;
+  status: "pending" | "approved" | "rejected";
+  created_at: string;
+  decided_at: string | null;
+  decision_note: string | null;
+  applied_path: string | null;
 }

@@ -19,7 +19,13 @@ from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
 from human_agent.adapters.peer_space import PeerSpaceSettings
 from human_agent.adapters.skills import AgentSkillRegistry
-from human_agent.adapters.sleep import DynamicOrganSleep, OrganProfileDistiller
+from human_agent.adapters.sleep import (
+    DynamicOrganSleep,
+    JSONSkillDraftStore,
+    OrganProfileDistiller,
+    SleepContextPrecompiler,
+    TrajectorySkillDistiller,
+)
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.adapters.storage.sqlite import (
     SQLiteGraphStore,
@@ -38,7 +44,8 @@ from human_agent.channels.cli import run_cli_loop
 from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings
 from human_agent.contracts import EventKind, NeuralEvent, SignalLamp
 from human_agent.ports import (
-    CliTicketRuntime, MCPRegistryPort, RuntimeSettingsPort, SkillRegistryPort, TicketRuntime, WorktreeError,
+    CliTicketRuntime, MCPRegistryPort, RuntimeSettingsPort, SkillEvolutionPort, SkillRegistryPort, TicketRuntime,
+    WorktreeError,
 )
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager
@@ -68,6 +75,7 @@ class AssembledSystem:
     peer_archive: NightlyScheduler | None = None
     mcp_registry: MCPRegistryPort | None = None
     skill_registry: SkillRegistryPort | None = None
+    skill_evolution: SkillEvolutionPort | None = None
 
 
 def assemble_system(
@@ -157,8 +165,21 @@ def assemble_system(
         else (port != 0 and str(resolved_db) != ":memory:" and os.environ.get("HUMAN_AGENT_DISABLE_USER_SKILLS", "0") != "1")
     )
     skill_registry = AgentSkillRegistry.from_workspace(workspace, include_user_home=use_user_skills)
+    drafts_path = (desktop_paths.root / "skill_drafts.json") if desktop_paths else (workspace / "data" / "skill_drafts.json")
+    skill_evolution = TrajectorySkillDistiller(
+        logs_dir=logs,
+        draft_store=JSONSkillDraftStore(drafts_path),
+        workspace_dir=workspace,
+        skill_registry=skill_registry,
+    )
+    context_precompiler = SleepContextPrecompiler(
+        workspace_dir=workspace,
+        memory_engine=memory_engine,
+        logs_dir=logs,
+        project_key=workspace.name,
+    )
     protected_paths = (
-        *database_paths, *identity_paths, *app_paths, organ_dir, mcp_config_path,
+        *database_paths, *identity_paths, *app_paths, organ_dir, mcp_config_path, drafts_path,
         *workspace_run_lock_paths(workspace, resolved_db),
     )
     command_sandbox = build_command_sandbox(os.environ.get("HUMAN_AGENT_SANDBOX", "auto"))
@@ -280,6 +301,8 @@ def assemble_system(
         dynamic_organ_sleep=DynamicOrganSleep(
             dynamic_store, zone=nightly_settings.timezone, on_change=on_organs_changed, busy_organs=brain.busy_organ_ids,
         ),
+        skill_distiller=skill_evolution,
+        context_precompiler=context_precompiler,
     )
 
     async def consolidate_at_night() -> bool:
@@ -319,7 +342,7 @@ def assemble_system(
             frontend_dir=app_root / "web" / "dist",
             nightly_status=nightly_status, runtime_settings=runtime_settings, auth_token=auth_token,
             shutdown=shutdown, app_file_dirs={"app-logs": logs, "app-artifacts": artifacts} if desktop_paths else None,
-            mcp_registry=mcp_registry, skill_registry=skill_registry,
+            mcp_registry=mcp_registry, skill_registry=skill_registry, skill_evolution=skill_evolution,
         )
         if enable_dashboard
         else None
@@ -338,6 +361,7 @@ def assemble_system(
         peer_archive=peer_archive,
         mcp_registry=mcp_registry,
         skill_registry=skill_registry,
+        skill_evolution=skill_evolution,
     )
 
 

@@ -16,7 +16,12 @@ import httpx
 from openai import APIError, AsyncOpenAI
 from pydantic import BaseModel, Field, StringConstraints, ValidationError
 
-from human_agent.adapters.sleep import DynamicOrganSleep, OrganProfileDistiller
+from human_agent.adapters.sleep import (
+    DynamicOrganSleep,
+    OrganProfileDistiller,
+    SleepContextPrecompiler,
+    TrajectorySkillDistiller,
+)
 from human_agent.contracts import (
     CLI_PROFILE_EDGE_PREFIXES,
     DYNAMIC_ORGAN_EDGE_PREFIX,
@@ -84,6 +89,8 @@ class SleepConsolidator:
         sleep_model: str | None = None,
         organ_distiller: OrganProfileDistiller | None = None,
         dynamic_organ_sleep: DynamicOrganSleep | None = None,
+        skill_distiller: TrajectorySkillDistiller | None = None,
+        context_precompiler: SleepContextPrecompiler | None = None,
     ) -> None:
         self._sleep_lock = asyncio.Lock()
         self._store = store
@@ -92,6 +99,8 @@ class SleepConsolidator:
         self._plasticity = SynapticPlasticity()
         self._organ_distiller = organ_distiller
         self._dynamic_organ_sleep = dynamic_organ_sleep
+        self._skill_distiller = skill_distiller
+        self._context_precompiler = context_precompiler
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
         self._base_url = (
             base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -127,12 +136,35 @@ class SleepConsolidator:
                     organ_lifecycle_changes=(self._dynamic_organ_sleep.run(scheduled_night) if self._dynamic_organ_sleep else []),
                 )
                 return self._publish_report(report, SignalLamp.YELLOW)
-            return self._run_structural_hygiene(new_habit_ids, scheduled_night=scheduled_night, organ_changes=changes)
+
+            skill_drafts_created = 0
+            if self._skill_distiller is not None:
+                drafts = await asyncio.to_thread(self._skill_distiller.run)
+                skill_drafts_created = len(drafts)
+
+            precompiled_facts = 0
+            if self._context_precompiler is not None:
+                _, precompiled_facts = await asyncio.to_thread(self._context_precompiler.run)
+
+            return self._run_structural_hygiene(
+                new_habit_ids,
+                scheduled_night=scheduled_night,
+                organ_changes=changes,
+                skill_drafts_created=skill_drafts_created,
+                precompiled_facts=precompiled_facts,
+            )
 
     def run_sleep_cycle(self) -> SleepReport:
         """Synchronous structural graph hygiene (deterministic unit-test & offline entry)."""
         changes = self._organ_distiller.run() if self._organ_distiller else []
-        return self._run_structural_hygiene(set(), organ_changes=changes)
+        skill_drafts_created = len(self._skill_distiller.run()) if self._skill_distiller else 0
+        precompiled_facts = self._context_precompiler.run()[1] if self._context_precompiler else 0
+        return self._run_structural_hygiene(
+            set(),
+            organ_changes=changes,
+            skill_drafts_created=skill_drafts_created,
+            precompiled_facts=precompiled_facts,
+        )
 
     async def _distill_from_episodic_logs(self, *, scheduled_night: str | None = None) -> set[str]:
         if not self._api_key or self._logs_dir is None:
@@ -240,6 +272,8 @@ class SleepConsolidator:
     def _run_structural_hygiene(
         self, new_habit_ids: set[str], *, scheduled_night: str | None = None,
         organ_changes: list[str] | None = None,
+        skill_drafts_created: int = 0,
+        precompiled_facts: int = 0,
     ) -> SleepReport:
         distilled_count = len(new_habit_ids)
         now = utc_now_iso()
@@ -300,6 +334,10 @@ class SleepConsolidator:
         lifecycle = self._dynamic_organ_sleep.run(scheduled_night) if self._dynamic_organ_sleep else []
         if lifecycle:
             summary += f"动态专员状态与信用调整 {len(lifecycle)} 项。"
+        if skill_drafts_created > 0:
+            summary += f"新增待审阅技能草案 {skill_drafts_created} 份。"
+        if precompiled_facts > 0:
+            summary += f"已预编译 {precompiled_facts} 条工作区上下文摘要。"
         report = SleepReport(
             merged_count=merged_count,
             decayed_count=decayed_count,
@@ -308,6 +346,8 @@ class SleepConsolidator:
             distilled_count=distilled_count,
             organ_profile_changes=list(organ_changes or []),
             organ_lifecycle_changes=lifecycle,
+            skill_drafts_created=skill_drafts_created,
+            precompiled_facts=precompiled_facts,
         )
         return self._publish_report(report, SignalLamp.GREEN)
 

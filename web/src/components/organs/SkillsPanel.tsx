@@ -1,8 +1,8 @@
 import { useEffect, useState } from "react";
-import { BookOpen, CheckCircle2, ChevronDown, ChevronUp, Loader2, RefreshCw, Sparkles } from "lucide-react";
+import { BookOpen, Check, CheckCircle2, ChevronDown, ChevronUp, Loader2, RefreshCw, Sparkles, X } from "lucide-react";
 import { Badge, Button } from "@/components/ui/primitives";
 import { fetchJson } from "@/store/useNeuralStore";
-import type { ExternalSkillDocument, ExternalSkillItem } from "@/types/neural";
+import type { ExternalSkillDocument, ExternalSkillItem, SkillDraftProposalItem } from "@/types/neural";
 
 const SOURCE_LABELS: Record<ExternalSkillItem["source"], string> = {
   workspace: "当前工作区",
@@ -10,22 +10,35 @@ const SOURCE_LABELS: Record<ExternalSkillItem["source"], string> = {
   custom: "自定义目录",
 };
 
+const DRAFT_STATUS_LABELS: Record<SkillDraftProposalItem["status"], { label: string; tone: "neutral" | "warn" | "ok" | "danger" }> = {
+  pending: { label: "待审阅", tone: "warn" },
+  approved: { label: "已批准", tone: "ok" },
+  rejected: { label: "已拒绝", tone: "neutral" },
+};
+
 export function SkillsPanel({ onImported }: { onImported: () => void }) {
   const [skills, setSkills] = useState<ExternalSkillItem[]>([]);
+  const [drafts, setDrafts] = useState<SkillDraftProposalItem[]>([]);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
   const [expanded, setExpanded] = useState<Record<string, ExternalSkillDocument>>({});
+  const [expandedDrafts, setExpandedDrafts] = useState<Record<string, boolean>>({});
   const [busyId, setBusyId] = useState<string | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
   useEffect(() => {
     const controller = new AbortController();
     setLoading(true);
-    fetchJson<{ skills: ExternalSkillItem[] }>("/api/skills", { signal: controller.signal })
-      .then((res) => {
+    Promise.all([
+      fetchJson<{ skills: ExternalSkillItem[] }>("/api/skills", { signal: controller.signal }),
+      fetchJson<{ drafts: SkillDraftProposalItem[] }>("/api/skill-drafts", { signal: controller.signal })
+        .catch(() => ({ drafts: [] as SkillDraftProposalItem[] })),
+    ])
+      .then(([skillsRes, draftsRes]) => {
         if (!controller.signal.aborted) {
-          setSkills(res.skills);
+          setSkills(skillsRes.skills);
+          setDrafts(draftsRes.drafts);
           setError("");
         }
       })
@@ -78,6 +91,34 @@ export function SkillsPanel({ onImported }: { onImported: () => void }) {
     }
   }
 
+  async function handleDraftDecision(draft: SkillDraftProposalItem, decision: "approve" | "reject") {
+    setBusyId(draft.draft_id);
+    setError("");
+    setNotice("");
+    try {
+      await fetchJson<{ draft: SkillDraftProposalItem }>(
+        `/api/skill-drafts/${encodeURIComponent(draft.draft_id)}/${decision}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({}),
+        },
+      );
+      setNotice(
+        decision === "approve"
+          ? `已批准「${draft.name}」并写入工作区技能目录。`
+          : `已拒绝「${draft.name}」，后续夜间复盘将跳过该候选方案。`,
+      );
+      setRefreshTick((v) => v + 1);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "处理技能草案失败。");
+    } finally {
+      setBusyId(null);
+    }
+  }
+
+  const pendingDraftsCount = drafts.filter((d) => d.status === "pending").length;
+
   return (
     <section className="space-y-4">
       <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
@@ -104,6 +145,75 @@ export function SkillsPanel({ onImported }: { onImported: () => void }) {
         <p role="status" className="flex items-center gap-2 text-sm text-[var(--fg-secondary)]">
           <Loader2 className="size-4 motion-safe:animate-spin" aria-hidden="true" />正在扫描外部技能…
         </p>
+      )}
+
+      {drafts.length > 0 && (
+        <div className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-4">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="space-y-0.5">
+              <div className="flex items-center gap-2">
+                <h3 className="text-sm font-semibold text-[var(--fg-primary)]">睡眠复盘技能草案</h3>
+                {pendingDraftsCount > 0 && <Badge tone="warn">待审阅 {pendingDraftsCount}</Badge>}
+              </div>
+              <p className="text-xs text-[var(--fg-secondary)]">
+                由夜间复盘从已验证多步轨迹与高频报错中提炼；需经你审阅批准后才会写入 `.human-agent/skills/`。
+              </p>
+            </div>
+          </div>
+
+          <div className="grid gap-3 md:grid-cols-2">
+            {drafts.map((draft) => {
+              const busy = busyId === draft.draft_id;
+              const isOpen = Boolean(expandedDrafts[draft.draft_id]);
+              const statusMeta = DRAFT_STATUS_LABELS[draft.status];
+              return (
+                <article key={draft.draft_id}
+                  className="flex flex-col justify-between gap-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3.5">
+                  <div className="space-y-1.5">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="text-sm font-semibold text-[var(--fg-primary)]">{draft.name}</span>
+                      <Badge tone="neutral">{draft.kind === "refine_patch" ? "防坑补丁" : "新技能草案"}</Badge>
+                      <Badge tone={statusMeta.tone}>{statusMeta.label}</Badge>
+                    </div>
+                    <p className="text-xs leading-relaxed text-[var(--fg-secondary)]">{draft.description}</p>
+                    <p className="text-[11px] leading-relaxed text-[var(--fg-secondary)]">{draft.evidence_summary}</p>
+                    {draft.applied_path && (
+                      <p className="truncate font-mono text-[11px] text-[var(--fg-secondary)]">落盘路径：{draft.applied_path}</p>
+                    )}
+                  </div>
+
+                  {isOpen && (
+                    <div className="max-h-56 overflow-y-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+                      <pre className="whitespace-pre-wrap break-words font-mono text-[11px] leading-relaxed text-[var(--fg-primary)]">
+                        {draft.diff_preview || draft.skill_markdown}
+                      </pre>
+                    </div>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-2 border-t border-[var(--border-subtle)] pt-2">
+                    <Button type="button" size="xs" variant="ghost" disabled={busy}
+                      onClick={() => setExpandedDrafts((prev) => ({ ...prev, [draft.draft_id]: !isOpen }))}>
+                      {isOpen ? <ChevronUp className="size-3.5" aria-hidden="true" /> : <ChevronDown className="size-3.5" aria-hidden="true" />}
+                      {isOpen ? "收起草案内容" : "查看草案/补丁"}
+                    </Button>
+                    {draft.status === "pending" && (
+                      <>
+                        <Button type="button" size="xs" variant="neural" disabled={busy}
+                          onClick={() => void handleDraftDecision(draft, "approve")}>
+                          <Check className="size-3.5" aria-hidden="true" />批准落盘
+                        </Button>
+                        <Button type="button" size="xs" variant="secondary" disabled={busy}
+                          onClick={() => void handleDraftDecision(draft, "reject")}>
+                          <X className="size-3.5" aria-hidden="true" />拒绝
+                        </Button>
+                      </>
+                    )}
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        </div>
       )}
 
       {!loading && skills.length === 0 && (

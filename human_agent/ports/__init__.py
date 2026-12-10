@@ -16,6 +16,7 @@ from .peer_transport import (
 )
 from .proprioception import ProprioceptionStore
 from .runtime_settings import CredentialStore, CredentialStoreError, RuntimeSettingsPort
+from .skill_evolution import SkillDraftStore, SkillEvolutionPort
 from .skill_registry import SkillRegistryPort
 from .spinal_policy import SpinalPolicy
 from .subagent_runtime import CliTicketRuntime, SubAgentRuntime, TicketRuntime
@@ -47,6 +48,8 @@ __all__ = [
     "ProgressCallback",
     "RequestHandler",
     "ProprioceptionStore",
+    "SkillDraftStore",
+    "SkillEvolutionPort",
     "SkillRegistryPort",
     "SpinalPolicy",
     "SubAgentRuntime",
