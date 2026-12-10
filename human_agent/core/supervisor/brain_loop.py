@@ -41,6 +41,7 @@ from human_agent.contracts import (
     RecallRequest,
     SignalLamp,
     SynapseStatus,
+    TaskContextPack,
     WorktreeSpec,
     explicit_organ_preference,
     organ_task_tags,
