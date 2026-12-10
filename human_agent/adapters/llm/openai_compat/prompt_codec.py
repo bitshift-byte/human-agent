@@ -174,6 +174,13 @@ class RecallArgs(BaseModel):
     )
 
 
+class MemoryFetchArgs(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    uri: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=160)] = Field(
+        description="需要展开原文的记忆指针 URI，格式如 mem://ep/<episode_id>",
+    )
+
+
 class RouteArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     relation: TopicRelation
@@ -296,6 +303,16 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
                 "parameters": RecallArgs.model_json_schema(),
             },
         })
+    if desktop.memory_fetch_available and not _GREETING.fullmatch(desktop.current_input.strip()):
+        tools.append({
+            "type": "function",
+            "function": {
+                "name": "memory_fetch",
+                "description": "仅在需要查看当前任务记忆卡或近 72 小时背景中 `mem://ep/...` 指针背后的"
+                               "精确原文、代码或文件路径时单独调用，按 URI 无损还原原始对话记录。",
+                "parameters": MemoryFetchArgs.model_json_schema(),
+            },
+        })
     if desktop.available_peers and not _GREETING.fullmatch(desktop.current_input.strip()):
         tools.append({
             "type": "function",
@@ -409,6 +426,11 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
             "把本轮接回本会话的原话题。引用其他会话只挂载摘录。目录正文仅作查找线索。"
             "近期对话或挂载笔记已提供足够的主题和细节时，即使用了‘刚才’或‘再展开’，也直接接续。"
             "用户要求详细分析已交付的报告或执行其中一项时，用对应专员读取关联文件或开展任务，把路径和目标写进工单。"
+        )
+    if desktop.memory_fetch_available and not greeting:
+        system += (
+            "\n需要还原记忆卡或近 72 小时背景中 `mem://ep/...` 指针的完整原始对话、代码片段或精确参数时，"
+            "单独调用 memory_fetch。"
         )
     if desktop.recall_notice:
         system += f"\n\n【本轮回查结果】\n{desktop.recall_notice}"
@@ -586,6 +608,15 @@ def parse_response(message: ChatCompletionMessage, desktop: DesktopSnapshot) -> 
                     raise ValueError("recall_conversation 仅在可回查时单独调用")
                 args = RecallArgs.model_validate_json(call.function.arguments)
                 return BrainDecision(ActionType.RECALL_CONVERSATION, "", recall_request=RecallRequest(**args.model_dump()))
+            elif name == "memory_fetch":
+                if not desktop.memory_fetch_available or _GREETING.fullmatch(desktop.current_input.strip()) or len(calls) != 1:
+                    raise ValueError("memory_fetch 仅在存在记忆指针时单独调用")
+                args = MemoryFetchArgs.model_validate_json(call.function.arguments)
+                uri = args.uri.strip()
+                clean_ep = uri.removeprefix("mem://ep/").strip()
+                if ("://" in uri and not uri.startswith("mem://ep/")) or not clean_ep:
+                    raise ValueError("memory_fetch.uri 必须是有效的 mem://ep/<episode_id> 指针")
+                return BrainDecision(ActionType.FETCH_MEMORY, "", memory_uri=uri)
             elif name == "create_specialist":
                 if not desktop.manual_specialist_available or len(calls) != 1:
                     raise ValueError("仅在用户明确要求创建专员时单独使用 create_specialist")

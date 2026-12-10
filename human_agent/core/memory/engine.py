@@ -665,6 +665,15 @@ class HippocampalMemoryEngine:
     def fetch_episode(self, episode_id: str) -> MemoryEpisode | None:
         return self._store.get_episode(episode_id)
 
+    def is_episode_excluded(self, topic_id: str, episode_id: str) -> bool:
+        clean_id = episode_id.removeprefix("mem://ep/").strip()
+        if not clean_id:
+            return False
+        state = self._store.get_topic_state(topic_id)
+        if state is None:
+            return False
+        return clean_id in state.excluded_episode_ids
+
     def update_working_state(
         self,
         topic_id: str,

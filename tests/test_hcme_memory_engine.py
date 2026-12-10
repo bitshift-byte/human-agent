@@ -2,14 +2,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+from openai.types.chat import ChatCompletion
+
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
-from human_agent.adapters.storage.sqlite import SQLiteMemoryStore
+from human_agent.adapters.llm.openai_compat.prompt_codec import build_messages, build_tools, parse_response
+from human_agent.adapters.storage.sqlite import SQLiteGraphStore, SQLiteMemoryStore
+from human_agent.contracts import (
+    ActionType, BrainDecision, DesktopSnapshot, EventKind, NeuralEvent, SignalLamp,
+)
+from human_agent.core.bus import NerveBus
 from human_agent.core.memory import HippocampalMemoryEngine
+from human_agent.core.supervisor import SupervisorBrain
 
 
 def _iso_hours_ago(hours: float) -> str:
@@ -220,6 +230,257 @@ class HCMEv2BenchmarkTest(unittest.TestCase):
             self.assertEqual(bundle_after.working_state.goal, "完成缓存与内存重构")
             self.assertNotIn(ep.episode_id, [item.episode_id for item in bundle_after.recent_episodes])
             store.close()
+
+
+class _ScriptedMemoryLLM:
+    provider_name = "scripted-test"
+    review_enabled = False
+
+    def __init__(self, handler) -> None:
+        self._handler = handler
+        self.snapshots: list[DesktopSnapshot] = []
+
+    async def decide(self, desktop: DesktopSnapshot) -> BrainDecision:
+        self.snapshots.append(desktop)
+        return self._handler(len(self.snapshots), desktop)
+
+
+class MemoryFetchIntegrationTest(unittest.IsolatedAsyncioTestCase):
+    def test_memory_fetch_tool_schema_and_codec_parsing(self) -> None:
+        base = DesktopSnapshot(
+            baseline_rules="规则",
+            task_board=[],
+            lit_neurons=[],
+            recent_turns=[],
+            current_input="展开刚才那个记忆指针的原文",
+            memory_fetch_available=False,
+        )
+        self.assertNotIn("memory_fetch", [t["function"]["name"] for t in build_tools(base)])
+
+        enabled = DesktopSnapshot(
+            baseline_rules="规则",
+            task_board=[],
+            lit_neurons=[],
+            recent_turns=[],
+            current_input="展开刚才那个记忆指针的原文",
+            memory_fetch_available=True,
+            memory_context={
+                "working_state": {
+                    "decisions": [{"text": "采用 SQLite", "episode_id": "ep_demo_123"}],
+                },
+            },
+        )
+        tool_names = [t["function"]["name"] for t in build_tools(enabled)]
+        self.assertIn("memory_fetch", tool_names)
+        messages = build_messages(enabled)
+        self.assertIn("memory_fetch", messages[0]["content"])
+
+        completion = ChatCompletion.model_validate({
+            "id": "cmp_1",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "test",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [{
+                        "id": "call_mf_1",
+                        "type": "function",
+                        "function": {
+                            "name": "memory_fetch",
+                            "arguments": json.dumps({"uri": "mem://ep/ep_demo_123"}),
+                        },
+                    }],
+                },
+            }],
+        })
+        decision = parse_response(completion.choices[0].message, enabled)
+        self.assertEqual(decision.action, ActionType.FETCH_MEMORY)
+        self.assertEqual(decision.memory_uri, "mem://ep/ep_demo_123")
+
+        bad_completion = ChatCompletion.model_validate({
+            "id": "cmp_2",
+            "object": "chat.completion",
+            "created": 1,
+            "model": "test",
+            "choices": [{
+                "index": 0,
+                "finish_reason": "tool_calls",
+                "message": {
+                    "role": "assistant",
+                    "content": None,
+                    "tool_calls": [
+                        {
+                            "id": "call_mf_1",
+                            "type": "function",
+                            "function": {"name": "memory_fetch", "arguments": json.dumps({"uri": "mem://ep/ep_demo_123"})},
+                        },
+                        {
+                            "id": "call_rc_1",
+                            "type": "function",
+                            "function": {"name": "recall_conversation", "arguments": "{}"},
+                        },
+                    ],
+                },
+            }],
+        })
+        with self.assertRaises(ValueError):
+            parse_response(bad_completion.choices[0].message, enabled)
+
+    async def test_supervisor_brain_memory_fetch_restores_compacted_episode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            graph = SQLiteGraphStore(root / "brain.db")
+            mem_store = SQLiteMemoryStore(root / "memory.db")
+            engine = HippocampalMemoryEngine(
+                store=mem_store, embedder=HybridEmbeddingProvider(), project_key="human-agent", zone_e_budget=400,
+            )
+            bus = NerveBus()
+            replies: list[str] = []
+
+            async def _on_reply(ev: NeuralEvent) -> None:
+                replies.append(str(ev.payload.get("text", "")))
+
+            bus.subscribe(EventKind.BRAIN_REPLY, _on_reply)
+
+            target_uri: list[str] = []
+
+            def _decide(call_idx: int, desktop: DesktopSnapshot) -> BrainDecision:
+                if call_idx == 1:
+                    return BrainDecision(ActionType.REPLY_NOW, "收到，已确认围绕 engine.py 修改。")
+                if call_idx == 2:
+                    self.assertTrue(desktop.memory_fetch_available)
+                    return BrainDecision(ActionType.FETCH_MEMORY, "", memory_uri=target_uri[0])
+                return BrainDecision(ActionType.REPLY_NOW, "已调取第1轮原文，确认路径为 human_agent/core/memory/engine.py。")
+
+            llm = _ScriptedMemoryLLM(_decide)
+            brain = SupervisorBrain(
+                bus=bus, store=graph, llm=llm, memory_engine=engine, project_key="human-agent",
+            )
+            bus.start()
+            try:
+                await bus.publish(NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "test", {
+                    "session_id": "s1",
+                    "request_id": "req_1",
+                    "text": "必须保持单机 SQLite 存储，决定修改 `human_agent/core/memory/engine.py` 实现分页。",
+                }))
+                await bus.drain_until_idle()
+                await asyncio.sleep(0.05)
+
+                ctx = brain.get_latest_memory_context("s1")
+                self.assertIsNotNone(ctx)
+                assert ctx is not None
+                scoped_topic = ctx["working_state"]["topic_id"]
+                decisions = ctx["working_state"]["decisions"]
+                self.assertTrue(decisions)
+                ep1_id = decisions[0]["episode_id"]
+                target_uri.append(f"mem://ep/{ep1_id}")
+
+                # Ingest enough turns into the same topic to force compaction of turn 1
+                for seq in range(2, 22):
+                    engine.ingest_episode(
+                        session_id="s1",
+                        topic_id=scoped_topic,
+                        project_key="human-agent",
+                        sequence=seq,
+                        user_text=f"第 {seq} 轮排查边界条件和事务隔离测试。",
+                        assistant_text=f"第 {seq} 轮验证完成并更新状态。" * 3,
+                    )
+
+                await bus.publish(NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "test", {
+                    "session_id": "s1",
+                    "request_id": "req_2",
+                    "text": "请复核第一轮定下的文件路径和存储约束原文。",
+                }))
+                await bus.drain_until_idle()
+
+                # Call 2 triggered FETCH_MEMORY; Call 3 received the lossless episode in recalled_notes
+                self.assertEqual(len(llm.snapshots), 3)
+                third_snap = llm.snapshots[2]
+                self.assertTrue(any("human_agent/core/memory/engine.py" in n.summary for n in third_snap.recalled_notes))
+                self.assertTrue(any("必须保持单机 SQLite 存储" in n.summary for n in third_snap.recalled_notes))
+                self.assertIn("human_agent/core/memory/engine.py", replies[-1])
+            finally:
+                await brain.stop()
+                await bus.stop()
+                mem_store.close()
+                graph.close()
+
+    async def test_supervisor_brain_memory_fetch_respects_excluded_episode(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            graph = SQLiteGraphStore(root / "brain.db")
+            mem_store = SQLiteMemoryStore(root / "memory.db")
+            engine = HippocampalMemoryEngine(
+                store=mem_store, embedder=HybridEmbeddingProvider(), project_key="human-agent",
+            )
+            bus = NerveBus()
+
+            ep = engine.ingest_episode(
+                session_id="s-other",
+                topic_id="t-other",
+                project_key="human-agent",
+                sequence=1,
+                user_text="机密内部测试口令是 ALPHA-999。",
+                assistant_text="已记录测试口令 ALPHA-999。",
+                created_at=_iso_hours_ago(2),
+            )
+            engine.ingest_episode(
+                session_id="s-other-2",
+                topic_id="t-other-2",
+                project_key="human-agent",
+                sequence=1,
+                user_text="公开的测试口令配置流程说明。",
+                assistant_text="测试口令配置流程需要经过评审。",
+                created_at=_iso_hours_ago(1),
+            )
+
+            def _decide(call_idx: int, desktop: DesktopSnapshot) -> BrainDecision:
+                if call_idx == 1:
+                    return BrainDecision(ActionType.REPLY_NOW, "好的，了解。")
+                if call_idx == 2:
+                    return BrainDecision(ActionType.FETCH_MEMORY, "", memory_uri=f"mem://ep/{ep.episode_id}")
+                return BrainDecision(ActionType.REPLY_NOW, "未找到可用记录。")
+
+            llm = _ScriptedMemoryLLM(_decide)
+            brain = SupervisorBrain(
+                bus=bus, store=graph, llm=llm, memory_engine=engine, project_key="human-agent",
+            )
+            bus.start()
+            try:
+                await bus.publish(NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "test", {
+                    "session_id": "s-cur",
+                    "request_id": "req_init",
+                    "text": "开始讨论测试口令配置。",
+                }))
+                await bus.drain_until_idle()
+                await asyncio.sleep(0.05)
+
+                ctx = brain.get_latest_memory_context("s-cur")
+                assert ctx is not None
+                scoped_topic = ctx["working_state"]["topic_id"]
+                engine.exclude_episode(scoped_topic, ep.episode_id)
+
+                await bus.publish(NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "test", {
+                    "session_id": "s-cur",
+                    "request_id": "req_fetch",
+                    "text": "把刚才那条口令记忆调出来看看。",
+                }))
+                await bus.drain_until_idle()
+
+                self.assertEqual(len(llm.snapshots), 3)
+                third_snap = llm.snapshots[2]
+                self.assertFalse(third_snap.memory_fetch_available)
+                self.assertIn("未找到记忆指针", third_snap.recall_notice)
+                self.assertFalse(any("ALPHA-999" in n.summary for n in third_snap.recalled_notes))
+            finally:
+                await brain.stop()
+                await bus.stop()
+                mem_store.close()
+                graph.close()
 
 
 if __name__ == "__main__":

@@ -245,6 +245,20 @@ _SESSION_GRANTABLE_RULES = frozenset({
 })
 
 
+def _has_memory_pointers(memory_context: dict[str, Any] | None) -> bool:
+    if not isinstance(memory_context, dict):
+        return False
+    ws = memory_context.get("working_state") or {}
+    if any(isinstance(d, dict) and str(d.get("episode_id", "")).strip() for d in ws.get("decisions") or ()):
+        return True
+    if any(
+        isinstance(m, dict) and any(str(eid).strip() for eid in m.get("episode_ids") or ())
+        for m in ws.get("compacted_milestones") or ()
+    ):
+        return True
+    return any(isinstance(ep, dict) and str(ep.get("episode_id", "")).strip() for ep in memory_context.get("recent_episodes") or ())
+
+
 def _approval_metadata(matched_rule: str, reason: str, instruction: str) -> dict[str, Any]:
     if matched_rule == "merge_worktree_changes" or "合并到工单的目标分支" in reason:
         kind = "merge"
@@ -1083,6 +1097,52 @@ class SupervisorBrain:
         ))
         return builder.refresh_topic(desktop), "pin_note", "已回查到记录，相关摘录在挂载的背景上下文中。"
 
+    async def _fetch_memory_episode(
+        self, builder: DesktopBuilder, desktop: DesktopSnapshot, uri: str, session_id: str | None,
+    ) -> tuple[DesktopSnapshot, str, str]:
+        if self._memory_engine is None:
+            return desktop, "unavailable", "记忆引擎未启用，暂时无法读取记忆指针。"
+        clean_id = uri.removeprefix("mem://ep/").strip()
+        if not clean_id:
+            return desktop, "miss", f"未找到记忆指针 {uri} 对应的可用原始记录，请勿编造细节。"
+        ws = (desktop.memory_context or {}).get("working_state") or {}
+        excluded = {str(item).removeprefix("mem://ep/").strip() for item in ws.get("excluded_episode_ids") or ()}
+        sid = session_id or "default"
+        scoped_topic = (self._latest_memory_meta.get(sid) or (f"{sid}::{desktop.topic_id or sid}", ""))[0]
+        try:
+            if clean_id in excluded or await asyncio.to_thread(
+                self._memory_engine.is_episode_excluded, scoped_topic, clean_id,
+            ):
+                return desktop, "miss", f"未找到记忆指针 {uri} 对应的可用原始记录，请勿编造细节。"
+            ep = await asyncio.to_thread(self._memory_engine.fetch_episode, uri)
+            if ep is None or ep.episode_id in excluded or await asyncio.to_thread(
+                self._memory_engine.is_episode_excluded, ep.topic_id, ep.episode_id,
+            ):
+                return desktop, "miss", f"未找到记忆指针 {uri} 对应的可用原始记录，请勿编造细节。"
+        except Exception:
+            logger.exception("Failed to fetch HCME episode %s for session %s", uri, session_id)
+            return desktop, "unavailable", "记忆指针暂时无法读取。"
+
+        parts = [f"记录时间 {ep.created_at}"]
+        if ep.user_text.strip():
+            parts.append(f"用户：{ep.user_text.strip()}")
+        if ep.assistant_text.strip():
+            parts.append(f"助手：{ep.assistant_text.strip()}")
+        if ep.artifact_paths:
+            parts.append("关联产物：" + "、".join(ep.artifact_paths))
+        formatted = "\n".join(parts)[:2400]
+        builder.pin_recalled_note(
+            RecalledContextItem(
+                None,
+                f"记忆原文[{ep.episode_id[:12]}]",
+                formatted,
+                source_session_id=ep.session_id,
+                artifact_paths=list(ep.artifact_paths),
+            ),
+            max_chars=2400,
+        )
+        return builder.refresh_topic(desktop), "memory_fetch", f"已按指针 {uri} 调取原始记录，请据此直接答复。"
+
     async def _decide_with_recall(
         self, builder: DesktopBuilder, desktop: DesktopSnapshot, session_id: str | None, scope: dict[str, str],
     ) -> tuple[BrainDecision, DesktopSnapshot, bool]:
@@ -1091,19 +1151,47 @@ class SupervisorBrain:
         seen: set[tuple[str | None, str | None, str, str]] = set()
         missing_context = False
         outcome = ""
-        while decision.action == ActionType.RECALL_CONVERSATION and desktop.recall_available:
-            if outcome == "recent_hint":
-                desktop = builder.refresh_topic(desktop)
-            request = decision.recall_request or RecallRequest()
-            key = (request.topic_id, request.session_id, request.scope, (request.query or "").strip().casefold())
-            if key in seen:
-                outcome, notice = "duplicate", "同一项历史已查过。"
+        while (
+            (decision.action == ActionType.RECALL_CONVERSATION and desktop.recall_available)
+            or (decision.action == ActionType.FETCH_MEMORY and desktop.memory_fetch_available)
+        ):
+            if decision.action == ActionType.FETCH_MEMORY:
+                uri = (decision.memory_uri or "").strip()
+                key = ("memory_fetch", None, "memory", uri.casefold())
+                if key in seen:
+                    outcome, notice = "duplicate", "同一条记忆指针已查过。"
+                    can_fetch = False
+                else:
+                    seen.add(key)
+                    desktop, outcome, notice = await self._fetch_memory_episode(builder, desktop, uri, session_id)
+                    missing_context = outcome in {"miss", "unavailable"}
+                    can_fetch = outcome == "memory_fetch" and len(seen) < MAX_RECALL_STEPS
+                can_recall = desktop.recall_available and len(seen) < MAX_RECALL_STEPS
+                desktop = replace(
+                    desktop,
+                    recall_available=can_recall,
+                    memory_fetch_available=can_fetch,
+                    recall_notice=notice,
+                )
             else:
-                seen.add(key)
-                desktop, outcome, notice = await self._recall_context(builder, desktop, request, session_id)
-                missing_context = outcome in {"miss", "unavailable", "recent_hint"}
-            can_recall = outcome in {"switch_topic", "pin_note", "recent_hint"} and len(seen) < MAX_RECALL_STEPS
-            desktop = replace(desktop, recall_available=can_recall, recall_notice=notice)
+                if outcome == "recent_hint":
+                    desktop = builder.refresh_topic(desktop)
+                request = decision.recall_request or RecallRequest()
+                key = (request.topic_id, request.session_id, request.scope, (request.query or "").strip().casefold())
+                if key in seen:
+                    outcome, notice = "duplicate", "同一项历史已查过。"
+                else:
+                    seen.add(key)
+                    desktop, outcome, notice = await self._recall_context(builder, desktop, request, session_id)
+                    missing_context = outcome in {"miss", "unavailable", "recent_hint"}
+                can_recall = outcome in {"switch_topic", "pin_note", "recent_hint"} and len(seen) < MAX_RECALL_STEPS
+                can_fetch = desktop.memory_fetch_available and len(seen) < MAX_RECALL_STEPS
+                desktop = replace(
+                    desktop,
+                    recall_available=can_recall,
+                    memory_fetch_available=can_fetch,
+                    recall_notice=notice,
+                )
             self._emit_desktop(desktop, scope, outcome)
             decision = await self._llm.decide(desktop)
         changes_habits = bool(decision.learned_habit or decision.forgotten_habit_id)
@@ -1112,7 +1200,7 @@ class SupervisorBrain:
             and decision.target_organ == "organ_search_eyes" and not changes_habits and not decision.verify_command
             and _EXPLICIT_LOOKUP.match(desktop.current_input) and not _AFTER_LOOKUP_ACTION.search(desktop.current_input)
         )
-        if decision.action == ActionType.RECALL_CONVERSATION or (missing_context and (
+        if decision.action in {ActionType.RECALL_CONVERSATION, ActionType.FETCH_MEMORY} or (missing_context and (
             (decision.action != ActionType.REPLY_NOW and not read_only_search) or changes_habits
         )):
             decision = BrainDecision(ActionType.REPLY_NOW, "你指的是哪项内容？给我一个标题或关键词，我可以接着查。")
@@ -1217,6 +1305,7 @@ class SupervisorBrain:
                 desktop = replace(
                     desktop,
                     memory_context=mc,
+                    memory_fetch_available=_has_memory_pointers(mc),
                     recent_turns=bundle.hot_turns if len(bundle.hot_turns) >= len(desktop.recent_turns) else desktop.recent_turns,
                 )
             except Exception:

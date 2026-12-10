@@ -158,14 +158,20 @@ class DesktopBuilder:
             self._recalled_notes.pop(evicted, None)
         return history
 
-    def pin_recalled_note(self, item: RecalledContextItem, *, topic_id: str | None = None) -> None:
+    def pin_recalled_note(
+        self,
+        item: RecalledContextItem,
+        *,
+        topic_id: str | None = None,
+        max_chars: int = _MAX_RECALLED_CHARS,
+    ) -> None:
         key = self._topic if topic_id is None else topic_id
         if not key or (key != self._topic and key not in self._topics):
             return
         self._touch_topic(key)
         notes = self._recalled_notes.setdefault(key, deque(maxlen=_MAX_RECALLED_NOTES))
         item = replace(
-            item, label=_one_line(item.label, 32), summary=item.summary[:_MAX_RECALLED_CHARS],
+            item, label=_one_line(item.label, 32), summary=item.summary[:max(1, max_chars)],
             artifact_paths=list(dict.fromkeys(item.artifact_paths))[:_MAX_RECALLED_ARTIFACTS],
         )
         for previous in notes:

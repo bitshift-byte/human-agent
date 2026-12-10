@@ -18,6 +18,7 @@ from .peer_models import PEER_CAPABILITY_LABELS, PeerCandidate
 class ActionType(str, Enum):
     REPLY_NOW = "reply_now"
     RECALL_CONVERSATION = "recall_conversation"
+    FETCH_MEMORY = "fetch_memory"
     DISPATCH_ORGAN = "dispatch_organ"
     DISPATCH_PLAN = "dispatch_plan"
     ASK_PEER = "ask_peer"
@@ -140,6 +141,7 @@ class DesktopSnapshot:
     specialist_gap: bool = False
     allow_auto_cli: bool = False
     memory_context: dict[str, Any] | None = None
+    memory_fetch_available: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -165,6 +167,7 @@ class DesktopSnapshot:
             "recall_notice": self.recall_notice,
             "specialist_gap": self.specialist_gap,
             **({"memory_context": self.memory_context} if self.memory_context is not None else {}),
+            **({"memory_fetch_available": True} if self.memory_fetch_available else {}),
         }
 
 
@@ -199,6 +202,7 @@ class BrainDecision:
     spawn_specialist: SpecialistProposal | None = None
     create_specialist: SpecialistProposal | None = None
     spawn_rejected: bool = False
+    memory_uri: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -219,6 +223,7 @@ class BrainDecision:
             "applied_habit_ids": list(self.applied_habit_ids),
             "spawn_specialist": self.spawn_specialist is not None,
             "create_specialist": self.create_specialist is not None,
+            **({"memory_uri": self.memory_uri} if self.memory_uri is not None else {}),
         }
 
 
