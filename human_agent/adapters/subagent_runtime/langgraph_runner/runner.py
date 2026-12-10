@@ -21,13 +21,14 @@ from langchain_core.tools import ToolException, tool
 from langchain_openai import ChatOpenAI
 
 from human_agent.adapters.mcp import build_mcp_tools
+from human_agent.adapters.skills import build_skill_tools
 from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools
 from human_agent.adapters.subagent_runtime.command_sandbox import command_refusal
 from human_agent.contracts import (
     SubAgentRunOutput, TaskContextPack, TaskTextFilter, display_command_summary, display_tool_path, visible_task_text,
 )
 
-from human_agent.ports import CommandSandboxPort, MCPRegistryPort
+from human_agent.ports import CommandSandboxPort, MCPRegistryPort, SkillRegistryPort
 
 from .evidence import command_outcome, resolve_expected_result
 from .targets import (
@@ -50,6 +51,9 @@ TOOL_LABELS = {
     "post_collab_note": "发布协作备忘",
     "mcp_search_tools": "搜索外部工具",
     "mcp_call_tool": "调用外部工具",
+    "skill_search": "搜索外部技能",
+    "skill_load": "加载技能手册",
+    "skill_read_reference": "读取技能参考",
 }
 TOOL_KINDS = {
     "list_workspace_dir": "search",
@@ -66,6 +70,9 @@ TOOL_KINDS = {
     "post_collab_note": "status",
     "mcp_search_tools": "search",
     "mcp_call_tool": "action",
+    "skill_search": "search",
+    "skill_load": "read",
+    "skill_read_reference": "read",
 }
 _READ_ONLY = re.compile(
     r"(?:只读|只(?:能)?读取|不(?:要|允许)?(?:更改|改动|修改|改|写入|创建)(?:任何)?(?:项目)?文件)|"
@@ -256,6 +263,7 @@ class LangGraphSubAgentRuntime:
         artifacts_dir: Path | None = None,
         command_sandbox: CommandSandboxPort | None = None,
         mcp_registry: MCPRegistryPort | None = None,
+        skill_registry: SkillRegistryPort | None = None,
     ) -> None:
         self._workspace = workspace_dir
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
@@ -271,6 +279,7 @@ class LangGraphSubAgentRuntime:
         self._write_roots = write_roots
         self._command_sandbox = command_sandbox
         self._mcp_registry = mcp_registry
+        self._skill_registry = skill_registry
         self._logs_dir = logs_dir if logs_dir is not None else workspace_dir / "data" / "logs"
         self._logical_log_prefix = logical_log_prefix
         self._artifacts_dir = artifacts_dir
@@ -355,6 +364,13 @@ class LangGraphSubAgentRuntime:
         )
         if enabled_mcp_configs and self._mcp_registry is not None:
             tools.extend(build_mcp_tools(self._mcp_registry))
+        discovered_skills = (
+            self._skill_registry.list_skills()
+            if (not peer_review and self._skill_registry is not None)
+            else []
+        )
+        if discovered_skills and self._skill_registry is not None:
+            tools.extend(build_skill_tools(self._skill_registry))
 
         @wrap_tool_call
         async def require_action_approval(request, handler):
@@ -469,6 +485,13 @@ class LangGraphSubAgentRuntime:
             static_system_prompt += (
                 f"\n已挂载外部 MCP 工具服务：{mcp_summary}。"
                 "需要外部能力时先调用 mcp_search_tools 发现工具名与参数，再通过 mcp_call_tool 调用。"
+            )
+        if discovered_skills:
+            skill_lines = "\n".join(
+                f"- {sk.skill_id}: {sk.description[:80]}" for sk in discovered_skills[:12]
+            )
+            static_system_prompt += (
+                "\n可用外部技能目录（按需调用 skill_load 读取完整手册，勿提前猜测步骤）：\n" + skill_lines
             )
 
         if allowed_tools is not None:
