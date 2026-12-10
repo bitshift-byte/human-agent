@@ -44,6 +44,7 @@ TOOL_LABELS = {
     "apply_patch": "应用补丁",
     "write_workspace_file": "写入文件",
     "fetch_webpage_text": "读取网页",
+    "web_search": "联网搜索",
     "run_workspace_command": "执行命令",
     "confirm_task_source": "核对原文",
     "request_missing_input": "等待补充信息",
@@ -345,6 +346,7 @@ class LangGraphSubAgentRuntime:
             workspace, toolset_kind, can_write=(lambda: progress.has_source) if source_needed else None,
             allowed_web_urls=allowed_urls, protected_paths=protected, write_roots=write_roots,
             command_sandbox=self._command_sandbox, artifacts_dir=artifacts_dir,
+            enable_web_search=os.environ.get("HUMAN_AGENT_ENABLE_WEB_SEARCH", "1") != "0",
         )
         hidden_tools = set()
         if not writable or force_read_only:
@@ -586,7 +588,7 @@ class LangGraphSubAgentRuntime:
             }
             if (
                 toolset_kind in {"research", "peer"}
-                and not successful_tools & {"read_file_slice", "fetch_webpage_text"}
+                and not successful_tools & {"read_file_slice", "fetch_webpage_text", "web_search"}
                 and any(isinstance(m, ToolMessage) and m.name == "read_file_slice" and m.status == "error"
                         for m in messages)
             ):

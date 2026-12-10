@@ -21,7 +21,8 @@ from ..command_sandbox import (
     CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, command_refusal, execute_workspace_command,
 )
 from .structured_edits import PatchHunk, apply_text_patch, file_outline, read_text
-from .web_reader import explicit_web_urls, read_public_webpage
+from .web_reader import _parse_url, explicit_web_urls, read_public_webpage
+from .web_search import search_public_web
 
 _PACKAGED_BIN = Path(__file__).resolve().parents[3] / "bin"
 _FILE_TYPES = {
@@ -109,11 +110,12 @@ def build_workspace_tools(
     write_roots: Collection[Path] | None = None,
     command_sandbox: CommandSandboxPort | None = None,
     artifacts_dir: Path | None = None,
+    enable_web_search: bool = True,
 ) -> list[Any]:
     """Bind tools to a workspace and the current ticket's capability checks."""
     workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots)
     artifacts = WorkspaceFiles(artifacts_dir) if artifacts_dir is not None else None
-    web_urls = explicit_web_urls(allowed_web_urls)
+    web_urls = set(explicit_web_urls(allowed_web_urls))
     edit_lock = Lock()
 
     def location(value: str) -> tuple[WorkspaceFiles, Path]:
@@ -229,8 +231,22 @@ def build_workspace_tools(
 
     @tool
     def fetch_webpage_text(url: str) -> str:
-        """读取用户在工单里明确提供的公开 HTTP(S) 网页正文。"""
+        """读取用户在工单里明确提供或由 web_search 返回的公开 HTTP(S) 网页正文。"""
         return read_public_webpage(url, web_urls)
+
+    @tool
+    def web_search(query: str, max_results: int = 5) -> str:
+        """在公开互联网检索资料，返回标题、链接与摘要，并允许随后用 fetch_webpage_text 精读结果页面。"""
+        results = search_public_web(query, max_results=max_results)
+        lines: list[str] = []
+        for idx, item in enumerate(results, 1):
+            try:
+                web_urls.add(_parse_url(item.url))
+            except ToolException:
+                continue
+            snippet = f"\n   摘要: {item.snippet}" if item.snippet else ""
+            lines.append(f"{idx}. {item.title}\n   URL: {item.url}{snippet}")
+        return "\n".join(lines)[:3500]
 
     @tool(response_format="content_and_artifact")
     def run_workspace_command(command: str) -> tuple[str, CommandArtifact]:
@@ -248,10 +264,13 @@ def build_workspace_tools(
         return execute_workspace_command(workspace, command)
 
     read_tools = [list_workspace_dir, rg_search, read_file_slice, view_file_outline]
-    for workspace_tool in [*read_tools, write_workspace_file, apply_patch, fetch_webpage_text]:
+    for workspace_tool in [*read_tools, write_workspace_file, apply_patch, fetch_webpage_text, web_search]:
         workspace_tool.handle_tool_error = True
     if toolset_kind == "peer":
         return [list_workspace_dir, rg_search, read_file_slice]
     if toolset_kind == "engineering":
         return [*read_tools, write_workspace_file, apply_patch, run_workspace_command]
-    return [*read_tools, write_workspace_file, fetch_webpage_text]
+    research_tools = [*read_tools, write_workspace_file, fetch_webpage_text]
+    if enable_web_search:
+        research_tools.append(web_search)
+    return research_tools
