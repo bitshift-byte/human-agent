@@ -183,3 +183,16 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 - 自动试用专员首次经追派交付后记录 `+0.04`。服务重启后，以同一专员执行另一项独立写工单，一次通过隔离验收并获批准后记录 `+0.08`。SQLite 读回两条成功回执，专员和概念突触均为 `ACTIVE`，权重 `0.74`。
 - 第一阶段运行 294 项，跳过 8 项。第二阶段运行 303 项，跳过 8 项。最终命令运行 311 项，303 项通过，8 项按平台或 Docker 配置跳过。另启用真实 Docker 重跑，306 项通过，5 项按平台跳过。AST 架构门禁及前端构建通过。
 - 实测使用 LangGraph 内置执行器和 macOS 原生隔离，外部 CLI 绑定覆盖配置与既有执行器自动化用例。夜间自动提议属于规格中的可选能力，实际自动生成入口是当前任务的专员能力缺口。
+
+## 2026-12-10 阶段 0 收口：HCME `memory_fetch` 闭环、`supervisor/` 拆分与 Eval Harness
+
+### 入口与责任边界
+
+- **HCME v2 指针回查闭环**：`contracts/decision_models.py` 新增 `ActionType.FETCH_MEMORY`、`DesktopSnapshot.memory_fetch_available` 与 `BrainDecision.memory_uri`；`adapters/llm/openai_compat/prompt_codec.py` 新增 `MemoryFetchArgs` 与 `memory_fetch` 原生工具编解码；`HippocampalMemoryEngine.is_episode_excluded` 与 `SupervisorBrain` 的 `recall_helpers.fetch_memory_episode` 在调取 `mem://ep/<id>` 原始情景时强制校验用户排除名单（`excluded_episode_ids`），已屏蔽情景返回未找到并关闭后续拉取，未屏蔽情景以 `max_chars=2400` 挂载至 `recalled_notes` 供总管无损复核。
+- **`core/supervisor/` 模块拆分**：将 `brain_loop.py` 中的回查/上下文包/指针展开逻辑拆入 `human_agent/core/supervisor/recall_helpers.py`，将审批载荷构造与任务取消收敛拆入 `human_agent/core/supervisor/approval_helpers.py`；两模块通过同包相对导入协作，保持 `SupervisorBrain` 公开接口与 `human_agent.core.supervisor.brain_loop` 日志命名不变，满足 AST 零耦合门禁。
+- **回归评测门禁**：`scripts/eval_harness.py` 提供 15 题离线确定性评测（覆盖 HCME 压缩/指针展开/排除、72h 与双时态 PPR、脊髓拦截/会话白名单/取消、工具编解码与缺材防护、动态专员边界与旧库迁移）及 `--mode live` 真实模型端到端用例，支持 `--baseline` 回归比对并在 `pass_rate` 下降或任一原通过用例失败时返回非零退出码；报告默认写入 `data/logs/eval/latest.json`。
+
+### 验证方式与实测证据
+
+- 离线评测：`env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline`（15/15 通过，HCME 上下文装配耗时 `< 80ms`）；回归测试：`tests/test_eval_harness.py` 与 `tests/test_hcme_memory_engine.py`。
+- 全量单元测试：`env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v` 与前端 `cd web && npx tsc --noEmit && npm run build`。
