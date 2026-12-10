@@ -6,6 +6,7 @@ from .dynamic_organ_store import DynamicOrganStore
 from .embedder import EmbeddingProvider
 from .graph_store import GraphStore
 from .llm_client import LLMClient, OrganResultReviewer, TopicRouter
+from .mcp_client import MCPConfigStore, MCPRegistryPort
 from .memory_store import MemoryEngineStore
 from .organ_plugin import OrganPlugin
 from .organ_records import OrganRecordStore
@@ -15,6 +16,7 @@ from .peer_transport import (
 )
 from .proprioception import ProprioceptionStore
 from .runtime_settings import CredentialStore, CredentialStoreError, RuntimeSettingsPort
+from .skill_registry import SkillRegistryPort
 from .spinal_policy import SpinalPolicy
 from .subagent_runtime import CliTicketRuntime, SubAgentRuntime, TicketRuntime
 from .worktree import WorktreeError, WorktreeManagerPort
@@ -32,6 +34,8 @@ __all__ = [
     "DynamicOrganStore",
     "OrganResultReviewer",
     "LLMClient",
+    "MCPConfigStore",
+    "MCPRegistryPort",
     "MemoryEngineStore",
     "OrganPlugin",
     "OrganRecordStore",
@@ -43,6 +47,7 @@ __all__ = [
     "ProgressCallback",
     "RequestHandler",
     "ProprioceptionStore",
+    "SkillRegistryPort",
     "SpinalPolicy",
     "SubAgentRuntime",
     "TicketRuntime",

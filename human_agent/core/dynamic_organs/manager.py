@@ -21,10 +21,13 @@ Profile = OrganCapabilityProfile
 Status = OrganLifecycleStatus
 _READ = frozenset({"list_workspace_dir", "rg_search", "read_file_slice", "view_file_outline"})
 _AUXILIARY = frozenset({"request_missing_input", "confirm_task_source"})
+_ECOSYSTEM_TOOLS = frozenset({
+    "mcp_search_tools", "mcp_call_tool", "skill_search", "skill_load", "skill_read_reference",
+})
 PROFILE_TOOLS = {
-    Profile.RESEARCH_READONLY: _READ | _AUXILIARY | {"fetch_webpage_text"},
-    Profile.WORKSPACE_INSPECT: _READ | _AUXILIARY,
-    Profile.ENGINEERING_SANDBOX: _READ | _AUXILIARY | {
+    Profile.RESEARCH_READONLY: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS | {"fetch_webpage_text", "web_search"},
+    Profile.WORKSPACE_INSPECT: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS,
+    Profile.ENGINEERING_SANDBOX: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS | {
         "apply_patch", "write_workspace_file", "run_workspace_command",
     },
     Profile.CLI_DELEGATE: frozenset(),

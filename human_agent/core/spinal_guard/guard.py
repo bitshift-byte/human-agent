@@ -25,6 +25,8 @@ class SpinalGuard:
             )
         elif rule == "spawn_dynamic_organ":
             verdict = SafetyVerdict(False, "批准后将创建试用专员并派发当前工单。", rule)
+        elif rule == "mcp_external_action":
+            verdict = SafetyVerdict(False, "批准后会调用已配置的外部 MCP 工具执行操作。", rule)
         elif verdict.allowed and ticket.peer_capability is not None:
             verdict = SafetyVerdict(False, "批准后会把下方工单发送给共享空间里的同伴。", "peer_consultation")
         if not verdict.allowed:

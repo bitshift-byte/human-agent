@@ -46,6 +46,8 @@ def approval_metadata(matched_rule: str, reason: str, instruction: str) -> dict[
         kind = "git_baseline"
     elif matched_rule == "peer_consultation" or "共享空间里的同伴" in reason:
         kind = "peer"
+    elif matched_rule == "mcp_external_action":
+        kind = "mcp"
     elif matched_rule in SESSION_GRANTABLE_RULES or "命令" in reason or "shell" in matched_rule:
         kind = "command"
     else:

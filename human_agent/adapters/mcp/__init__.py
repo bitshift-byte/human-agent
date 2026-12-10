@@ -1,0 +1,7 @@
+"""MCP client adapter: JSON config persistence, stdio/HTTP transport, and progressive tools."""
+
+from .client import MCPClientManager
+from .store import JSONMCPConfigStore
+from .tools import build_mcp_tools
+
+__all__ = ["JSONMCPConfigStore", "MCPClientManager", "build_mcp_tools"]

@@ -45,6 +45,7 @@ from .graph_models import (
     utc_now_iso,
 )
 from .habit_intent import explicit_habit_rule, is_forget_request, is_remember_request
+from .mcp_models import MCPServerConfig, MCPServerStatus, MCPToolDescriptor, MCPTransportKind
 from .memory_models import (
     BiTemporalEdge,
     ContextTokenBudget,
@@ -65,6 +66,7 @@ from .peer_models import (
     PEER_CAPABILITIES, PEER_CAPABILITY_LABELS, PEER_EDGE_ID_PREFIX, PeerCandidate, PeerCapability,
     PeerObservation, PeerProfile, PeerReply, PeerRequest,
 )
+from .skill_models import AgentSkillDocument, AgentSkillMetadata
 from .task_display import (
     LEGACY_PLAN_FEEDBACK_LIMIT, TaskTextFilter, compact_task_feedback, display_command_summary, display_tool_path,
     plan_completion_feedback, restore_legacy_plan_feedback, visible_task_text,
@@ -78,6 +80,8 @@ __all__ = [
     "ActivatedNode",
     "ActivationTrace",
     "ActiveTaskItem",
+    "AgentSkillDocument",
+    "AgentSkillMetadata",
     "BiTemporalEdge",
     "BoardNoteRecord",
     "BrainDecision",
@@ -110,6 +114,10 @@ __all__ = [
     "LimbPlan",
     "LimbStatusRecord",
     "LimbStepSpec",
+    "MCPServerConfig",
+    "MCPServerStatus",
+    "MCPToolDescriptor",
+    "MCPTransportKind",
     "MemoryContextBundle",
     "MemoryEpisode",
     "MemoryNode",

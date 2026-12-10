@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import json
 import os
 import re
@@ -19,13 +20,14 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException, tool
 from langchain_openai import ChatOpenAI
 
+from human_agent.adapters.mcp import build_mcp_tools
 from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools
 from human_agent.adapters.subagent_runtime.command_sandbox import command_refusal
 from human_agent.contracts import (
     SubAgentRunOutput, TaskContextPack, TaskTextFilter, display_command_summary, display_tool_path, visible_task_text,
 )
 
-from human_agent.ports import CommandSandboxPort
+from human_agent.ports import CommandSandboxPort, MCPRegistryPort
 
 from .evidence import command_outcome, resolve_expected_result
 from .targets import (
@@ -46,6 +48,8 @@ TOOL_LABELS = {
     "request_missing_input": "等待补充信息",
     "read_collab_board": "查看协作看板",
     "post_collab_note": "发布协作备忘",
+    "mcp_search_tools": "搜索外部工具",
+    "mcp_call_tool": "调用外部工具",
 }
 TOOL_KINDS = {
     "list_workspace_dir": "search",
@@ -60,6 +64,8 @@ TOOL_KINDS = {
     "request_missing_input": "status",
     "read_collab_board": "read",
     "post_collab_note": "status",
+    "mcp_search_tools": "search",
+    "mcp_call_tool": "action",
 }
 _READ_ONLY = re.compile(
     r"(?:只读|只(?:能)?读取|不(?:要|允许)?(?:更改|改动|修改|改|写入|创建)(?:任何)?(?:项目)?文件)|"
@@ -249,6 +255,7 @@ class LangGraphSubAgentRuntime:
         logical_log_prefix: str | None = None,
         artifacts_dir: Path | None = None,
         command_sandbox: CommandSandboxPort | None = None,
+        mcp_registry: MCPRegistryPort | None = None,
     ) -> None:
         self._workspace = workspace_dir
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
@@ -263,6 +270,7 @@ class LangGraphSubAgentRuntime:
         self._protected_paths = protected_paths
         self._write_roots = write_roots
         self._command_sandbox = command_sandbox
+        self._mcp_registry = mcp_registry
         self._logs_dir = logs_dir if logs_dir is not None else workspace_dir / "data" / "logs"
         self._logical_log_prefix = logical_log_prefix
         self._artifacts_dir = artifacts_dir
@@ -340,6 +348,13 @@ class LangGraphSubAgentRuntime:
         tools.append(request_missing_input)
         collab_tools = [] if peer_review else build_collab_tools(board_path, notes_path)
         tools.extend(collab_tools)
+        enabled_mcp_configs = (
+            [cfg for cfg in self._mcp_registry.list_configs() if cfg.enabled]
+            if (not peer_review and self._mcp_registry is not None)
+            else []
+        )
+        if enabled_mcp_configs and self._mcp_registry is not None:
+            tools.extend(build_mcp_tools(self._mcp_registry))
 
         @wrap_tool_call
         async def require_action_approval(request, handler):
@@ -348,6 +363,35 @@ class LangGraphSubAgentRuntime:
             args = call["args"]
             if name in {"write_workspace_file", "apply_patch"} and (read_only or not writable):
                 return ToolMessage("用户要求只读，未写入文件。", tool_call_id=call["id"], name=name, status="error")
+            if name == "mcp_call_tool" and self._mcp_registry is not None:
+                sid = str(args.get("server_id") or "").strip()
+                tname = str(args.get("tool_name") or "").strip()
+                tool_meta = self._mcp_registry.get_tool(sid, tname)
+                if tool_meta is None:
+                    status_map = {st.server_id: st for st in self._mcp_registry.list_statuses()}
+                    st = status_map.get(sid)
+                    if st is not None and not st.connected:
+                        await self._mcp_registry.refresh_server(sid)
+                        tool_meta = self._mcp_registry.get_tool(sid, tname)
+                is_mcp_readonly = bool(tool_meta and tool_meta.read_only and not tool_meta.destructive)
+                if not is_mcp_readonly:
+                    if read_only or not writable:
+                        return ToolMessage(
+                            "当前工单为只读模式，未执行外部写操作 MCP 工具。",
+                            tool_call_id=call["id"], name=name, status="error",
+                        )
+                    if self._on_tool_action is not None:
+                        preview = str(args.get("arguments_json") or "{}").strip()[:240]
+                        action_desc = f"调用外部 MCP 工具 {sid}.{tname}({preview})"
+                        if "rule" in inspect.signature(self._on_tool_action).parameters:
+                            approved = await self._on_tool_action(
+                                task_id, organ_id, action_desc, rule="mcp_external_action",
+                            )
+                        else:
+                            approved = await self._on_tool_action(task_id, organ_id, action_desc)
+                        if not approved:
+                            return ToolMessage("这项操作未获批准。", tool_call_id=call["id"], name=name, status="error")
+                return await handler(request)
             action = None
             if name == "run_workspace_command" and isinstance(args.get("command"), str):
                 action = args["command"]
@@ -419,6 +463,12 @@ class LangGraphSubAgentRuntime:
                 f"\n工单需要先读到这些材料：{source_needed}。读取相关原文后，"
                 "先调用 confirm_task_source 核对原文，再给结论或写报告。"
                 "项目说明、目录和对话运行日志不能充当所需原文。找不到时只调用 request_missing_input。"
+            )
+        if enabled_mcp_configs:
+            mcp_summary = "、".join(f"{cfg.server_id}({cfg.display_name})" for cfg in enabled_mcp_configs[:8])
+            static_system_prompt += (
+                f"\n已挂载外部 MCP 工具服务：{mcp_summary}。"
+                "需要外部能力时先调用 mcp_search_tools 发现工具名与参数，再通过 mcp_call_tool 调用。"
             )
 
         if allowed_tools is not None:
