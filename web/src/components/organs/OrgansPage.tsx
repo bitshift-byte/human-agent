@@ -4,7 +4,10 @@ import { Badge, Button } from "@/components/ui/primitives";
 import { fetchJson, useNeuralStore } from "@/store/useNeuralStore";
 import type { ManagedOrgan } from "@/types/neural";
 import { OrganEditor, PROFILE_LABELS } from "./OrganEditor";
+import { ImGatewayPanel } from "./ImGatewayPanel";
 import { McpServersPanel } from "./McpServersPanel";
+import { MemoryMarkdownPanel } from "./MemoryMarkdownPanel";
+import { SchedulesPanel } from "./SchedulesPanel";
 import { SkillsPanel } from "./SkillsPanel";
 
 const GROUPS = [
@@ -88,7 +91,7 @@ function OrganCard({
 }
 
 export function OrgansPage() {
-  const [tab, setTab] = useState<"organs" | "skills" | "mcp">("organs");
+  const [tab, setTab] = useState<"organs" | "skills" | "mcp" | "schedules" | "memory" | "im">("organs");
   const [organs, setOrgans] = useState<ManagedOrgan[]>([]);
   const [editor, setEditor] = useState<ManagedOrgan | null | undefined>(undefined);
   const [pending, setPending] = useState<Set<string>>(new Set());
@@ -147,6 +150,9 @@ export function OrgansPage() {
                 { key: "organs", label: "专员列表" },
                 { key: "skills", label: "外部技能 (SKILL.md)" },
                 { key: "mcp", label: "MCP 工具服务" },
+                { key: "schedules", label: "定时任务" },
+                { key: "memory", label: "记忆文件" },
+                { key: "im", label: "IM 网关" },
               ] as const).map((item) => (
                 <button
                   key={item.key}
@@ -183,6 +189,9 @@ export function OrgansPage() {
           <SkillsPanel onImported={() => { setRefresh((value) => value + 1); }} />
         )}
         {tab === "mcp" && <McpServersPanel />}
+        {tab === "schedules" && <SchedulesPanel />}
+        {tab === "memory" && <MemoryMarkdownPanel />}
+        {tab === "im" && <ImGatewayPanel />}
 
         {tab === "organs" && (
           <>

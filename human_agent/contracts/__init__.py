@@ -1,5 +1,15 @@
 """Public contract exports — the single shared vocabulary across all packages."""
 
+from .assistant_models import (
+    SECRET_MASK,
+    IMChannelConfig,
+    IMChannelKind,
+    IMInboundMessage,
+    MemoryFileKind,
+    MemoryMarkdownDocument,
+    MemorySyncResult,
+    UserScheduleSpec,
+)
 from .command_models import CommandArtifact
 from .desktop_models import DesktopRuntimeConfig
 from .conversation_models import (
@@ -90,6 +100,14 @@ __all__ = [
     "BrainDecision",
     "BrainReviewAction",
     "BrainReviewDecision",
+    "IMChannelConfig",
+    "IMChannelKind",
+    "IMInboundMessage",
+    "MemoryFileKind",
+    "MemoryMarkdownDocument",
+    "MemorySyncResult",
+    "SECRET_MASK",
+    "UserScheduleSpec",
     "OrganReportPacket",
     "DynamicOrganSpec",
     "OrganCapabilityProfile",

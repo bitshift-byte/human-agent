@@ -17,6 +17,7 @@ from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
+from human_agent.adapters.memory_markdown import WorkspaceMemoryMarkdownBridge
 from human_agent.adapters.peer_space import PeerSpaceSettings
 from human_agent.adapters.skills import AgentSkillRegistry
 from human_agent.adapters.sleep import (
@@ -41,11 +42,12 @@ from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceFiles
 from human_agent.adapters.subagent_runtime.langgraph_runner import BuiltinCodeRuntime, LangGraphSubAgentRuntime
 from human_agent.adapters.telemetry.file_logger import TelemetryLogger
 from human_agent.channels.cli import run_cli_loop
-from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings
+from human_agent.channels.im_gateway import IMChannelGateway, JSONIMChannelStore
+from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings, UserScheduleManager
 from human_agent.contracts import EventKind, NeuralEvent, SignalLamp
 from human_agent.ports import (
-    CliTicketRuntime, MCPRegistryPort, RuntimeSettingsPort, SkillEvolutionPort, SkillRegistryPort, TicketRuntime,
-    WorktreeError,
+    CliTicketRuntime, IMGatewayPort, MCPRegistryPort, MemoryMarkdownPort, RuntimeSettingsPort, SkillEvolutionPort,
+    SkillRegistryPort, TicketRuntime, UserSchedulePort, WorktreeError,
 )
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager
@@ -76,6 +78,9 @@ class AssembledSystem:
     mcp_registry: MCPRegistryPort | None = None
     skill_registry: SkillRegistryPort | None = None
     skill_evolution: SkillEvolutionPort | None = None
+    user_schedules: UserSchedulePort | None = None
+    memory_markdown: MemoryMarkdownPort | None = None
+    im_gateway: IMGatewayPort | None = None
 
 
 def assemble_system(
@@ -172,6 +177,20 @@ def assemble_system(
         workspace_dir=workspace,
         skill_registry=skill_registry,
     )
+    user_schedules = UserScheduleManager(db_path=resolved_db, bus=bus, conversations=conversations)
+    md_dir = desktop_paths.root if desktop_paths is not None else (workspace / ".human-agent")
+    memory_markdown = WorkspaceMemoryMarkdownBridge(
+        base_dir=md_dir,
+        graph_store=store,
+        memory_engine=memory_engine,
+        project_key=workspace.name,
+    )
+    im_config_path = (desktop_paths.root / "im_channels.json") if desktop_paths is not None else (workspace / ".human-agent" / "im_channels.json")
+    im_gateway = IMChannelGateway(
+        store=JSONIMChannelStore(im_config_path),
+        bus=bus,
+        conversations=conversations,
+    )
     context_precompiler = SleepContextPrecompiler(
         workspace_dir=workspace,
         memory_engine=memory_engine,
@@ -180,6 +199,7 @@ def assemble_system(
     )
     protected_paths = (
         *database_paths, *identity_paths, *app_paths, organ_dir, mcp_config_path, drafts_path,
+        im_config_path, md_dir / "USER.md", md_dir / "MEMORY.md",
         *workspace_run_lock_paths(workspace, resolved_db),
     )
     command_sandbox = build_command_sandbox(os.environ.get("HUMAN_AGENT_SANDBOX", "auto"))
@@ -343,6 +363,7 @@ def assemble_system(
             nightly_status=nightly_status, runtime_settings=runtime_settings, auth_token=auth_token,
             shutdown=shutdown, app_file_dirs={"app-logs": logs, "app-artifacts": artifacts} if desktop_paths else None,
             mcp_registry=mcp_registry, skill_registry=skill_registry, skill_evolution=skill_evolution,
+            user_schedules=user_schedules, memory_markdown=memory_markdown, im_gateway=im_gateway,
         )
         if enable_dashboard
         else None
@@ -362,6 +383,9 @@ def assemble_system(
         mcp_registry=mcp_registry,
         skill_registry=skill_registry,
         skill_evolution=skill_evolution,
+        user_schedules=user_schedules,
+        memory_markdown=memory_markdown,
+        im_gateway=im_gateway,
     )
 
 
@@ -460,6 +484,10 @@ async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | 
         sys_bundle.nightly.start()
         if sys_bundle.peer_archive is not None:
             sys_bundle.peer_archive.start()
+        if sys_bundle.user_schedules is not None and hasattr(sys_bundle.user_schedules, "start"):
+            sys_bundle.user_schedules.start()
+        if sys_bundle.im_gateway is not None and hasattr(sys_bundle.im_gateway, "start"):
+            sys_bundle.im_gateway.start()
         if sys_bundle.dashboard is None:
             print(f"📋 后台诊断日志实时写入：{sys_bundle.telemetry.text_log_path}")
             await run_cli_loop(sys_bundle.bus)
@@ -481,6 +509,10 @@ async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | 
             await sys_bundle.nightly.stop(cancel_running=shutdown is not None)
             if sys_bundle.peer_archive is not None:
                 await sys_bundle.peer_archive.stop()
+            if sys_bundle.user_schedules is not None and hasattr(sys_bundle.user_schedules, "stop"):
+                await sys_bundle.user_schedules.stop()
+            if sys_bundle.im_gateway is not None and hasattr(sys_bundle.im_gateway, "stop"):
+                await sys_bundle.im_gateway.stop()
             if sys_bundle.peers is not None:
                 await sys_bundle.peers.stop()
             await sys_bundle.brain.stop()

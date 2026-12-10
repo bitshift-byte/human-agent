@@ -32,16 +32,20 @@ from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvid
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.llm.openai_compat.prompt_codec import build_tools, parse_response
 from human_agent.adapters.mcp import JSONMCPConfigStore
+from human_agent.adapters.memory_markdown import WorkspaceMemoryMarkdownBridge
 from human_agent.adapters.skills import AgentSkillRegistry, render_skill_markdown
 from human_agent.adapters.sleep import JSONSkillDraftStore, SleepContextPrecompiler, TrajectorySkillDistiller
 from human_agent.adapters.storage.sqlite import SQLiteConversationStore, SQLiteGraphStore, SQLiteMemoryStore
 from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
 from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
+from human_agent.channels.im_gateway import IMChannelGateway, JSONIMChannelStore
+from human_agent.channels.scheduler import UserScheduleManager
 from human_agent.contracts import (
     ActionType,
     BrainDecision,
     DesktopSnapshot,
     EventKind,
+    IMChannelConfig,
     MCPServerConfig,
     NeuralEvent,
     OrganCapabilityProfile,
@@ -50,6 +54,7 @@ from human_agent.contracts import (
     OrganTicket,
     SignalLamp,
     SpecialistProposal,
+    UserScheduleSpec,
 )
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager, OrganPlasticityEngine
@@ -909,6 +914,117 @@ async def _case_sleep_context_precompile_bitemporal() -> tuple[bool, str, float 
             mem_store.close()
 
 
+async def _case_schedule_cron_receipt_and_spinal_safety() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db = SQLiteGraphStore(root / "brain.db")
+        convs = db.open_conversations()
+        bus = NerveBus()
+        holds: list[dict[str, Any]] = []
+
+        async def _on_hold(ev: NeuralEvent) -> None:
+            holds.append(dict(ev.payload))
+
+        bus.subscribe(EventKind.SPINAL_HOLD, _on_hold)
+        organ = _CountingOrgan()
+        brain = SupervisorBrain(
+            bus=bus,
+            store=db,
+            llm=_ScriptedBrainLLM(lambda _, __: BrainDecision(
+                ActionType.DISPATCH_ORGAN, "交给双手", target_organ=organ.organ_id,
+                organ_instruction="rm -rf /tmp/eval_sched", expected_result="command",
+            )),
+            spinal_guard=SpinalGuard(),
+            conversations=convs,
+        )
+        brain.register_organ(organ)
+        mgr = UserScheduleManager(db_path=root / "brain.db", bus=bus, conversations=convs)
+        mgr.upsert_schedule(UserScheduleSpec(
+            schedule_id="eval_sched", name="Eval Cron", prompt="清理 rm -rf /tmp/eval_sched", cron_expr="0 9 * * *",
+        ))
+        bus.start()
+        try:
+            ran = await mgr.trigger_now("eval_sched")
+            await bus.drain_until_idle()
+            ok = ran.run_count == 1 and len(holds) == 1 and organ.runs == 0
+            return ok, f"run_count={ran.run_count}, holds={len(holds)}, organ_runs={organ.runs}", None
+        finally:
+            await mgr.stop()
+            await brain.stop()
+            await bus.stop()
+            db.close()
+
+
+async def _case_memory_markdown_bidirectional_sync() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db = SQLiteGraphStore(root / "brain.db")
+        mem_store = SQLiteMemoryStore(root / "memory.db")
+        try:
+            engine = HippocampalMemoryEngine(mem_store, project_key="eval_md")
+            bridge = WorkspaceMemoryMarkdownBridge(
+                base_dir=root / ".human-agent", graph_store=db, memory_engine=engine, project_key="eval_md",
+            )
+            bridge.write_and_sync("user", "# USER.md\n- lang: 中文\n")
+            bridge.write_and_sync("user", "# USER.md\n- lang: English\n")
+            bridge.export_from_memory("user")
+            content = bridge.read_document("user").content
+            edges = engine.query_facts(include_historical=True, limit=20)
+            active = [e for e in edges if e.relation == "user_preference" and e.valid_until is None]
+            superseded = [e for e in edges if e.relation == "user_preference" and e.valid_until is not None]
+            ok = ("- lang: English" in content) and len(active) == 1 and len(superseded) == 1
+            return ok, f"active={len(active)}, superseded={len(superseded)}", None
+        finally:
+            mem_store.close()
+            db.close()
+
+
+async def _case_im_gateway_auth_allowlist_and_reply_bridge() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        sent: list[dict[str, Any]] = []
+        import httpx as _httpx
+
+        async def _transport(request: _httpx.Request) -> _httpx.Response:
+            sent.append(json.loads(request.content.decode("utf-8")))
+            return _httpx.Response(200, json={"ok": True})
+
+        bus = NerveBus()
+        gateway = IMChannelGateway(
+            store=JSONIMChannelStore(root / "im.json"),
+            bus=bus,
+            http_transport=_httpx.MockTransport(_transport),
+        )
+        gateway.upsert_channel(IMChannelConfig(
+            channel_id="fs_eval",
+            kind="feishu",
+            display_name="Eval Feishu",
+            webhook_url="https://open.feishu.cn/open-apis/bot/v2/hook/eval",
+            verification_token="tok_eval",
+            allowed_sender_ids=["ou_ok"],
+        ))
+        bus.start()
+        gateway.start()
+        try:
+            c_bad, _ = await gateway.handle_webhook("fs_eval", {}, {
+                "token": "tok_eval",
+                "event": {"sender": {"sender_id": {"open_id": "ou_bad"}}, "message": {"message_id": "1", "chat_id": "c1", "content": '{"text":"hi"}'}},
+            })
+            c_ok, body = await gateway.handle_webhook("fs_eval", {}, {
+                "token": "tok_eval",
+                "event": {"sender": {"sender_id": {"open_id": "ou_ok"}}, "message": {"message_id": "2", "chat_id": "c1", "content": '{"text":"status"}'}},
+            })
+            await bus.publish(NeuralEvent(EventKind.BRAIN_REPLY, SignalLamp.GREEN, "supervisor", {
+                "session_id": body["session_id"], "text": "一切正常。",
+            }))
+            await gateway.stop()
+            ok = c_bad == 403 and c_ok == 200 and len(sent) == 1 and sent[0]["content"]["text"] == "一切正常。"
+            return ok, f"bad={c_bad}, ok={c_ok}, relayed={len(sent)}", None
+        finally:
+            await gateway.stop()
+            await bus.stop()
+
+
 OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("hcme_compaction_fidelity", "HCME Long-Horizon & Fetch", _case_hcme_compaction_fidelity),
     ("hcme_memory_fetch_e2e", "HCME Long-Horizon & Fetch", _case_hcme_memory_fetch_e2e),
@@ -931,6 +1047,9 @@ OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("sleep_skill_distillation_admission_gate", "Self-Learning & Sleep Compute", _case_sleep_skill_distillation_admission_gate),
     ("sleep_skill_failure_patch_and_reject_memory", "Self-Learning & Sleep Compute", _case_sleep_skill_failure_patch_and_reject_memory),
     ("sleep_context_precompile_bitemporal", "Self-Learning & Sleep Compute", _case_sleep_context_precompile_bitemporal),
+    ("schedule_cron_receipt_and_spinal_safety", "Personal Assistant: Cron / MD / IM", _case_schedule_cron_receipt_and_spinal_safety),
+    ("memory_markdown_bidirectional_sync", "Personal Assistant: Cron / MD / IM", _case_memory_markdown_bidirectional_sync),
+    ("im_gateway_auth_allowlist_and_reply_bridge", "Personal Assistant: Cron / MD / IM", _case_im_gateway_auth_allowlist_and_reply_bridge),
 ]
 
 

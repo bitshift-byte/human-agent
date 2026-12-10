@@ -539,6 +539,47 @@ export interface SkillDraftProposalItem {
   applied_path: string | null;
 }
 
+export interface UserScheduleItem {
+  schedule_id: string;
+  name: string;
+  prompt: string;
+  cron_expr: string;
+  timezone: string;
+  session_id: string | null;
+  enabled: boolean;
+  deliver_to_im: boolean;
+  created_at: string;
+  updated_at: string;
+  last_run_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+  run_count: number;
+  next_run_at: string | null;
+}
+
+export interface MemoryMarkdownDocItem {
+  kind: "user" | "memory";
+  path: string;
+  content: string;
+  updated_at: string;
+  synced_facts: number;
+}
+
+export interface IMChannelItem {
+  channel_id: string;
+  kind: "feishu" | "telegram";
+  display_name: string;
+  enabled: boolean;
+  webhook_url: string;
+  bot_token: string;
+  verification_token: string;
+  signing_secret: string;
+  default_chat_id: string;
+  allowed_sender_ids: string[];
+  created_at: string;
+  updated_at: string;
+}
+
 export interface WorkspaceSnapshot {
   session: WorkspaceSession | null;
   sessions: WorkspaceSession[];
@@ -736,4 +777,45 @@ export interface SkillDraftProposalItem {
   decided_at: string | null;
   decision_note: string | null;
   applied_path: string | null;
+}
+
+export interface UserScheduleItem {
+  schedule_id: string;
+  name: string;
+  prompt: string;
+  cron_expr: string;
+  timezone: string;
+  session_id: string | null;
+  enabled: boolean;
+  deliver_to_im: boolean;
+  created_at: string;
+  updated_at: string;
+  last_run_at: string | null;
+  last_status: string | null;
+  last_error: string | null;
+  run_count: number;
+  next_run_at: string | null;
+}
+
+export interface MemoryMarkdownDocItem {
+  kind: "user" | "memory";
+  path: string;
+  content: string;
+  updated_at: string;
+  synced_facts: number;
+}
+
+export interface IMChannelItem {
+  channel_id: string;
+  kind: "feishu" | "telegram";
+  display_name: string;
+  enabled: boolean;
+  webhook_url: string;
+  bot_token: string;
+  verification_token: string;
+  signing_secret: string;
+  default_chat_id: string;
+  allowed_sender_ids: string[];
+  created_at: string;
+  updated_at: string;
 }

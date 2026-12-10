@@ -23,12 +23,15 @@ from uuid import uuid4
 
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.channels.scheduler import HeartbeatScheduler
-from human_agent.contracts import DEFAULT_SESSION_ID, ChatTurn, EventKind, MCPServerConfig, NeuralEvent, SignalLamp
+from human_agent.contracts import (
+    DEFAULT_SESSION_ID, ChatTurn, EventKind, IMChannelConfig, MCPServerConfig, NeuralEvent, SignalLamp,
+    UserScheduleSpec,
+)
 from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.ports import (
-    ConversationStore, CredentialStoreError, GraphStore, MCPRegistryPort, ProprioceptionStore, RuntimeSettingsPort,
-    SkillEvolutionPort, SkillRegistryPort,
+    ConversationStore, CredentialStoreError, GraphStore, IMGatewayPort, MCPRegistryPort, MemoryMarkdownPort,
+    ProprioceptionStore, RuntimeSettingsPort, SkillEvolutionPort, SkillRegistryPort, UserSchedulePort,
 )
 
 from .workspace import TURN_EVENT_KINDS, completion_feedback_preview, display_task, display_tool_step, project_turn
@@ -115,6 +118,9 @@ class DashboardServer:
         mcp_registry: MCPRegistryPort | None = None,
         skill_registry: SkillRegistryPort | None = None,
         skill_evolution: SkillEvolutionPort | None = None,
+        user_schedules: UserSchedulePort | None = None,
+        memory_markdown: MemoryMarkdownPort | None = None,
+        im_gateway: IMGatewayPort | None = None,
     ) -> None:
         self._bus = bus
         self._store = store
@@ -126,6 +132,9 @@ class DashboardServer:
         self._mcp_registry = mcp_registry
         self._skill_registry = skill_registry
         self._skill_evolution = skill_evolution
+        self._user_schedules = user_schedules
+        self._memory_markdown = memory_markdown
+        self._im_gateway = im_gateway
         self._auth_token = auth_token.encode() if auth_token else None
         self._shutdown = shutdown
         self._app_file_dirs = {name: path.resolve() for name, path in (app_file_dirs or {}).items()}
@@ -470,7 +479,7 @@ class DashboardServer:
                 return
             body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
             data: dict[str, Any] = {}
-            if method in {"POST", "PATCH"}:
+            if method in {"POST", "PATCH", "PUT"}:
                 data = json.loads(body_bytes or b"{}")
                 if not isinstance(data, dict):
                     await self._send_json(writer, 400, {"error": "请提供 JSON 对象"})
@@ -530,6 +539,18 @@ class DashboardServer:
 
             if path == "/api/skill-drafts" or path.startswith("/api/skill-drafts/"):
                 await self._skill_draft_request(writer, method, path, query, data)
+                return
+
+            if path == "/api/schedules" or path.startswith("/api/schedules/"):
+                await self._schedule_request(writer, method, path, data)
+                return
+
+            if path == "/api/memory/markdown" or path == "/api/memory/markdown/export":
+                await self._memory_markdown_request(writer, method, path, query, data)
+                return
+
+            if path.startswith("/api/im/"):
+                await self._im_request(writer, method, path, headers, data)
                 return
 
             if method == "GET" and path == "/api/peers":
@@ -1016,6 +1037,147 @@ class DashboardServer:
             await self._send_json(writer, 405, {"error": "此技能草案接口不支持该请求方法。"})
         except KeyError:
             await self._send_json(writer, 404, {"error": "找不到指定的技能草案。"})
+        except ValueError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+
+    async def _schedule_request(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        data: dict[str, Any],
+    ) -> None:
+        mgr = self._user_schedules
+        if mgr is None:
+            await self._send_json(writer, 404, {"error": "用户定时任务当前不可用。"})
+            return
+        parts = [unquote(part) for part in path.split("/")[3:] if part]
+        try:
+            if not parts and method == "GET":
+                await self._send_json(writer, 200, {
+                    "schedules": [item.to_dict() for item in mgr.list_schedules()],
+                })
+                return
+            if not parts and method == "POST":
+                spec = UserScheduleSpec.from_dict(data)
+                saved = mgr.upsert_schedule(spec)
+                await self._send_json(writer, 201, {"schedule": saved.to_dict()})
+                return
+            if len(parts) == 1 and method == "PATCH":
+                if isinstance(data.get("enabled"), bool) and len(data) == 1:
+                    saved = mgr.set_enabled(parts[0], data["enabled"])
+                else:
+                    existing = mgr.get_schedule(parts[0])
+                    if existing is None:
+                        raise KeyError(parts[0])
+                    merged = {**existing.to_dict(), **data, "schedule_id": parts[0]}
+                    saved = mgr.upsert_schedule(UserScheduleSpec.from_dict(merged))
+                await self._send_json(writer, 200, {"schedule": saved.to_dict()})
+                return
+            if len(parts) == 1 and method == "DELETE":
+                if not mgr.delete_schedule(parts[0]):
+                    await self._send_json(writer, 404, {"error": "找不到指定的定时任务。"})
+                else:
+                    await self._send_json(writer, 200, {"ok": True})
+                return
+            if len(parts) == 2 and parts[1] == "trigger" and method == "POST":
+                ran = await mgr.trigger_now(parts[0])
+                await self._send_json(writer, 200, {"schedule": ran.to_dict()})
+                return
+            await self._send_json(writer, 405, {"error": "此定时任务接口不支持该请求方法。"})
+        except KeyError:
+            await self._send_json(writer, 404, {"error": "找不到指定的定时任务。"})
+        except ValueError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+
+    async def _memory_markdown_request(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        query: dict[str, list[str]],
+        data: dict[str, Any],
+    ) -> None:
+        bridge = self._memory_markdown
+        if bridge is None:
+            await self._send_json(writer, 404, {"error": "记忆 Markdown 视图当前不可用。"})
+            return
+        try:
+            if path == "/api/memory/markdown/export" and method == "POST":
+                kind_raw = str(data.get("kind") or "memory").strip().lower()
+                if kind_raw not in ("user", "memory"):
+                    await self._send_json(writer, 400, {"error": "kind 必须是 user 或 memory。"})
+                    return
+                res = bridge.export_from_memory(kind_raw)  # type: ignore[arg-type]
+                doc = bridge.read_document(kind_raw)  # type: ignore[arg-type]
+                await self._send_json(writer, 200, {"result": res.to_dict(), "document": doc.to_dict()})
+                return
+            if method == "GET":
+                kind_raw = str(query.get("kind", ["user"])[0] or "user").strip().lower()
+                if kind_raw not in ("user", "memory"):
+                    await self._send_json(writer, 400, {"error": "kind 必须是 user 或 memory。"})
+                    return
+                doc = bridge.read_document(kind_raw)  # type: ignore[arg-type]
+                await self._send_json(writer, 200, {"document": doc.to_dict()})
+                return
+            if method in {"PUT", "POST"}:
+                kind_raw = str(data.get("kind") or "user").strip().lower()
+                if kind_raw not in ("user", "memory"):
+                    await self._send_json(writer, 400, {"error": "kind 必须是 user 或 memory。"})
+                    return
+                content = data.get("content")
+                if not isinstance(content, str):
+                    await self._send_json(writer, 400, {"error": "请提供 content 字符串。"})
+                    return
+                res = bridge.write_and_sync(kind_raw, content)  # type: ignore[arg-type]
+                doc = bridge.read_document(kind_raw)  # type: ignore[arg-type]
+                await self._send_json(writer, 200, {"result": res.to_dict(), "document": doc.to_dict()})
+                return
+            await self._send_json(writer, 405, {"error": "此记忆文件接口不支持该请求方法。"})
+        except ValueError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+
+    async def _im_request(
+        self,
+        writer: asyncio.StreamWriter,
+        method: str,
+        path: str,
+        headers: dict[str, str],
+        data: dict[str, Any],
+    ) -> None:
+        gateway = self._im_gateway
+        if gateway is None:
+            await self._send_json(writer, 404, {"error": "IM 网关当前不可用。"})
+            return
+        parts = [unquote(part) for part in path.split("/")[3:] if part]
+        try:
+            if parts and parts[0] == "webhook":
+                if len(parts) != 2 or method != "POST":
+                    await self._send_json(writer, 404, {"error": "Webhook 路径或方法无效。"})
+                    return
+                code, resp_payload = await gateway.handle_webhook(parts[1], headers, data)
+                await self._send_json(writer, code, resp_payload)
+                return
+
+            if parts == ["channels"] and method == "GET":
+                await self._send_json(writer, 200, {"channels": gateway.list_channels(mask_secrets=True)})
+                return
+            if parts == ["channels"] and method == "POST":
+                saved = gateway.upsert_channel(IMChannelConfig.from_dict(data))
+                await self._send_json(writer, 201, {"channel": saved.to_dict(mask_secrets=True)})
+                return
+            if len(parts) == 2 and parts[0] == "channels" and method == "DELETE":
+                if not gateway.delete_channel(parts[1]):
+                    await self._send_json(writer, 404, {"error": "找不到指定的 IM 渠道。"})
+                else:
+                    await self._send_json(writer, 200, {"ok": True})
+                return
+            if len(parts) == 3 and parts[0] == "channels" and parts[2] == "test" and method == "POST":
+                text = str(data.get("text") or "Human Agent 网关连通性测试消息。").strip()
+                ok = await gateway.send_message(parts[1], text)
+                await self._send_json(writer, 200, {"ok": ok})
+                return
+            await self._send_json(writer, 405, {"error": "此 IM 网关接口不支持该请求方法。"})
         except ValueError as exc:
             await self._send_json(writer, 400, {"error": str(exc)})
 

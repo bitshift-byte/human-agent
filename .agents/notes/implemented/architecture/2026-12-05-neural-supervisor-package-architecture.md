@@ -239,3 +239,30 @@ Human Agent 将总管（Supervisor）建模为神经元突触图谱，将专员�
 
 - 新增回归测试：`tests/test_skill_distillation.py`（准入闸门、防静默覆盖、复现防坑补丁、拒绝记忆与 `DashboardServer` `/api/sleep` -> `/api/skill-drafts` -> `/api/skills` 端到端闭环）与 `tests/test_sleep_precompiler.py`（工作区预编译幂等性、结构变更双时态取代及 `< 80ms` 唤醒装配）。
 - 21 题离线评测：`env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline` 全部 21/21 通过（`p50=13.166ms`、`p95=70.914ms`、`max_context_assembly_ms=4.194ms`），全量单测 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v` 共 338 项通过（8 项按平台跳过），前端构建 `cd web && npx tsc --noEmit && npm run build` 零报错。
+
+## 2026-12-10 阶段 3 全天候个人助理体验：用户定时 Cron、双向记忆 Markdown 与多端 IM 网关
+
+### 设计目标与既有实现边界
+
+- **设计目标**：补齐主动定时执行（Cron）、人类透明可控的 `USER.md`/`MEMORY.md` 双向视图以及飞书/Telegram 多端聊天接入，同时严格维持 `SpinalGuard` 对所有自动与外部入口的硬性审批兜底。
+- **既有代码边界**：`channels/scheduler/nightly.py` 原先仅承担夜间睡眠复盘与同伴归档固定作业；`HippocampalMemoryEngine` 仅存于 `memory.db` 尚未提供人类直编 Markdown 桥接；`DashboardServer` 仅面向同源 Web/SSE 交互，尚无外部 IM Webhook 接入点。
+
+### 入口与责任边界
+
+- **契约与端口**：`human_agent/contracts/assistant_models.py` 定义 `UserScheduleSpec`、`MemoryMarkdownDocument`、`MemorySyncResult`、`IMChannelConfig`（含凭据脱敏）与 `IMInboundMessage`（经 `contracts/__init__.py` 导出）；`human_agent/ports/assistant.py` 定义 `UserSchedulePort`、`MemoryMarkdownPort` 与 `IMGatewayPort`（经 `ports/__init__.py` 导出）。
+- **核心纯编码**：`human_agent/core/memory/markdown_codec.py` 提供无基建耦合的 `USER.md`/`MEMORY.md` 解析与标记区合并渲染（`SYNC_START`/`SYNC_END`），刷新系统摘要时不覆写人类在标记区外编写的条目；`HippocampalMemoryEngine.record_fact` 对 `user_md:` / `memory_md:` 节点置为持久化高优锚点并沿用双时态 `Invalidate-Not-Delete`。
+- **通道、适配器、装配与界面**：
+  - `human_agent/channels/scheduler/user_schedules.py`（`UserScheduleManager`）：复用 `APScheduler` 与 SQLite `user_schedules` 表持久化定时任务与执行回执（`run_count`、`last_status`、`last_error`），触发时通过 `NerveBus` 投递标准 `USER_MESSAGE` 进入总管与 `SpinalGuard`；支持立即触发、启停与跨重启恢复。
+  - `human_agent/adapters/memory_markdown/bridge.py`（`WorkspaceMemoryMarkdownBridge`）：双向同步 `.human-agent/{USER,MEMORY}.md`（桌面模式为应用数据目录），拦截符号链接与目录越界并列入 `protected_paths`。
+  - `human_agent/channels/im_gateway/{store,gateway}.py`（`JSONIMChannelStore` / `IMChannelGateway`）：支持飞书 `url_verification`、事件令牌/Telegram Secret Token 常时间比对（`hmac.compare_digest`）、发送者白名单、消息去重与飞书 HMAC-SHA256 出站签名；并将同一会话的 `BRAIN_REPLY` 与 `SPINAL_HOLD` 审批提醒回推至原 IM 聊天。
+  - `human_agent/bootstrap/app.py` 统一装配并纳入生命周期起停与路径保护；`DashboardServer` 暴露 `/api/schedules*`、`/api/memory/markdown*` 与 `/api/im/*`（JSON 请求解析兼容 `PUT`）；`web/src/components/organs/` 新增 `SchedulesPanel.tsx`、`MemoryMarkdownPanel.tsx` 与 `ImGatewayPanel.tsx`。
+
+### 失败与安全边界
+
+- 定时触发与 IM 入站消息均与网页输入同路进入 `SupervisorBrain` 与 `SpinalGuard`，破坏性操作、未授权写操作或外部 MCP 调用在缺少人工工作台批准前绝不执行。
+- IM 配置保存与接口返回默认脱敏 `bot_token`/`verification_token`/`signing_secret`/`webhook_url`，再次提交脱敏占位符 `******` 时保留原有密钥。
+
+### 验证方式与实测证据
+
+- 新增回归测试：`tests/test_user_schedules.py`、`tests/test_memory_markdown.py` 与 `tests/test_im_gateway.py`。
+- 全量单测 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v` 共 345 项通过（8 项按平台跳过），24 题离线评测 `env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline` 全部 24/24 通过（`p50=13.389ms`、`p95=72.718ms`、`max_context_assembly_ms=3.618ms`），前端构建 `cd web && npx tsc --noEmit && npm run build` 零报错。

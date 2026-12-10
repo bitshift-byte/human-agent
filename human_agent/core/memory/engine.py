@@ -564,8 +564,10 @@ class HippocampalMemoryEngine:
         proj = project_key or self._project_key
         for nid in (src_id, dst_id):
             if self._store.get_node(nid) is None:
-                if nid.startswith("pref:"):
+                if nid.startswith(("pref:", "user_md:")):
                     node_type, pinned = "preference", True
+                elif nid.startswith("memory_md:"):
+                    node_type, pinned = "constraint", True
                 elif nid.startswith("workspace:") or nid.startswith("ws_"):
                     node_type, pinned = "workspace", True
                 else:

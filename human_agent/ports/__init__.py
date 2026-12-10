@@ -1,5 +1,6 @@
 """Public abstract port sockets."""
 
+from .assistant import IMGatewayPort, MemoryMarkdownPort, UserSchedulePort
 from .command_sandbox import CommandSandboxPort, CommandWorkspace
 from .conversation_store import ConversationStore
 from .dynamic_organ_store import DynamicOrganStore
@@ -34,10 +35,12 @@ __all__ = [
     "GraphStore",
     "DynamicOrganStore",
     "OrganResultReviewer",
+    "IMGatewayPort",
     "LLMClient",
     "MCPConfigStore",
     "MCPRegistryPort",
     "MemoryEngineStore",
+    "MemoryMarkdownPort",
     "OrganPlugin",
     "OrganRecordStore",
     "PeerCardReceiver",
@@ -55,6 +58,7 @@ __all__ = [
     "SubAgentRuntime",
     "TicketRuntime",
     "TopicRouter",
+    "UserSchedulePort",
     "WorktreeError",
     "WorktreeManagerPort",
 ]
