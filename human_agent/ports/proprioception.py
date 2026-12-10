@@ -2,7 +2,7 @@
 
 from typing import Protocol
 
-from human_agent.contracts import LimbPlan, LimbStatusRecord
+from human_agent.contracts import LimbPlan, LimbStatusRecord, PlanBoardSnapshot, PlanBoardSummary
 
 
 class ProprioceptionStore(Protocol):
@@ -13,6 +13,10 @@ class ProprioceptionStore(Protocol):
     def append_note(self, plan_id: str, organ_id: str, note: str) -> None: ...
 
     def get_plan_snapshot(self, plan_id: str) -> list[LimbStatusRecord]: ...
+
+    def list_plans(self, session_id: str | None = None, limit: int = 20) -> list[PlanBoardSummary]: ...
+
+    def get_board_snapshot(self, plan_id: str) -> PlanBoardSnapshot | None: ...
 
     def note_path(self, plan_id: str, step_id: str) -> str: ...
 

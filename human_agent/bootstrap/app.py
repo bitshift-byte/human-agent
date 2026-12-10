@@ -14,12 +14,14 @@ from pathlib import Path
 
 from human_agent.adapters.collaboration import WorkspacePeerService
 from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring
+from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.peer_space import PeerSpaceSettings
 from human_agent.adapters.sleep import DynamicOrganSleep, OrganProfileDistiller
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.adapters.storage.sqlite import (
     SQLiteGraphStore,
+    SQLiteMemoryStore,
     seed_starter_brain,
     wire_default_organ_synapses,
 )
@@ -36,6 +38,7 @@ from human_agent.contracts import EventKind, NeuralEvent, SignalLamp
 from human_agent.ports import CliTicketRuntime, RuntimeSettingsPort, TicketRuntime, WorktreeError
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager
+from human_agent.core.memory import HippocampalMemoryEngine
 from human_agent.core.orchestration import CerebellumOrchestrator
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.dashboard.api import DashboardServer
@@ -120,7 +123,16 @@ def assemble_system(
 
     llm = OpenAICompatClient(on_trace=_on_llm_trace, on_delta=_on_llm_delta)
     telemetry.write_banner(f"大脑模型驱动已就绪：{llm.provider_name}")
-    brain = SupervisorBrain(bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records)
+    memory_db_path = ":memory:" if str(resolved_db) == ":memory:" else Path(resolved_db).with_name("memory.db")
+    memory_store = SQLiteMemoryStore(memory_db_path)
+    embedder = HybridEmbeddingProvider()
+    memory_engine = HippocampalMemoryEngine(
+        store=memory_store, embedder=embedder, project_key=workspace.name,
+    )
+    brain = SupervisorBrain(
+        bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records,
+        memory_engine=memory_engine, project_key=workspace.name,
+    )
     app_root = Path(__file__).resolve().parents[2]
     contains_app = workspace.is_relative_to(app_root) or app_root.is_relative_to(workspace)
     database_paths = (Path(resolved_db).resolve(),) if str(resolved_db) != ":memory:" else ()
@@ -211,7 +223,7 @@ def assemble_system(
         authorize=brain.authorize_tool_action, on_step=brain.report_plan_step,
         verify=verify_worktree, save_patch=save_patch, organ_ids=plan_organs, organ_records=organ_records,
         on_artifacts=brain.report_task_artifacts,
-        on_outcomes=brain.record_plan_specialists,
+        on_board=brain.report_board_updated, on_outcomes=brain.record_plan_specialists,
     ))
 
     wire_default_organ_synapses(store)
@@ -253,6 +265,7 @@ def assemble_system(
         brain.sync_organ_profiles()
         occurrence = nightly.status()["last_occurrence"]
         report = await consolidator.run_sleep_cycle_async(scheduled_night=occurrence["night"] if occurrence else None)
+        await asyncio.to_thread(memory_engine.consolidate)
         return report.success
 
     def is_idle() -> bool:
@@ -281,6 +294,7 @@ def assemble_system(
             port=port,
             workspace_dir=workspace_dir,
             conversations=conversations,
+            proprioception=board,
             frontend_dir=app_root / "web" / "dist",
             nightly_status=nightly_status, runtime_settings=runtime_settings, auth_token=auth_token,
             shutdown=shutdown, app_file_dirs={"app-logs": logs, "app-artifacts": artifacts} if desktop_paths else None,
@@ -361,8 +375,7 @@ async def run_desktop_application() -> None:
         HUMAN_AGENT_SPACE_RELAY_URL=config.relay_url, HUMAN_AGENT_SPACE_ROOM_CODE=room or "",
         HUMAN_AGENT_ENABLE_CLI_ORGANS="0",
     )
-    for name in ("HUMAN_AGENT_SPACE_URL", "HUMAN_AGENT_SPACE_IDENTITY_PATH"):
-        os.environ.pop(name, None)
+    os.environ.pop("HUMAN_AGENT_SPACE_IDENTITY_PATH", None)
     bundled_tools = app_root / "human_agent" / "bin"
     os.environ["PATH"] = os.pathsep.join([str(bundled_tools), os.environ.get("PATH", "")])
     shutdown = asyncio.Event()

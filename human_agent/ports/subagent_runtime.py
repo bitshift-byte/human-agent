@@ -35,5 +35,7 @@ class SubAgentRuntime(Protocol):
         context_pack: TaskContextPack | None = None,
         writable: bool = True,
         scope_paths: Collection[str] = (),
+        board_path: str | None = None,
+        notes_path: str | None = None,
         allowed_tools: Collection[str] | None = None,
     ) -> SubAgentRunOutput: ...

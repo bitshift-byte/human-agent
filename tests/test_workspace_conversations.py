@@ -239,6 +239,35 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
         finally:
             await self.stop(bundle, client)
 
+    async def test_single_specialist_long_reply_is_not_truncated(self) -> None:
+        bundle, client = await self.start()
+        try:
+            await self.create(client, "single-long")
+            history = bundle.store.open_conversations()
+            long_reply = "\n".join([
+                "已完成对你项目的勘察（只读，未修改任何文件）。核心结论：",
+                "",
+                "## 系统架构",
+                "- 总管大脑：负责意图路由、图谱召回与结果验收。",
+                "- 专员躯体：在独立工作区中执行代码勘察、改动与测试验证。",
+                "",
+                "## 详细清单",
+                *[f"- 第 {idx} 项核心模块说明与边界职责检查结果，确保信息超过一百八十个字符后依然完整保留。" for idx in range(1, 10)],
+            ])
+            self.assertGreater(len(long_reply), 450)
+            outcome = ActiveTaskItem("task-single-1", "organ_code", "代码专员", long_reply, status="completed")
+            turn = ChatTurn("single-long", "req-long", "勘察项目", status="replied", tasks=[outcome])
+            turn.replies.append(ChatReply("done-long", long_reply, turn.created_at, "green", task_id=outcome.task_id))
+            turn, _ = history.add_turn(turn)
+            history.save_turn(turn)
+
+            saved_turn, = await self.turns(client, "single-long")
+            reply, = saved_turn["replies"]
+            self.assertNotIn("preview_text", reply)
+            self.assertEqual(reply["text"], long_reply)
+        finally:
+            await self.stop(bundle, client)
+
     async def test_unreadable_legacy_plan_turn_keeps_saved_supervisor_context(self) -> None:
         bundle, client = await self.start()
         try:

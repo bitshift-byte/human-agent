@@ -108,6 +108,7 @@ class ChatSession:
     created_at: str
     updated_at: str
     pending_approvals: int = 0
+    pinned: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -133,6 +134,11 @@ class ChatApproval:
     created_at: str
     parent_task_id: str | None = None
     status: Literal["pending", "approved", "rejected", "interrupted"] = "pending"
+    matched_rule: str = ""
+    approval_kind: Literal["generic", "merge", "git_baseline", "peer", "command"] = "generic"
+    allow_session_grant: bool = False
+    decision_feedback: str | None = None
+    grant_scope: Literal["once", "session_rule"] | None = None
 
 
 @dataclass(slots=True)
@@ -148,6 +154,8 @@ class ChatTurn:
     replies: list[ChatReply] = field(default_factory=list)
     tasks: list[ActiveTaskItem] = field(default_factory=list)
     approvals: list[ChatApproval] = field(default_factory=list)
+    attachments: list[dict[str, Any]] = field(default_factory=list)
+    metrics: dict[str, Any] = field(default_factory=dict)
 
     @property
     def pending_approvals(self) -> int:

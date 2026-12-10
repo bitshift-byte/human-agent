@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import {
   BellOff,
   BellRing,
+  Check,
   ChevronDown,
   ChevronRight,
   Cpu,
@@ -9,8 +10,12 @@ import {
   MessageSquare,
   Moon,
   Network,
+  Pencil,
+  Pin,
   Plus,
   Sparkles,
+  Trash2,
+  X,
 } from "lucide-react";
 import { fetchJson, useNeuralStore } from "@/store/useNeuralStore";
 import { cn } from "@/lib/utils";
@@ -94,6 +99,8 @@ function SidebarPeers() {
 
 export function Sidebar() {
   const [organsOpen, setOrgansOpen] = useState(false);
+  const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [editingTitle, setEditingTitle] = useState("");
 
   const activePage = useNeuralStore((s) => s.activePage);
   const setActivePage = useNeuralStore((s) => s.setActivePage);
@@ -102,6 +109,9 @@ export function Sidebar() {
   const activeSessionId = useNeuralStore((s) => s.activeSessionId);
   const selectSession = useNeuralStore((s) => s.selectSession);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
+  const renameSession = useNeuralStore((s) => s.renameSession);
+  const togglePinSession = useNeuralStore((s) => s.togglePinSession);
+  const deleteSession = useNeuralStore((s) => s.deleteSession);
   const creatingSession = useNeuralStore((s) => s.creatingSession);
 
   const connectionState = useNeuralStore((s) => s.connectionState);
@@ -220,20 +230,106 @@ export function Sidebar() {
             {sessions.map((session) => {
               const selected =
                 activePage === "chat" && activeSessionId === session.session_id;
+              const isEditing = editingSessionId === session.session_id;
+              if (isEditing) {
+                return (
+                  <form
+                    key={session.session_id}
+                    onSubmit={async (e) => {
+                      e.preventDefault();
+                      const nextTitle = editingTitle.trim();
+                      setEditingSessionId(null);
+                      if (nextTitle && nextTitle !== session.title) {
+                        await renameSession(session.session_id, nextTitle);
+                      }
+                    }}
+                    className="flex items-center gap-1 rounded-lg border border-[var(--accent-neural)] bg-[var(--bg-surface)] px-2 py-1"
+                  >
+                    <input
+                      type="text"
+                      value={editingTitle}
+                      onChange={(e) => setEditingTitle(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Escape") setEditingSessionId(null);
+                      }}
+                      autoFocus
+                      className="min-w-0 flex-1 bg-transparent text-xs text-[var(--fg-primary)] focus:outline-none"
+                    />
+                    <button
+                      type="submit"
+                      aria-label="保存标题"
+                      className="rounded p-0.5 text-[var(--status-ok)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <Check className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="取消重命名"
+                      onClick={() => setEditingSessionId(null)}
+                      className="rounded p-0.5 text-[var(--fg-muted)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                    >
+                      <X className="h-3 w-3" />
+                    </button>
+                  </form>
+                );
+              }
               return (
-                <button
+                <div
                   key={session.session_id}
-                  type="button"
-                  onClick={() => selectSession(session.session_id)}
-                  title={session.title}
                   className={cn(
-                    "group flex w-full items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs transition-colors cursor-pointer",
+                    "group flex w-full items-center gap-1 rounded-lg px-2 py-1.5 text-left text-xs transition-colors",
                     selected
                       ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] border border-[var(--border-subtle)]"
                       : "text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] border border-transparent"
                   )}
                 >
-                  <span className="truncate">{session.title}</span>
+                  <button
+                    type="button"
+                    onClick={() => selectSession(session.session_id)}
+                    title={session.title}
+                    className="flex min-w-0 flex-1 items-center gap-1.5 text-left cursor-pointer"
+                  >
+                    {session.pinned && (
+                      <Pin className="h-3 w-3 shrink-0 text-[var(--accent-neural)]" />
+                    )}
+                    <span className="truncate">{session.title}</span>
+                  </button>
+                  <div className="flex shrink-0 items-center gap-0.5 opacity-0 transition group-hover:opacity-100 focus-within:opacity-100">
+                    <button
+                      type="button"
+                      aria-label={session.pinned ? "取消置顶" : "置顶对话"}
+                      title={session.pinned ? "取消置顶" : "置顶对话"}
+                      onClick={() => void togglePinSession(session.session_id, !session.pinned)}
+                      className="rounded p-0.5 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                    >
+                      <Pin className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="重命名对话"
+                      title="重命名对话"
+                      onClick={() => {
+                        setEditingSessionId(session.session_id);
+                        setEditingTitle(session.title);
+                      }}
+                      className="rounded p-0.5 text-[var(--fg-muted)] hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)] cursor-pointer"
+                    >
+                      <Pencil className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="删除对话"
+                      title="删除对话"
+                      onClick={() => {
+                        if (window.confirm(`确定删除对话「${session.title}」吗？`)) {
+                          void deleteSession(session.session_id);
+                        }
+                      }}
+                      className="rounded p-0.5 text-[var(--fg-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] cursor-pointer"
+                    >
+                      <Trash2 className="h-3 w-3" />
+                    </button>
+                  </div>
                   {session.pending_approvals > 0 ? (
                     <span
                       className="h-2 w-2 shrink-0 rounded-full bg-[var(--status-danger)]"
@@ -242,7 +338,7 @@ export function Sidebar() {
                   ) : selected && runningTasks.length > 0 ? (
                     <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-neural)]" />
                   ) : null}
-                </button>
+                </div>
               );
             })}
             {sessions.length === 0 && (

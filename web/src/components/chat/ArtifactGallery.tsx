@@ -1,7 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { Streamdown } from "streamdown";
-import { cjk } from "@streamdown/cjk";
 import {
   Check,
   Code2,
@@ -12,12 +10,22 @@ import {
   FileCode2,
   FileText,
   Image as ImageIcon,
+  ListTree,
   Loader2,
   Maximize2,
+  Minimize2,
+  Type,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import { fetchApi, invokeDesktop, isDesktopRuntime } from "@/lib/desktop";
+import { DiffViewer } from "@/components/chat/DiffViewer";
+import {
+  estimateReadingStats,
+  extractMarkdownHeadings,
+  MarkdownView,
+  type MarkdownHeading,
+} from "@/components/ui/MarkdownView";
 
 type ArtifactKind = "image" | "html" | "markdown" | "patch" | "text" | "binary";
 
@@ -134,12 +142,124 @@ function RichArtifact({ item, className, lazy }: { item: ArtifactItem; className
   return <img src={url} alt={item.name} loading={lazy ? "lazy" : undefined} className={className} />;
 }
 
+function MarkdownReaderPane({
+  content,
+  mode,
+  fontStyle,
+  headings,
+  showToc,
+}: {
+  content: string;
+  mode: "rendered" | "source";
+  fontStyle: "sans" | "serif";
+  headings: MarkdownHeading[];
+  showToc: boolean;
+}) {
+  const scrollContainerRef = useRef<HTMLDivElement>(null);
+  const articleRef = useRef<HTMLDivElement>(null);
+  const [activeHeadingId, setActiveHeadingId] = useState<string | null>(
+    headings[0]?.id ?? null
+  );
+
+  useEffect(() => {
+    setActiveHeadingId(headings[0]?.id ?? null);
+  }, [headings]);
+
+  const handleJump = (heading: MarkdownHeading, index: number) => {
+    const headingEls = articleRef.current?.querySelectorAll("h1, h2, h3");
+    const target = headingEls?.[index] ?? document.getElementById(heading.id);
+    if (target) {
+      target.scrollIntoView({ behavior: "smooth", block: "start" });
+      setActiveHeadingId(heading.id);
+    }
+  };
+
+  if (mode === "source") {
+    const lines = content.split(/\r?\n/);
+    return (
+      <div className="flex-1 overflow-auto p-4">
+        <div className="mx-auto max-w-4xl overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] font-mono text-xs leading-relaxed text-[var(--fg-primary)]">
+          <div className="overflow-x-auto py-3">
+            {lines.map((line, idx) => (
+              <div key={idx} className="flex px-3 hover:bg-[var(--bg-hover)]/45">
+                <span
+                  aria-hidden="true"
+                  className="mr-4 w-8 shrink-0 select-none text-right text-[11px] text-[var(--fg-muted)]/60"
+                >
+                  {idx + 1}
+                </span>
+                <span className="min-w-0 flex-1 whitespace-pre-wrap break-words">
+                  {line || "\u200b"}
+                </span>
+              </div>
+            ))}
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  const hasToc = showToc && headings.length >= 2;
+
+  return (
+    <div className="flex min-h-0 flex-1 overflow-hidden">
+      {hasToc && (
+        <aside
+          aria-label="文档目录"
+          className="hidden w-56 shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 md:flex"
+        >
+          <div className="border-b border-[var(--border-subtle)] px-3.5 py-2 text-[11px] font-semibold text-[var(--fg-secondary)]">
+            目录大纲
+          </div>
+          <nav className="min-h-0 flex-1 overflow-y-auto p-2 space-y-0.5">
+            {headings.map((h, idx) => (
+              <button
+                key={`${h.id}-${idx}`}
+                type="button"
+                onClick={() => handleJump(h, idx)}
+                title={h.text}
+                className={cn(
+                  "block w-full truncate rounded-md px-2 py-1.5 text-left text-xs transition-colors cursor-pointer",
+                  h.level === 1
+                    ? "font-medium"
+                    : h.level === 2
+                    ? "pl-4 text-[11.5px]"
+                    : "pl-6 text-[11px]",
+                  activeHeadingId === h.id
+                    ? "bg-[var(--accent-neural-soft)] font-medium text-[var(--fg-primary)]"
+                    : "text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
+                )}
+              >
+                {h.text}
+              </button>
+            ))}
+          </nav>
+        </aside>
+      )}
+
+      <div ref={scrollContainerRef} className="min-h-0 flex-1 overflow-y-auto">
+        <div ref={articleRef} className="mx-auto max-w-[76ch] px-5 py-5 sm:px-8 sm:py-7">
+          <MarkdownView text={content} variant="document" fontStyle={fontStyle} enableHeadingIds />
+        </div>
+      </div>
+    </div>
+  );
+}
+
 function TextPreviewModalContent({
   item,
   onLoadedText,
+  markdownMode = "rendered",
+  markdownFont = "sans",
+  markdownHeadings = [],
+  showToc = true,
 }: {
   item: ArtifactItem;
   onLoadedText?: (text: string | null) => void;
+  markdownMode?: "rendered" | "source";
+  markdownFont?: "sans" | "serif";
+  markdownHeadings?: MarkdownHeading[];
+  showToc?: boolean;
 }) {
   const [content, setContent] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -172,7 +292,7 @@ function TextPreviewModalContent({
 
   if (error) {
     return (
-      <div className="py-8 text-center text-xs text-[var(--status-danger)]">
+      <div className="p-4 py-8 text-center text-xs text-[var(--status-danger)]">
         {error}
       </div>
     );
@@ -180,7 +300,7 @@ function TextPreviewModalContent({
 
   if (content === null) {
     return (
-      <div className="flex items-center justify-center gap-2 py-12 text-xs text-[var(--fg-muted)]">
+      <div className="flex items-center justify-center gap-2 p-4 py-12 text-xs text-[var(--fg-muted)]">
         <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-neural)]" />
         <span>正在读取文件内容...</span>
       </div>
@@ -189,41 +309,30 @@ function TextPreviewModalContent({
 
   if (item.kind === "markdown") {
     return (
-      <div className="prose-container text-sm leading-relaxed text-[var(--fg-primary)]">
-        <Streamdown mode="static" plugins={{ cjk }} controls={{ code: true, table: true }}>
-          {content}
-        </Streamdown>
-      </div>
+      <MarkdownReaderPane
+        content={content}
+        mode={markdownMode}
+        fontStyle={markdownFont}
+        headings={markdownHeadings}
+        showToc={showToc}
+      />
     );
   }
 
   if (item.kind === "patch") {
     return (
-      <pre className="overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 font-mono text-xs leading-relaxed">
-        {content.split("\n").map((line, i) => {
-          const cls = line.startsWith("+++") || line.startsWith("---")
-            ? "font-semibold text-[var(--fg-secondary)]"
-            : line.startsWith("@@")
-            ? "text-[var(--accent-neural)]"
-            : line.startsWith("+")
-            ? "bg-emerald-500/10 text-emerald-600 dark:text-emerald-400"
-            : line.startsWith("-")
-            ? "bg-rose-500/10 text-rose-600 dark:text-rose-400"
-            : "text-[var(--fg-primary)]";
-          return (
-            <div key={i} className={cls}>
-              {line || " "}
-            </div>
-          );
-        })}
-      </pre>
+      <div className="flex-1 overflow-auto p-4">
+        <DiffViewer content={content} />
+      </div>
     );
   }
 
   return (
-    <pre className="overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 font-mono text-xs leading-relaxed text-[var(--fg-primary)] whitespace-pre-wrap break-words">
-      {content}
-    </pre>
+    <div className="flex-1 overflow-auto p-4">
+      <pre className="overflow-x-auto rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 font-mono text-xs leading-relaxed text-[var(--fg-primary)] whitespace-pre-wrap break-words">
+        {content}
+      </pre>
+    </div>
   );
 }
 
@@ -248,8 +357,39 @@ export function ArtifactGallery({
   const desktop = isDesktopRuntime();
   const [loadedText, setLoadedText] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [mdMode, setMdMode] = useState<"rendered" | "source">("rendered");
+  const [mdFont, setMdFont] = useState<"sans" | "serif">(() => {
+    try {
+      return window.localStorage.getItem("human-agent:md-font") === "serif" ? "serif" : "sans";
+    } catch {
+      return "sans";
+    }
+  });
+  const [mdFullscreen, setMdFullscreen] = useState(false);
+  const [showToc, setShowToc] = useState(true);
+  const toggleMdFont = useCallback(() => {
+    setMdFont((prev) => {
+      const next = prev === "sans" ? "serif" : "sans";
+      try {
+        window.localStorage.setItem("human-agent:md-font", next);
+      } catch {
+        // Ignore storage error
+      }
+      return next;
+    });
+  }, []);
   const previewTrigger = useRef<HTMLElement | null>(null);
   const galleryRef = useRef<HTMLDivElement>(null);
+
+  const isMarkdownPreview = previewItem?.kind === "markdown";
+  const markdownHeadings = useMemo(
+    () => (isMarkdownPreview && loadedText ? extractMarkdownHeadings(loadedText) : []),
+    [isMarkdownPreview, loadedText]
+  );
+  const readingStats = useMemo(
+    () => (isMarkdownPreview && loadedText ? estimateReadingStats(loadedText) : null),
+    [isMarkdownPreview, loadedText]
+  );
   const items: ArtifactItem[] = useMemo(() => paths.map((relPath, index) => {
     const name = basename(relPath);
     const baseUrl = `/api/task-files/${encodeURIComponent(taskId)}/${index}`;
@@ -269,6 +409,8 @@ export function ArtifactGallery({
       current instanceof HTMLElement && current !== document.body ? current : null
     );
     setPreviewItem(item);
+    setMdMode("rendered");
+    setMdFullscreen(false);
   }, []);
 
   useEffect(() => {
@@ -467,6 +609,8 @@ export function ArtifactGallery({
           if (!open) {
             setPreviewItem(null);
             setLoadedText(null);
+            setMdMode("rendered");
+            setMdFullscreen(false);
           }
         }}
       >
@@ -488,13 +632,27 @@ export function ArtifactGallery({
                 target?.focus({ preventScroll: true });
               }
             }}
-            className="fixed left-1/2 top-1/2 z-50 flex max-h-[88vh] w-[92vw] max-w-4xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl focus:outline-none"
+            className={cn(
+              "fixed left-1/2 top-1/2 z-50 flex -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl focus:outline-none",
+              isMarkdownPreview && mdFullscreen
+                ? "h-[94vh] w-[96vw] max-w-none"
+                : isMarkdownPreview
+                ? "h-[86vh] w-[92vw] max-w-5xl"
+                : "max-h-[88vh] w-[92vw] max-w-4xl"
+            )}
           >
-            <div className="flex items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-2.5">
-              <div className="min-w-0">
-                <Dialog.Title className="truncate text-xs font-semibold text-[var(--fg-primary)]">
-                  {previewItem?.name}
-                </Dialog.Title>
+            <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-2.5">
+              <div className="min-w-0 flex-1">
+                <div className="flex items-center gap-2">
+                  <Dialog.Title className="truncate text-xs font-semibold text-[var(--fg-primary)]">
+                    {previewItem?.name}
+                  </Dialog.Title>
+                  {readingStats && (
+                    <span className="hidden shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 font-mono text-[10px] text-[var(--fg-muted)] sm:inline-flex">
+                      {readingStats.chars} 字 · 约 {readingStats.minutes} 分钟
+                    </span>
+                  )}
+                </div>
                 {previewItem?.relPath && previewItem.relPath !== previewItem.name && (
                   <div className="truncate font-mono text-[10px] text-[var(--fg-muted)]">
                     {previewItem.relPath}
@@ -503,6 +661,85 @@ export function ArtifactGallery({
               </div>
 
               <div className="flex shrink-0 items-center gap-1.5">
+                {isMarkdownPreview && loadedText !== null && (
+                  <>
+                    {markdownHeadings.length >= 2 && mdMode === "rendered" && (
+                      <button
+                        type="button"
+                        onClick={() => setShowToc((prev) => !prev)}
+                        aria-pressed={showToc}
+                        className={cn(
+                          "hidden items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors cursor-pointer md:inline-flex",
+                          showToc
+                            ? "border-[var(--accent-neural)]/40 bg-[var(--accent-neural-soft)] text-[var(--fg-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        )}
+                        title={showToc ? "收起目录" : "展开目录"}
+                      >
+                        <ListTree className="h-3.5 w-3.5" />
+                        <span>目录</span>
+                      </button>
+                    )}
+                    <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+                      <button
+                        type="button"
+                        onClick={() => setMdMode("rendered")}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs transition cursor-pointer",
+                          mdMode === "rendered"
+                            ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] shadow-2xs"
+                            : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        )}
+                      >
+                        <Eye className="h-3 w-3" />
+                        <span>阅读</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setMdMode("source")}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded px-2 py-0.5 text-xs transition cursor-pointer",
+                          mdMode === "source"
+                            ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] shadow-2xs"
+                            : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        )}
+                      >
+                        <Code2 className="h-3 w-3" />
+                        <span>源码</span>
+                      </button>
+                    </div>
+                    {mdMode === "rendered" && (
+                      <button
+                        type="button"
+                        onClick={toggleMdFont}
+                        aria-pressed={mdFont === "serif"}
+                        title={mdFont === "serif" ? "切换为无衬线字体" : "切换为衬线阅读字体"}
+                        className={cn(
+                          "inline-flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition-colors cursor-pointer",
+                          mdFont === "serif"
+                            ? "border-[var(--accent-neural)]/40 bg-[var(--accent-neural-soft)] text-[var(--fg-primary)]"
+                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        )}
+                      >
+                        <Type className="h-3.5 w-3.5" />
+                        <span>{mdFont === "serif" ? "衬线" : "无衬线"}</span>
+                      </button>
+                    )}
+                    <button
+                      type="button"
+                      onClick={() => setMdFullscreen((prev) => !prev)}
+                      title={mdFullscreen ? "退出宽屏阅读" : "宽屏阅读"}
+                      aria-label={mdFullscreen ? "退出宽屏阅读" : "宽屏阅读"}
+                      className="inline-flex items-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-1.5 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+                    >
+                      {mdFullscreen ? (
+                        <Minimize2 className="h-3.5 w-3.5" />
+                      ) : (
+                        <Maximize2 className="h-3.5 w-3.5" />
+                      )}
+                    </button>
+                  </>
+                )}
                 {loadedText && (
                   <button
                     type="button"
@@ -556,23 +793,32 @@ export function ArtifactGallery({
               </div>
             </div>
 
-            <div className="flex-1 overflow-auto p-4">
-              {downloadError && <p role="alert" className="mb-2 text-xs text-[var(--status-danger)]">{downloadError}</p>}
-              {previewItem?.kind === "image" ? (
-                <div className="flex min-h-[300px] items-center justify-center">
-                  <RichArtifact item={previewItem} className="max-h-[75vh] w-auto rounded object-contain" />
-                </div>
-              ) : previewItem?.kind === "html" ? (
-                <div className="h-[72vh] w-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-white">
-                  <RichArtifact item={previewItem} className="h-full w-full border-0" />
-                </div>
-              ) : previewItem ? (
+            {previewItem?.kind === "image" || previewItem?.kind === "html" ? (
+              <div className="flex-1 overflow-auto p-4">
+                {downloadError && <p role="alert" className="mb-2 text-xs text-[var(--status-danger)]">{downloadError}</p>}
+                {previewItem.kind === "image" ? (
+                  <div className="flex min-h-[300px] items-center justify-center">
+                    <RichArtifact item={previewItem} className="max-h-[75vh] w-auto rounded object-contain" />
+                  </div>
+                ) : (
+                  <div className="h-[72vh] w-full overflow-hidden rounded-lg border border-[var(--border-subtle)] bg-white">
+                    <RichArtifact item={previewItem} className="h-full w-full border-0" />
+                  </div>
+                )}
+              </div>
+            ) : previewItem ? (
+              <div className="flex min-h-0 flex-1 flex-col overflow-hidden">
+                {downloadError && <p role="alert" className="px-4 pt-3 text-xs text-[var(--status-danger)]">{downloadError}</p>}
                 <TextPreviewModalContent
                   item={previewItem}
                   onLoadedText={setLoadedText}
+                  markdownMode={mdMode}
+                  markdownFont={mdFont}
+                  markdownHeadings={markdownHeadings}
+                  showToc={showToc}
                 />
-              ) : null}
-            </div>
+              </div>
+            ) : null}
           </Dialog.Content>
         </Dialog.Portal>
       </Dialog.Root>

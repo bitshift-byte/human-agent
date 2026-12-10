@@ -17,7 +17,8 @@ from human_agent.contracts import (
 _SESSION_SELECT = """
     SELECT s.session_id, s.title, s.created_at, s.updated_at,
         COALESCE((SELECT SUM(t.pending_approvals) FROM workspace_turns AS t
-            WHERE t.session_id = s.session_id AND t.pending_approvals > 0), 0) AS pending_approvals
+            WHERE t.session_id = s.session_id AND t.pending_approvals > 0), 0) AS pending_approvals,
+        COALESCE(s.pinned, 0) AS pinned
     FROM workspace_sessions AS s
 """
 _ARTIFACT_PATH = re.compile(
@@ -101,6 +102,8 @@ class SQLiteConversationStore:
             self._conn.execute("BEGIN IMMEDIATE")
             if "revision" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(workspace_artifacts)")}:
                 self._conn.execute("ALTER TABLE workspace_artifacts ADD COLUMN revision TEXT")
+            if "pinned" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(workspace_sessions)")}:
+                self._conn.execute("ALTER TABLE workspace_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
             self._backfill_turn_index()
 
     def _backfill_turn_index(self) -> None:
@@ -131,17 +134,23 @@ class SQLiteConversationStore:
             self._conn.executemany("DELETE FROM workspace_turns_fts WHERE rowid = ?", [(v[0],) for v in updates])
             self._conn.executemany(_INSERT_FTS, updates)
 
+    @staticmethod
+    def _session(row: sqlite3.Row) -> ChatSession:
+        raw = dict(row)
+        raw["pinned"] = bool(raw.get("pinned", 0))
+        return ChatSession(**raw)
+
     def list_sessions(self) -> list[ChatSession]:
         with self._lock:
             rows = self._conn.execute(
-                _SESSION_SELECT + " ORDER BY s.updated_at DESC, s.last_sequence DESC, s.rowid DESC"
+                _SESSION_SELECT + " ORDER BY COALESCE(s.pinned, 0) DESC, s.updated_at DESC, s.last_sequence DESC, s.rowid DESC"
             ).fetchall()
-        return [ChatSession(**dict(row)) for row in rows]
+        return [self._session(row) for row in rows]
 
     def get_session(self, session_id: str) -> ChatSession | None:
         with self._lock:
             row = self._conn.execute(_SESSION_SELECT + " WHERE s.session_id = ?", (session_id,)).fetchone()
-        return ChatSession(**dict(row)) if row else None
+        return self._session(row) if row else None
 
     def create_session(self, session_id: str, title: str = "新建对话") -> tuple[ChatSession, bool]:
         now = utc_now_iso()
@@ -154,6 +163,98 @@ class SQLiteConversationStore:
             session = self.get_session(session_id)
             assert session is not None
             return session, cursor.rowcount == 1
+
+    def update_session(
+        self, session_id: str, *, title: str | None = None, pinned: bool | None = None,
+    ) -> ChatSession | None:
+        with self._lock, self._conn:
+            if self.get_session(session_id) is None:
+                return None
+            updates: list[str] = []
+            params: list[Any] = []
+            if title is not None:
+                cleaned = " ".join(title.split())[:80]
+                if cleaned:
+                    updates.append("title = ?")
+                    params.append(cleaned)
+            if pinned is not None:
+                updates.append("pinned = ?")
+                params.append(1 if pinned else 0)
+            if updates:
+                params.append(session_id)
+                self._conn.execute(
+                    f"UPDATE workspace_sessions SET {', '.join(updates)} WHERE session_id = ?",
+                    params,
+                )
+            return self.get_session(session_id)
+
+    def delete_session(self, session_id: str) -> bool:
+        with self._lock, self._conn:
+            existing = self.get_session(session_id)
+            if existing is None:
+                return False
+            seqs = [
+                row["sequence"]
+                for row in self._conn.execute(
+                    "SELECT sequence FROM workspace_turns WHERE session_id = ?", (session_id,),
+                ).fetchall()
+            ]
+            if seqs:
+                self._conn.executemany(
+                    "DELETE FROM workspace_turns_fts WHERE rowid = ?", [(seq,) for seq in seqs],
+                )
+            self._conn.execute("DELETE FROM workspace_turns WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM workspace_context WHERE session_id = ?", (session_id,))
+            self._conn.execute("DELETE FROM workspace_sessions WHERE session_id = ?", (session_id,))
+            return True
+
+    def search_sessions(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
+        cleaned = query.strip()
+        if not cleaned:
+            return []
+        keyword = cleaned.casefold()
+        results: list[dict[str, Any]] = []
+        seen_sessions: set[str] = set()
+        with self._lock:
+            title_rows = self._conn.execute(
+                _SESSION_SELECT + " WHERE conversation_casefold(s.title) LIKE ? ORDER BY COALESCE(s.pinned, 0) DESC, s.updated_at DESC LIMIT ?",
+                (f"%{keyword}%", limit),
+            ).fetchall()
+            for row in title_rows:
+                sess = self._session(row)
+                seen_sessions.add(sess.session_id)
+                results.append({
+                    "session_id": sess.session_id,
+                    "title": sess.title,
+                    "updated_at": sess.updated_at,
+                    "pinned": sess.pinned,
+                    "snippet": "",
+                    "match_type": "title",
+                })
+        remaining = max(0, limit - len(results))
+        if remaining > 0:
+            turn_hits = self.search_workspace_turns(query=cleaned, limit=max(remaining * 2, 10))
+            for hit in turn_hits:
+                sid = hit["session_id"]
+                if sid in seen_sessions:
+                    continue
+                sess = self.get_session(sid)
+                if sess is None:
+                    continue
+                seen_sessions.add(sid)
+                snippet = (hit.get("user_text") or hit.get("assistant_reply_summary") or "").strip()
+                results.append({
+                    "session_id": sess.session_id,
+                    "title": sess.title,
+                    "updated_at": sess.updated_at,
+                    "pinned": sess.pinned,
+                    "snippet": snippet[:140],
+                    "sequence": hit.get("sequence"),
+                    "match_type": "message",
+                })
+                if len(results) >= limit:
+                    break
+        return results
 
     def add_turn(self, turn: ChatTurn) -> tuple[ChatTurn, bool]:
         with self._lock, self._conn:

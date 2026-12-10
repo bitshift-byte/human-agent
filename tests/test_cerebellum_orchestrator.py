@@ -282,3 +282,88 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
             ]))
             self.assertTrue(ro.success, ro.one_line_summary)
             self.assertEqual(decisions, [])
+
+    async def test_parallel_specialists_align_through_the_board_tools(self):
+        from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools
+
+        seen = {}
+
+        async def execute(ticket):
+            tools = {tool.name: tool for tool in build_collab_tools(ticket.collab_board_path, ticket.notes_path)}
+            spec = ticket.worktree
+            if ticket.step_id == "left":
+                await asyncio.sleep(0.05)
+                tools["post_collab_note"].invoke({"note": "POST /login 返回 access_token\n不要使用 token 字段"})
+                await asyncio.sleep(0.6)
+                content = "access_token"
+            else:
+                board = ""
+                for _ in range(60):
+                    board = tools["read_collab_board"].invoke({})
+                    if "access_token" in board:
+                        break
+                    await asyncio.sleep(0.05)
+                seen["board"] = board
+                content = "uses access_token" if "access_token" in board else "guessed token"
+            (Path(spec.worktree_path) / ticket.scope_paths[0]).write_text(content)
+            sha, files, _ = self.manager.inspect_changes(spec)
+            return OrganResult(ticket.task_id, ticket.organ_id, True, "ok", worktree=spec,
+                               commit_sha=sha, changed_files=files, branch_name=spec.branch_name)
+
+        self.cerebellum._execute_step = execute
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_align", "align contract", [
+            LimbStepSpec("left", "organ_codex", "define api", scope_paths=["left.txt"]),
+            LimbStepSpec("right", "organ_opencode", "use api", scope_paths=["right.txt"]),
+        ]))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertIn("## 共享契约与交接备忘", seen["board"])
+        self.assertIn("left · organ_codex", seen["board"])
+        self.assertEqual((self.repo / "right.txt").read_text(), "uses access_token")
+
+    async def test_board_keeps_every_note_and_rewrites_do_not_duplicate(self):
+        plan = LimbPlan("plan_notes", "notes", [LimbStepSpec("a", "organ_codex", "a", scope_paths=["left.txt"])])
+        board_path = Path(self.board.init_plan_board(plan))
+        note = Path(self.board.note_path("plan_notes", "a"))
+        note.write_text("第一条契约\n")
+        self.board.collect_note("plan_notes", "a")
+        with note.open("a") as stream:
+            stream.write("第二条契约\n")
+        self.assertEqual(self.board.collect_note("plan_notes", "a"), "第二条契约")
+        note.write_text("第二条契约\n第三条契约\n")
+        self.board.collect_note("plan_notes", "a")
+        self.board.collect_note("plan_notes", "a")
+        text = board_path.read_text()
+        for line in ("第一条契约", "第二条契约", "第三条契约"):
+            self.assertEqual(text.count(line), 1, text)
+
+    async def test_builtin_specialists_have_readable_plan_labels(self):
+        self.cerebellum._organ_ids = frozenset({"organ_search_eyes", "organ_code_hands"})
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_labels", "inspect", [
+            LimbStepSpec("find", "organ_search_eyes", "find", expected_result="inspect", read_only=True),
+            LimbStepSpec("check", "organ_code_hands", "check", depends_on=["find"],
+                         expected_result="inspect", read_only=True),
+        ]))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertIn("检索专员", result.one_line_summary)
+        self.assertIn("代码专员", result.one_line_summary)
+
+    async def test_collab_tools_are_bound_to_exactly_two_files(self):
+        from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools
+
+        self.assertEqual(build_collab_tools(None, None), [])
+        with tempfile.TemporaryDirectory() as folder:
+            board, note = Path(folder) / "board.md", Path(folder) / "note.txt"
+            board.write_text("# board\n")
+            note.write_text("")
+            tools = {tool.name: tool for tool in build_collab_tools(str(board), str(note))}
+            self.assertEqual(set(tools), {"read_collab_board", "post_collab_note"})
+            self.assertEqual(tools["read_collab_board"].invoke({}), "# board\n")
+            tools["post_collab_note"].invoke({"note": "字段\n名称 access_token"})
+            self.assertEqual(note.read_text(), "字段 名称 access_token\n")
+            link = Path(folder) / "link.txt"
+            link.symlink_to(note)
+            bound = {tool.name: tool for tool in build_collab_tools(str(board), str(link))}
+            self.assertIn("无法写入", bound["post_collab_note"].invoke({"note": "x"}))
+            note.write_text("x" * 4000)
+            self.assertIn("已满", tools["post_collab_note"].invoke({"note": "y"}))
+

@@ -33,6 +33,7 @@ class EventKind(str, Enum):
     SPINAL_RELEASED = "spinal_released"
     APPROVAL_RESOLVED = "approval_resolved"
     SYNAPSE_UPDATED = "synapse_updated"
+    BOARD_UPDATED = "board_updated"
     SLEEP_REPORT = "sleep_report"
     CRON_TICK = "cron_tick"
 

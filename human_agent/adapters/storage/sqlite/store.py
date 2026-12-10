@@ -63,6 +63,9 @@ class SQLiteGraphStore:
         synapse_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(synapses)")}
         if "last_decay_night" not in synapse_columns:
             self._conn.execute("ALTER TABLE synapses ADD COLUMN last_decay_night TEXT")
+        note_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(limb_plan_notes)")}
+        if "created_at" not in note_columns:
+            self._conn.execute("ALTER TABLE limb_plan_notes ADD COLUMN created_at TEXT NOT NULL DEFAULT ''")
         fts_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(neurons_fts)")}
         legacy_fts = not {"single_cues", "cluster_tokens"} <= fts_columns
         index_version = self._conn.execute("PRAGMA user_version").fetchone()[0]

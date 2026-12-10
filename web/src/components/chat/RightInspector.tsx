@@ -1,14 +1,16 @@
 import { useId, useRef, type KeyboardEvent } from "react";
-import { Activity, Brain, X } from "lucide-react";
+import { Activity, Brain, Network, X } from "lucide-react";
 import { NeuralInspector } from "@/components/chat/NeuralInspector";
 import { SpecialistLivePane } from "@/components/chat/SpecialistLivePane";
+import { ProprioceptionPanel } from "@/components/collab/ProprioceptionPanel";
 import { Button } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
 import { useNeuralStore } from "@/store/useNeuralStore";
 
 const TABS = [
   { id: "specialist", label: "专员实况", Icon: Activity },
-  { id: "memory", label: "本轮记忆", Icon: Brain },
+  { id: "board", label: "协作看板", Icon: Network },
+  { id: "memory", label: "上下文与记忆", Icon: Brain },
 ] as const;
 
 type InspectorTab = typeof TABS[number]["id"];
@@ -24,15 +26,22 @@ export function RightInspector({
 }) {
   const tab = useNeuralStore((s) => s.rightPanelTab);
   const setTab = useNeuralStore((s) => s.setRightPanelTab);
+  const hasRunningBoard = useNeuralStore((s) =>
+    s.collabPlans.some((p) => p.status === "running" || p.status === "waiting_approval")
+  );
   const uniqueId = useId();
   const tabButtons = useRef<Partial<Record<InspectorTab, HTMLButtonElement>>>({});
 
   const handleTabKey = (event: KeyboardEvent<HTMLButtonElement>, selected: InspectorTab) => {
+    const order: InspectorTab[] = ["specialist", "board", "memory"];
+    const idx = order.indexOf(selected);
     let next: InspectorTab;
     switch (event.key) {
       case "ArrowLeft":
+        next = order[(idx - 1 + order.length) % order.length];
+        break;
       case "ArrowRight":
-        next = selected === "memory" ? "specialist" : "memory";
+        next = order[(idx + 1) % order.length];
         break;
       case "Home":
         next = "specialist";
@@ -78,6 +87,9 @@ export function RightInspector({
               >
                 <Icon className={cn("hidden size-3.5 shrink-0 @[244px]:block", selected && "text-[var(--accent-neural)]")} aria-hidden="true" />
                 {label}
+                {id === "board" && hasRunningBoard && (
+                  <span className="size-1.5 rounded-full bg-[var(--accent-neural)] animate-pulse" aria-hidden="true" />
+                )}
               </button>
             );
           })}
@@ -94,6 +106,15 @@ export function RightInspector({
         className={cn("min-h-0 min-w-0 flex-1", tab === "specialist" && "flex flex-col")}
       >
         <SpecialistLivePane visible={tab === "specialist"} onJumpToApproval={onJumpToApproval} />
+      </div>
+      <div
+        id={`${uniqueId}-panel-board`}
+        role="tabpanel"
+        aria-labelledby={`${uniqueId}-tab-board`}
+        hidden={tab !== "board"}
+        className={cn("min-h-0 min-w-0 flex-1", tab === "board" && "flex flex-col")}
+      >
+        <ProprioceptionPanel visible={tab === "board"} />
       </div>
       <div
         id={`${uniqueId}-panel-memory`}

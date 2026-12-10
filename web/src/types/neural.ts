@@ -17,6 +17,7 @@ export type EventKind =
   | "spinal_released"
   | "approval_resolved"
   | "synapse_updated"
+  | "board_updated"
   | "sleep_report"
   | "cron_tick";
 
@@ -160,6 +161,98 @@ export interface ActiveTaskItem {
   organ_origin?: OrganOrigin;
 }
 
+export interface WorkingStateDecision {
+  text: string;
+  episode_id?: string;
+}
+
+export interface WorkingStateMilestone {
+  summary: string;
+  episode_ids: string[];
+}
+
+export interface WorkingStateCard {
+  topic_id: string;
+  project_key: string;
+  title: string;
+  goal: string;
+  constraints: string[];
+  decisions: WorkingStateDecision[];
+  rejected_options: string[];
+  open_questions: string[];
+  key_artifacts: string[];
+  compacted_milestones: WorkingStateMilestone[];
+  excluded_episode_ids: string[];
+  last_compacted_seq: number;
+  updated_at: string;
+}
+
+export interface RecalledEpisode {
+  episode_id: string;
+  session_id: string;
+  topic_id: string;
+  title: string;
+  summary: string;
+  artifact_paths: string[];
+  created_at: string;
+  score: number;
+  age_hours: number;
+  reason: string;
+}
+
+export interface BiTemporalEdge {
+  edge_id: string;
+  src_id: string;
+  relation: string;
+  dst_id: string;
+  fact_text: string;
+  source_episode_id: string | null;
+  confidence: number;
+  weight: number;
+  valid_from: string;
+  valid_until: string | null;
+  superseded_by: string | null;
+  recorded_at: string;
+}
+
+export interface ContextTokenBudget {
+  total_limit: number;
+  zone_a_tokens: number;
+  zone_b_tokens: number;
+  zone_c_tokens: number;
+  zone_d_tokens: number;
+  zone_e_tokens: number;
+  used_total: number;
+}
+
+export interface MemoryContextBundle {
+  topic_id: string;
+  project_key: string;
+  working_state: WorkingStateCard;
+  recent_episodes: RecalledEpisode[];
+  active_facts: BiTemporalEdge[];
+  historical_facts: BiTemporalEdge[];
+  hot_turns: Array<{ role: string; content: string }>;
+  budget: ContextTokenBudget;
+  assembly_ms: number;
+}
+
+export interface MemoryEpisodeDetail {
+  episode_id: string;
+  session_id: string;
+  topic_id: string;
+  project_key: string;
+  sequence: number;
+  user_text: string;
+  assistant_text: string;
+  summary: string;
+  artifact_paths: string[];
+  importance: number;
+  stability_hours: number;
+  access_count: number;
+  created_at: string;
+}
+
 export interface DesktopSnapshot {
   baseline_rules: string;
   task_board: ActiveTaskItem[];
@@ -192,9 +285,51 @@ export interface DesktopSnapshot {
     display_name: string;
     core_summary: string;
   }>;
+  memory_context?: MemoryContextBundle | null;
 }
 
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "interrupted";
+export type ApprovalKind = "generic" | "merge" | "git_baseline" | "peer" | "command";
+
+export interface TurnAttachment {
+  attachment_id: string;
+  name: string;
+  rel_path: string;
+  mime: string;
+  size: number;
+}
+
+export interface TurnMetrics {
+  input_tokens?: number;
+  output_tokens?: number;
+  cached_tokens?: number;
+  total_tokens?: number;
+  elapsed_ms?: number;
+  model?: string;
+}
+
+export interface EnvironmentSummary {
+  workspace_name: string;
+  workspace_path: string;
+  git_branch: string | null;
+  git_dirty_count: number;
+  sandbox_mode: string;
+}
+
+export interface SessionSearchResult {
+  session_id: string;
+  title: string;
+  updated_at: string;
+  pinned?: boolean;
+  snippet: string;
+  sequence?: number;
+  match_type: "title" | "message";
+}
+
+export interface WorkspaceFileItem {
+  path: string;
+  name: string;
+}
 
 export interface HeldApproval {
   task_id: string;
@@ -205,6 +340,10 @@ export interface HeldApproval {
   instruction: string;
   reason: string;
   matched_rule?: string;
+  approval_kind?: ApprovalKind;
+  allow_session_grant?: boolean;
+  decision_feedback?: string | null;
+  grant_scope?: "once" | "session_rule" | null;
   status?: ApprovalStatus;
   resolved?: "approved" | "rejected" | "interrupted" | null;
 }
@@ -226,6 +365,7 @@ export interface StatusSnapshot {
   held_approvals: HeldApproval[];
   deferred_yellow: string[];
   registered_organs: RegisteredOrgan[];
+  environment?: EnvironmentSummary;
 }
 
 export interface NeuralEvent {
@@ -278,6 +418,7 @@ export interface WorkspaceSession {
   created_at: string;
   updated_at: string;
   pending_approvals: number;
+  pinned?: boolean;
 }
 
 export interface WorkspaceReply {
@@ -298,6 +439,11 @@ export interface WorkspaceApproval {
   instruction: string;
   reason: string;
   status: ApprovalStatus;
+  matched_rule?: string;
+  approval_kind?: ApprovalKind;
+  allow_session_grant?: boolean;
+  decision_feedback?: string | null;
+  grant_scope?: "once" | "session_rule" | null;
 }
 
 export interface WorkspaceTurn {
@@ -312,6 +458,8 @@ export interface WorkspaceTurn {
   replies: WorkspaceReply[];
   tasks: ActiveTaskItem[];
   approvals: WorkspaceApproval[];
+  attachments?: TurnAttachment[];
+  metrics?: TurnMetrics;
 }
 
 export interface WorkspaceSnapshot {
@@ -330,6 +478,83 @@ export interface WorkspacePage {
   session: WorkspaceSession;
   turns: WorkspaceTurn[];
   before: number | null;
+}
+
+export interface BoardNoteRecord {
+  seq: number;
+  plan_id: string;
+  organ_id: string;
+  note: string;
+  created_at: string;
+}
+
+export interface PlanBoardSummary {
+  plan_id: string;
+  status: string;
+  user_request: string;
+  session_id: string | null;
+  request_id: string | null;
+  step_count: number;
+  completed_count: number;
+  running_count: number;
+  note_count: number;
+  board_bytes: number;
+  updated_at: string;
+}
+
+export interface PlanStepSpec {
+  step_id: string;
+  organ_id: string;
+  organ_name: string;
+  instruction: string;
+  depends_on: string[];
+  scope_paths: string[];
+  expected_result: "inspect" | "code_change" | "verify" | string;
+  verify_command: string | null;
+  on_failure_retry_step: string | null;
+  max_retries: number;
+  read_only: boolean;
+}
+
+export interface PlanStepRecord {
+  plan_id: string;
+  step_id: string;
+  organ_id: string;
+  organ_name: string;
+  status: TaskStepStatus | string;
+  worktree_path: string | null;
+  branch_name: string | null;
+  scope_paths: string[];
+  milestone_note: string;
+  updated_at: string;
+  attempt: number;
+  detail: string;
+  artifact_paths: string[];
+}
+
+export interface PlanBoardSnapshot {
+  plan_id: string;
+  status: string;
+  updated_at: string;
+  user_request: string;
+  session_id: string | null;
+  request_id: string | null;
+  require_merge_approval: boolean;
+  verify_command: string | null;
+  step_specs: PlanStepSpec[];
+  steps: PlanStepRecord[];
+  notes: BoardNoteRecord[];
+  board_path: string;
+  board_markdown: string;
+  board_bytes: number;
+  board_in_sync: boolean;
+}
+
+export interface BoardUpdateEvent {
+  plan_id: string;
+  reason: string;
+  step_id?: string | null;
+  board: PlanBoardSnapshot | null;
 }
 
 export interface ConversationTurn {
@@ -355,4 +580,6 @@ export interface ConversationTurn {
   tasks?: ActiveTaskItem[];
   heldApproval?: HeldApproval;
   approvals?: HeldApproval[];
+  attachments?: TurnAttachment[];
+  metrics?: TurnMetrics;
 }

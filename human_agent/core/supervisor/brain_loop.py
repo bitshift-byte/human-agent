@@ -60,6 +60,7 @@ from human_agent.core.dynamic_organs import (
     WRITE_RESULTS, DynamicOrganManager, OrganPlasticityEngine, explicit_specialist_creation,
     has_specialist_gap,
 )
+from human_agent.core.memory import HippocampalMemoryEngine
 from human_agent.core.orchestration import CerebellumOrchestrator, PlanOrgan
 from human_agent.core.plasticity import SynapticPlasticity, execution_record
 from human_agent.core.spinal_guard import SpinalGuard
@@ -239,6 +240,28 @@ def _build_context_pack(
     return pack if pack.render(instruction) else None
 
 
+_SESSION_GRANTABLE_RULES = frozenset({
+    "tool_shell", "shell_command", "workspace_write", "network_fetch", "package_install",
+})
+
+
+def _approval_metadata(matched_rule: str, reason: str, instruction: str) -> dict[str, Any]:
+    if matched_rule == "merge_worktree_changes" or "合并到工单的目标分支" in reason:
+        kind = "merge"
+    elif matched_rule == "init_git_baseline" or "建立初始基线提交" in reason:
+        kind = "git_baseline"
+    elif matched_rule == "peer_consultation" or "共享空间里的同伴" in reason:
+        kind = "peer"
+    elif matched_rule in _SESSION_GRANTABLE_RULES or "命令" in reason or "shell" in matched_rule:
+        kind = "command"
+    else:
+        kind = "generic"
+    return {
+        "approval_kind": kind,
+        "allow_session_grant": matched_rule in _SESSION_GRANTABLE_RULES,
+    }
+
+
 class SupervisorBrain:
     """Central brain orchestrator communicating strictly through abstract ports and NerveBus."""
 
@@ -253,6 +276,8 @@ class SupervisorBrain:
         desktop_builder: DesktopBuilder | None = None,
         conversations: ConversationStore | None = None,
         organ_records: OrganRecordStore | None = None,
+        memory_engine: HippocampalMemoryEngine | None = None,
+        project_key: str = "default",
     ) -> None:
         self._bus = bus
         self._store = store
@@ -262,6 +287,10 @@ class SupervisorBrain:
         self._spinal = spinal_guard or SpinalGuard()
         self._conversations = conversations
         self._organ_records = organ_records
+        self._memory_engine = memory_engine
+        self._project_key = project_key or "default"
+        self._session_seq: dict[str, int] = {}
+        self._latest_memory_meta: dict[str, tuple[str, str]] = {}
         self._default_context = _ConversationContext(desktop_builder or DesktopBuilder())
         self._contexts: dict[str, _ConversationContext] = {}
 
@@ -284,6 +313,10 @@ class SupervisorBrain:
         self._active_tasks: dict[str, ActiveTaskItem] = {}
         self._recent_tasks: deque[ActiveTaskItem] = deque(maxlen=12)
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._bg_tasks_by_id: dict[str, asyncio.Task[None]] = {}
+        self._cancelled_tasks: set[str] = set()
+        self._active_turn_tasks: dict[str, asyncio.Task[None]] = {}
+        self._session_approved_rules: dict[str, set[str]] = {}
         self._answering = False
         self._tool_approvals: dict[str, _ToolApproval] = {}
         self._rejected_actions: set[tuple[str, str]] = set()
@@ -298,6 +331,65 @@ class SupervisorBrain:
     @property
     def focus_dnd_mode(self) -> bool:
         return self._focus_dnd_mode
+
+    @property
+    def memory_engine(self) -> HippocampalMemoryEngine | None:
+        return self._memory_engine
+
+    def get_latest_memory_context(self, session_id: str | None = None) -> dict[str, Any] | None:
+        if self._memory_engine is None:
+            return None
+        key = session_id or "default"
+        if key in self._latest_memory_meta:
+            scoped_topic, last_query = self._latest_memory_meta[key]
+        else:
+            ctx = self._contexts.get(key) or self._default_context
+            summaries = ctx.desktop.list_topic_summaries()
+            topic_id = summaries[0].topic_id if summaries else key
+            scoped_topic, last_query = f"{key}::{topic_id}", ""
+        bundle = self._memory_engine.assemble_context(
+            session_id=key, topic_id=scoped_topic, project_key=self._project_key, query=last_query,
+        )
+        return bundle.to_dict()
+
+    def _schedule_memory_ingest(
+        self,
+        *,
+        session_id: str | None,
+        topic_id: str,
+        user_text: str,
+        assistant_text: str,
+        artifact_paths: list[str] | None = None,
+        episode_id: str | None = None,
+    ) -> None:
+        if self._memory_engine is None or not user_text.strip():
+            return
+        sid = session_id or "default"
+        scoped_topic = f"{sid}::{topic_id or sid}"
+        safe_sid = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40]
+        scoped_episode_id = f"{episode_id}__{safe_sid}" if episode_id else None
+        seq = self._session_seq.get(sid, 0) + 1
+        self._session_seq[sid] = seq
+
+        async def _run() -> None:
+            try:
+                await asyncio.to_thread(
+                    self._memory_engine.ingest_episode,  # type: ignore[union-attr]
+                    session_id=sid,
+                    topic_id=scoped_topic,
+                    project_key=self._project_key,
+                    sequence=seq,
+                    user_text=user_text,
+                    assistant_text=assistant_text,
+                    artifact_paths=artifact_paths,
+                    episode_id=scoped_episode_id,
+                )
+            except Exception:
+                logger.exception("Async HCME v2 memory ingestion failed for %s", sid)
+
+        task = asyncio.create_task(_run(), name=f"hcme-ingest-{sid}-{seq}")
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def set_focus_dnd_mode(self, enabled: bool) -> list[str]:
         """Toggle 'read-the-room' DND mode; flushing deferred yellow notices when disabled."""
@@ -381,6 +473,16 @@ class SupervisorBrain:
         if item is not None and paths:
             item.artifact_paths = list(dict.fromkeys([*item.artifact_paths, *paths]))
             self._emit_task_progress(item)
+
+    def report_board_updated(self, plan_id: str, reason: str, step_id: str | None = None) -> None:
+        item = self._active_tasks.get(plan_id)
+        scope = _scope(item.session_id, item.request_id) if item is not None else {}
+        self._bus.emit_nowait(NeuralEvent(
+            EventKind.BOARD_UPDATED,
+            SignalLamp.GREEN,
+            "cerebellum",
+            {"plan_id": plan_id, "reason": reason, "step_id": step_id, **scope},
+        ))
 
     def register_organ(self, organ: OrganPlugin) -> None:
         """Hot-plug a body organ and ensure its motor neuron exists in the graph."""
@@ -635,6 +737,13 @@ class SupervisorBrain:
         verdict = self._spinal.check_or_hold(ticket, rule=rule)
         if verdict.allowed:
             return True
+        if (
+            verdict.matched_rule in _SESSION_GRANTABLE_RULES
+            and task.session_id
+            and verdict.matched_rule in self._session_approved_rules.get(task.session_id, set())
+        ):
+            self._spinal.pop_held_ticket(ticket.task_id)
+            return True
         decision = asyncio.get_running_loop().create_future()
         self._tool_approvals[ticket.task_id] = _ToolApproval(task_id, instruction, decision, verdict.matched_rule, attempt_id)
         task.status = "held"
@@ -648,6 +757,7 @@ class SupervisorBrain:
                 "task_id": ticket.task_id, "parent_task_id": task.task_id, "organ_id": organ_id,
                 "organ_name": task.organ_name, "user_request": task.request,
                 "instruction": instruction, "reason": verdict.reason, "matched_rule": verdict.matched_rule,
+                **_approval_metadata(verdict.matched_rule, verdict.reason, instruction),
                 **scope,
             },
         ))
@@ -666,6 +776,59 @@ class SupervisorBrain:
                      "interrupted": True, **scope},
                 ))
 
+    def cancel_task(self, task_id: str) -> dict[str, Any]:
+        """Cancel a running or held specialist task idempotently."""
+        if not task_id:
+            return {"ok": False, "status": "not_found"}
+        task = self._active_tasks.get(task_id)
+        if task is not None:
+            self._cancelled_tasks.add(task_id)
+            for approval_id, pending in list(self._tool_approvals.items()):
+                if pending.parent_task_id == task_id and not pending.decision.done():
+                    pending.decision.cancel()
+            bg = self._bg_tasks_by_id.get(task_id)
+            if bg is not None and not bg.done():
+                bg.cancel()
+            task.status = "cancelled"
+            task.one_line_status = "已由用户停止"
+            task.activity.append("已由用户停止")
+            del task.activity[:-24]
+            for feed_item in task.feed:
+                if feed_item.get("status") == "running":
+                    feed_item["status"] = "error"
+            for step in task.step_details:
+                if step.get("status") in {"pending", "running"}:
+                    step["status"] = "interrupted"
+            self._active_tasks.pop(task_id, None)
+            self._running_tickets.pop(task_id, None)
+            self._recent_tasks.appendleft(task)
+            self._emit_task_progress(task)
+            return {"ok": True, "task_id": task_id, "status": "cancelled"}
+        popped = self._spinal.pop_held_ticket(task_id)
+        if popped is not None:
+            ticket, _ = popped
+            self._held_organs.pop(task_id, None)
+            self._held_followups.pop(task_id, None)
+            self._spawn_approvals.pop(task_id, None)
+            scope = _scope(ticket.session_id, ticket.request_id)
+            self._bus.emit_nowait(NeuralEvent(
+                EventKind.SPINAL_RELEASED, SignalLamp.GREEN, "spinal_guard",
+                {"task_id": task_id, "approved": False, "interrupted": True, **scope},
+            ))
+            return {"ok": True, "task_id": task_id, "status": "cancelled"}
+        for recent in self._recent_tasks:
+            if recent.task_id == task_id:
+                return {"ok": True, "task_id": task_id, "status": recent.status}
+        return {"ok": False, "task_id": task_id, "status": "not_found"}
+
+    def cancel_turn(self, request_id: str) -> dict[str, Any]:
+        """Interrupt an in-flight supervisor reply generation."""
+        task = self._active_turn_tasks.get(request_id)
+        if task is not None and not task.done():
+            task.cancel()
+            return {"ok": True, "request_id": request_id, "status": "cancelling"}
+        return {"ok": True, "request_id": request_id, "status": "idle"}
+
     async def stop(self) -> None:
         tasks = tuple(self._bg_tasks)
         for task in tasks:
@@ -674,17 +837,28 @@ class SupervisorBrain:
 
     async def _on_user_message(self, event: NeuralEvent) -> None:
         self._answering = True
+        request_id = str(event.payload.get("request_id") or event.event_id)
+        current = asyncio.current_task()
+        if current is not None:
+            self._active_turn_tasks[request_id] = current
         try:
             await self._process_user_message(event)
             self._save_context(event.payload.get("session_id"))
+        except asyncio.CancelledError:
+            self._emit_reply("已停止本次生成。", SignalLamp.YELLOW, extra={
+                **_scope(event.payload.get("session_id"), event.payload.get("request_id")),
+                "reply_to": request_id,
+                "interrupted": True,
+            })
         except Exception:
             logger.exception("Failed to process conversation turn %s", event.event_id)
             self._emit_reply("处理这条消息时遇到错误，请重试。", SignalLamp.RED, extra={
                 **_scope(event.payload.get("session_id"), event.payload.get("request_id")),
-                "reply_to": event.payload.get("request_id") or event.event_id,
+                "reply_to": request_id,
                 "failed": True,
             })
         finally:
+            self._active_turn_tasks.pop(request_id, None)
             self._answering = False
             self._flush_notices_if_idle()
 
@@ -1026,6 +1200,27 @@ class SupervisorBrain:
                 peer for peer in self._peers.candidates(f"{peer_id} {PEER_CAPABILITY_LABELS[capability]}")
                 if peer.peer_id == peer_id and peer.capability == capability
             ]
+        if self._memory_engine is not None:
+            try:
+                sid = session_id or "default"
+                scoped_topic = f"{sid}::{desktop.topic_id or sid}"
+                bundle = await asyncio.to_thread(
+                    self._memory_engine.assemble_context,
+                    session_id=sid,
+                    topic_id=scoped_topic,
+                    project_key=self._project_key,
+                    query=text,
+                    recent_turns_fallback=desktop.recent_turns,
+                )
+                mc = bundle.to_dict()
+                self._latest_memory_meta[sid] = (scoped_topic, text)
+                desktop = replace(
+                    desktop,
+                    memory_context=mc,
+                    recent_turns=bundle.hot_turns if len(bundle.hot_turns) >= len(desktop.recent_turns) else desktop.recent_turns,
+                )
+            except Exception:
+                logger.exception("HCME v2 fast-path context assembly failed")
         self._emit_desktop(desktop, scope)
         if wake_message:
             context.last_dynamic_pass.pop(desktop.topic_id, None)
@@ -1161,6 +1356,13 @@ class SupervisorBrain:
                 session_id=session_id, request_id=reply_to, context_pack=context_pack, verify_command=plan.verify_command,
                 expected_result="code_change" if any(step.expected_result == "code_change" for step in plan.steps) else "inspect",
             )
+            self._schedule_memory_ingest(
+                session_id=session_id,
+                topic_id=desktop.topic_id,
+                user_text=text,
+                assistant_text=reply_text,
+                episode_id=f"ep_{reply_to}",
+            )
             self._dispatch_or_hold(self._plan_organ, ticket, reply_text, saved_habit_summary, reply_to)
             return
         organ = None
@@ -1227,9 +1429,23 @@ class SupervisorBrain:
             )
             if decision.spawn_specialist and self._dispatch_trial(decision.spawn_specialist, ticket, organ):
                 return
+            self._schedule_memory_ingest(
+                session_id=session_id,
+                topic_id=desktop.topic_id,
+                user_text=text,
+                assistant_text=reply_text,
+                episode_id=f"ep_{reply_to}",
+            )
             self._dispatch_or_hold(organ, ticket, reply_text, saved_habit_summary, reply_to)
         else:
             context.desktop.append_turn("assistant", reply_text, topic_id=desktop.topic_id, request_id=reply_to)
+            self._schedule_memory_ingest(
+                session_id=session_id,
+                topic_id=desktop.topic_id,
+                user_text=text,
+                assistant_text=reply_text,
+                episode_id=f"ep_{reply_to}",
+            )
             self._emit_reply(reply_text, SignalLamp.YELLOW, extra={
                 "reply_to": reply_to, **scope,
             })
@@ -1283,6 +1499,7 @@ class SupervisorBrain:
                     "task_id": approval.task_id, "organ_id": ticket.organ_id, "organ_name": proposal.display_name,
                     "user_request": ticket.user_request, "instruction": approval.instruction,
                     "reason": verdict.reason, "matched_rule": verdict.matched_rule,
+                    **_approval_metadata(verdict.matched_rule, verdict.reason, approval.instruction),
                     **({"parent_task_id": existing.task_id} if existing else {}), **scope,
                 }))
                 self._emit_reply(message, SignalLamp.RED, extra={
@@ -1345,6 +1562,7 @@ class SupervisorBrain:
                         "instruction": ticket.approval_instruction,
                         "reason": verdict.reason,
                         "matched_rule": verdict.matched_rule,
+                        **_approval_metadata(verdict.matched_rule, verdict.reason, ticket.approval_instruction),
                         **scope,
                     },
                 )
@@ -1402,13 +1620,25 @@ class SupervisorBrain:
 
         bg = asyncio.create_task(self._execute_organ_isolated(organ, ticket), name=f"organ-{ticket.task_id}")
         self._bg_tasks.add(bg)
-        bg.add_done_callback(self._bg_tasks.discard)
+        self._bg_tasks_by_id[ticket.task_id] = bg
+
+        def _cleanup_bg(done: asyncio.Task[None], tid: str = ticket.task_id) -> None:
+            self._bg_tasks.discard(done)
+            if self._bg_tasks_by_id.get(tid) is done:
+                self._bg_tasks_by_id.pop(tid, None)
+
+        bg.add_done_callback(_cleanup_bg)
 
     async def _execute_organ_isolated(self, organ: OrganPlugin, ticket: OrganTicket) -> None:
         try:
             result = await organ.execute(ticket)
             if not result.used_edge_ids:
                 result.used_edge_ids = list(ticket.used_edge_ids)
+        except asyncio.CancelledError:
+            self._cancelled_tasks.discard(ticket.task_id)
+            self._spinal_violations.discard(ticket.task_id)
+            self._rejected_actions = {key for key in self._rejected_actions if key[0] != ticket.task_id}
+            return
         except Exception:
             logger.exception("Organ task failed: %s", ticket.task_id)
             result = OrganResult(
@@ -1419,6 +1649,9 @@ class SupervisorBrain:
                 lamp=SignalLamp.RED,
                 used_edge_ids=list(ticket.used_edge_ids), exit_code=-1,
             )
+        if ticket.task_id in self._cancelled_tasks or ticket.task_id not in self._active_tasks:
+            self._cancelled_tasks.discard(ticket.task_id)
+            return
         task = self._active_tasks[ticket.task_id]
         result.approval_denied |= any(parent == ticket.task_id for parent, _ in self._rejected_actions)
         result.spinal_violation |= ticket.task_id in self._spinal_violations
@@ -1710,6 +1943,14 @@ class SupervisorBrain:
                 message = "。".join([*facts, *([summary] if summary and not any(summary.startswith(fact) for fact in facts) else [])])
                 if not message.endswith(("。", "！", "？", ".", "!", "?")):
                     message += "。"
+        self._schedule_memory_ingest(
+            session_id=ticket.session_id,
+            topic_id=ticket.topic_id,
+            user_text=ticket.user_request or ticket.instruction,
+            assistant_text=message,
+            artifact_paths=list(result.artifact_paths),
+            episode_id=f"ep_{ticket.request_id}" if ticket.request_id else None,
+        )
         self._deliver_organ_result({
             "session_id": ticket.session_id, "request_id": ticket.request_id, "topic_id": ticket.topic_id,
             "peer_id": ticket.peer_id, "peer_capability": ticket.peer_capability, "task_id": task.task_id,
@@ -1765,14 +2006,30 @@ class SupervisorBrain:
     async def _on_approval_resolved(self, event: NeuralEvent) -> None:
         task_id = str(event.payload.get("task_id", ""))
         approved = event.payload.get("approved") is True
+        feedback = str(event.payload.get("feedback") or "").strip()[:500]
+        grant_scope = event.payload.get("grant_scope")
         popped = self._spinal.pop_held_ticket(task_id)
         if popped is None:
             return
 
-        ticket, _ = popped
+        ticket, verdict = popped
         pending = self._tool_approvals.pop(task_id, None)
+        effective_scope: str | None = None
+        if approved and grant_scope == "session_rule":
+            rule_name = pending.rule if pending is not None else verdict.matched_rule
+            if rule_name in _SESSION_GRANTABLE_RULES and ticket.session_id:
+                self._session_approved_rules.setdefault(ticket.session_id, set()).add(rule_name)
+                effective_scope = "session_rule"
+            else:
+                effective_scope = "once"
+        elif approved:
+            effective_scope = "once"
         scope = _scope(ticket.session_id, ticket.request_id)
-        release = {"task_id": task_id, "approved": approved, **scope}
+        release: dict[str, Any] = {
+            "task_id": task_id, "approved": approved, **scope,
+            **({"feedback": feedback} if feedback else {}),
+            **({"grant_scope": effective_scope} if effective_scope else {}),
+        }
         spawn = self._spawn_approvals.pop(task_id, None)
         if spawn and spawn.existing:
             release["parent_task_id"] = spawn.existing.task_id
@@ -1812,8 +2069,16 @@ class SupervisorBrain:
             task = self._active_tasks.get(parent_id)
             if task and not any(p.parent_task_id == parent_id for p in self._tool_approvals.values()):
                 task.status = "running"
-                step = "工具已获批准" if approved else "工具已拒绝，正在检查可行操作"
+                step = (
+                    "工具已获批准"
+                    if approved
+                    else (f"工具已拒绝（意见：{feedback}）" if feedback else "工具已拒绝，正在检查可行操作")
+                )
                 self.report_task_progress(parent_id, task.organ_id, step)
+            if not approved and feedback and ticket.session_id:
+                self._context(ticket.session_id).desktop.append_turn(
+                    "user", f"拒绝审批意见：{feedback}", topic_id=ticket.topic_id, request_id=ticket.request_id,
+                )
             if not pending.decision.done():
                 pending.decision.set_result(approved)
             return
@@ -1848,7 +2113,13 @@ class SupervisorBrain:
             )
             self._recent_tasks.appendleft(item)
             self._emit_task_progress(item)
-            self._emit_reply("好的，任务已取消。", SignalLamp.YELLOW, extra={"task_id": task_id, **scope})
+            reply_msg = f"已取消任务并记录你的意见：{feedback}" if feedback else "好的，任务已取消。"
+            if feedback and ticket.session_id:
+                self._context(ticket.session_id).desktop.append_turn(
+                    "user", f"拒绝审批意见：{feedback}", topic_id=ticket.topic_id, request_id=ticket.request_id,
+                )
+                self._save_context(ticket.session_id)
+            self._emit_reply(reply_msg, SignalLamp.YELLOW, extra={"task_id": task_id, **scope})
 
     async def _on_cron_tick(self, event: NeuralEvent) -> None:
         check_name = str(event.payload.get("check_name", "日常健康巡检"))

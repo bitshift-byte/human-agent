@@ -139,6 +139,7 @@ class DesktopSnapshot:
     manual_specialist_available: bool = False
     specialist_gap: bool = False
     allow_auto_cli: bool = False
+    memory_context: dict[str, Any] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -163,6 +164,7 @@ class DesktopSnapshot:
             "recall_available": self.recall_available,
             "recall_notice": self.recall_notice,
             "specialist_gap": self.specialist_gap,
+            **({"memory_context": self.memory_context} if self.memory_context is not None else {}),
         }
 
 

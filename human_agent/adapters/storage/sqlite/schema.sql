@@ -93,7 +93,8 @@ CREATE TABLE IF NOT EXISTS limb_plan_notes (
     seq INTEGER PRIMARY KEY,
     plan_id TEXT NOT NULL REFERENCES limb_plans(plan_id),
     organ_id TEXT NOT NULL,
-    note TEXT NOT NULL
+    note TEXT NOT NULL,
+    created_at TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS ix_limb_plan_notes ON limb_plan_notes(plan_id, seq);
 

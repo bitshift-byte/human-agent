@@ -6,6 +6,7 @@ from .dynamic_organ_store import DynamicOrganStore
 from .embedder import EmbeddingProvider
 from .graph_store import GraphStore
 from .llm_client import LLMClient, OrganResultReviewer, TopicRouter
+from .memory_store import MemoryEngineStore
 from .organ_plugin import OrganPlugin
 from .organ_records import OrganRecordStore
 from .peer_collaboration import PeerCollaboration
@@ -31,6 +32,7 @@ __all__ = [
     "DynamicOrganStore",
     "OrganResultReviewer",
     "LLMClient",
+    "MemoryEngineStore",
     "OrganPlugin",
     "OrganRecordStore",
     "PeerCardReceiver",

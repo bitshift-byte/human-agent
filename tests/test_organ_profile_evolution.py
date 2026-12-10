@@ -72,6 +72,18 @@ class OrganEvolutionTest(unittest.IsolatedAsyncioTestCase):
                                 for edge in edges))
         self.assertEqual(self.distiller.run(), [])
 
+    async def test_builtin_specialist_combo_is_learned_without_cli_profile_stats(self):
+        for organ in ("organ_search_eyes", "organ_code_hands"):
+            self.graph.upsert_neuron(Neuron(organ, NeuronType.ORGAN, organ, [organ], "内置专员"))
+        combo = ["organ_search_eyes", "organ_code_hands"]
+        self.records.save_execution_record(self.evidence("builtin_plan", organ="organ_code_hands", combo=combo))
+        self.distiller.run()
+        habits = [node for node in self.graph.list_neurons() if (node.topic_key or "").startswith("cli_combo_")]
+        self.assertEqual(len(habits), 1)
+        self.assertIn("检索专员", habits[0].core_summary)
+        self.assertIn("代码专员", habits[0].core_summary)
+        self.assertEqual(self.records.organ_stats("organ_code_hands"), {})
+
     async def test_profile_and_processed_cursor_share_one_transaction(self):
         record = self.evidence("pending")
         self.records.save_execution_record(record)

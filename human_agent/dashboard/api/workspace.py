@@ -8,13 +8,14 @@ from typing import Any
 
 from human_agent.contracts import (
     ActiveTaskItem, ChatApproval, ChatReply, ChatTurn, EventKind, NeuralEvent,
-    compact_task_feedback, display_command_summary, display_tool_path, restore_legacy_plan_feedback,
+    display_command_summary, display_tool_path, restore_legacy_plan_feedback,
 )
 from human_agent.ports import GraphStore
 
 
 TURN_EVENT_KINDS = {
     EventKind.NEURON_ACTIVATED,
+    EventKind.LLM_TRACE,
     EventKind.BRAIN_REPLY,
     EventKind.ORGAN_DISPATCH,
     EventKind.ORGAN_PROGRESS,
@@ -23,7 +24,6 @@ TURN_EVENT_KINDS = {
     EventKind.SPINAL_RELEASED,
 }
 _TOOL_TYPES = {"action", "command", "read", "search", "status", "verify", "web", "write"}
-_CHAT_FEEDBACK_LIMIT = 180
 _COMMAND_ACTIVITY = ("执行命令", "执行终端操作", "终端操作结束", "已完成 shell", "已完成 bash")
 _PATH_ACTIVITY = (
     "读取文件", "写入文件", "修改文件", "查看目录", "核对原文", "更新工作树文件", "更新文件",
@@ -93,7 +93,7 @@ def display_task(task: dict[str, Any], workspace: Path | None) -> dict[str, Any]
 def completion_feedback_preview(task: ActiveTaskItem, text: str) -> str:
     if task.step_details:
         return restore_legacy_plan_feedback(task, text) or text
-    return compact_task_feedback(text, _CHAT_FEEDBACK_LIMIT) if len(text) > _CHAT_FEEDBACK_LIMIT else text
+    return text
 
 
 def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspace: Path | None = None) -> None:
@@ -105,13 +105,28 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
                 **{key: payload[key] for key in ("cue_text", "seed_ids", "top_nodes", "traversed_edges", "elapsed_ms")},
                 "synapses": [synapse.to_dict() for synapse in traversed],
             }
+        case EventKind.LLM_TRACE:
+            metrics = dict(turn.metrics)
+            for key in ("input_tokens", "output_tokens", "cached_tokens", "total_tokens"):
+                val = payload.get(key)
+                if isinstance(val, int) and val >= 0:
+                    metrics[key] = metrics.get(key, 0) + val
+            elapsed = payload.get("elapsed_ms") or payload.get("latency_ms")
+            if isinstance(elapsed, (int, float)) and elapsed >= 0:
+                metrics["elapsed_ms"] = round(float(metrics.get("elapsed_ms", 0)) + float(elapsed), 1)
+            if model := payload.get("model"):
+                metrics["model"] = str(model)
+            turn.metrics = metrics
         case EventKind.BRAIN_REPLY:
             turn.replies.append(ChatReply(
                 event.event_id, payload["text"], event.created_at, event.lamp.name.lower(),
                 task_id=payload.get("task_id"), approval_id=payload.get("held_task_id"),
             ))
             if turn.status == "pending" and payload.get("reply_to") == turn.request_id:
-                turn.status = "failed" if payload.get("failed") else "replied"
+                if payload.get("interrupted"):
+                    turn.status = "interrupted"
+                else:
+                    turn.status = "failed" if payload.get("failed") else "replied"
         case EventKind.ORGAN_DISPATCH | EventKind.ORGAN_PROGRESS | EventKind.ORGAN_RESULT:
             item = payload if event.kind == EventKind.ORGAN_DISPATCH else payload["task"]
             task = ActiveTaskItem(**display_task(item, workspace))
@@ -126,9 +141,15 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
             else:
                 turn.tasks.append(task)
         case EventKind.SPINAL_HOLD:
+            kind = payload.get("approval_kind")
+            if kind not in ("generic", "merge", "git_baseline", "peer", "command"):
+                kind = "generic"
             turn.approvals.append(ChatApproval(
                 payload["task_id"], payload["organ_name"], payload["user_request"], payload["instruction"],
                 payload["reason"], event.created_at, parent_task_id=payload.get("parent_task_id"),
+                matched_rule=str(payload.get("matched_rule") or ""),
+                approval_kind=kind,
+                allow_session_grant=bool(payload.get("allow_session_grant", False)),
             ))
         case EventKind.SPINAL_RELEASED:
             for approval in turn.approvals:
@@ -137,4 +158,8 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
                         approval.status = "interrupted"
                     else:
                         approval.status = "approved" if payload["approved"] else "rejected"
+                    if feedback := payload.get("feedback"):
+                        approval.decision_feedback = str(feedback)
+                    if (scope := payload.get("grant_scope")) in ("once", "session_rule"):
+                        approval.grant_scope = scope
                     break

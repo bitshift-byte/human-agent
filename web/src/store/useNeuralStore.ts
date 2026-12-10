@@ -4,18 +4,28 @@ import { openEventStream, type AppEventStream } from "@/lib/eventStream";
 import type {
   ActivationTrace,
   ActiveTaskItem,
+  BoardUpdateEvent,
   ConversationTurn,
   DesktopSnapshot,
+  EnvironmentSummary,
   FullStateSnapshot,
   HeldApproval,
+  MemoryContextBundle,
+  MemoryEpisodeDetail,
   NeuralEvent,
   Neuron,
   OrganStreamPayload,
+  PlanBoardSnapshot,
+  PlanBoardSummary,
   PlasticityNotice,
   RegisteredOrgan,
+  SessionSearchResult,
   SleepReport,
   Synapse,
+  TurnAttachment,
+  WorkingStateCard,
   WorkspaceApproval,
+  WorkspaceFileItem,
   WorkspacePage,
   WorkspaceSession,
   WorkspaceSnapshot,
@@ -24,7 +34,7 @@ import type {
 
 type ActivePage = "chat" | "neurons" | "organs";
 type ThemeMode = "light" | "dark";
-type RightPanelTab = "specialist" | "memory";
+type RightPanelTab = "specialist" | "board" | "memory";
 type TaskDrafts = Record<string, Record<string, string>>;
 
 const VALID_SESSION_ID = /^[a-zA-Z0-9_-]{1,64}$/;
@@ -126,7 +136,11 @@ function upsertWorkspaceSession(
   return [
     incoming,
     ...sessions.filter((s) => s.session_id !== incoming.session_id),
-  ].sort((a, b) => b.updated_at.localeCompare(a.updated_at));
+  ].sort((a, b) => {
+    const pinDiff = Number(Boolean(b.pinned)) - Number(Boolean(a.pinned));
+    if (pinDiff !== 0) return pinDiff;
+    return b.updated_at.localeCompare(a.updated_at);
+  });
 }
 
 function toHeldApproval(approval: WorkspaceApproval): HeldApproval {
@@ -137,6 +151,11 @@ function toHeldApproval(approval: WorkspaceApproval): HeldApproval {
     user_request: approval.user_request,
     instruction: approval.instruction,
     reason: approval.reason,
+    matched_rule: approval.matched_rule,
+    approval_kind: approval.approval_kind,
+    allow_session_grant: approval.allow_session_grant,
+    decision_feedback: approval.decision_feedback,
+    grant_scope: approval.grant_scope,
     status: approval.status,
     resolved: approval.status === "pending" ? null : approval.status,
   };
@@ -174,6 +193,8 @@ function projectWorkspaceTurn(
     tasks: turn.tasks,
     heldApproval: approvals[0],
     approvals,
+    attachments: turn.attachments ?? existing?.attachments,
+    metrics: turn.metrics ?? existing?.metrics,
   };
 }
 
@@ -294,6 +315,7 @@ interface NeuralStoreState {
   sessionReady: boolean;
   storageError: string | null;
   llmProvider: string;
+  environment: EnvironmentSummary | null;
   focusDndMode: boolean;
   deferredYellow: string[];
   isSleeping: boolean;
@@ -314,6 +336,7 @@ interface NeuralStoreState {
   // Live Cognition Context
   latestTrace: ActivationTrace | null;
   latestDesktop: DesktopSnapshot | null;
+  memoryContext: MemoryContextBundle | null;
 
   // Durable Multi-Session Conversation State
   turns: ConversationTurn[];
@@ -323,6 +346,14 @@ interface NeuralStoreState {
   historyBefore: number | null;
   loadingHistory: boolean;
   creatingSession: boolean;
+
+  // Proprioception Board State
+  collabPlans: PlanBoardSummary[];
+  boardsByPlanId: Record<string, PlanBoardSnapshot>;
+  activeBoardPlanId: string | null;
+  boardModalOpen: boolean;
+  lastBoardPulseStepId: string | null;
+  loadingBoard: boolean;
 
   // UI Shell State
   activePage: ActivePage;
@@ -340,8 +371,16 @@ interface NeuralStoreState {
   // Actions
   connectSSE: () => () => void;
   refreshState: () => Promise<void>;
-  sendMessage: (text: string) => Promise<void>;
-  resolveApproval: (taskId: string, approved: boolean) => Promise<void>;
+  sendMessage: (text: string, attachments?: TurnAttachment[]) => Promise<void>;
+  resolveApproval: (
+    taskId: string,
+    approved: boolean,
+    options?: { feedback?: string; grantScope?: "once" | "session_rule" }
+  ) => Promise<void>;
+  cancelTask: (taskId: string) => Promise<void>;
+  cancelTurn: (requestId: string) => Promise<void>;
+  uploadAttachment: (file: File) => Promise<TurnAttachment | null>;
+  searchWorkspaceFiles: (query: string) => Promise<WorkspaceFileItem[]>;
   toggleDnd: () => Promise<void>;
   runSleepCycle: () => Promise<SleepReport | null>;
   dismissSleepReport: () => void;
@@ -350,7 +389,20 @@ interface NeuralStoreState {
   // Session & History Actions
   startNewSession: () => Promise<void>;
   selectSession: (sessionId: string) => void;
+  renameSession: (sessionId: string, title: string) => Promise<void>;
+  togglePinSession: (sessionId: string, pinned: boolean) => Promise<void>;
+  deleteSession: (sessionId: string) => Promise<void>;
+  searchSessions: (query: string) => Promise<SessionSearchResult[]>;
   loadOlderHistory: () => Promise<void>;
+
+  // HCME v2 Memory Controls
+  fetchMemoryContext: (sessionId?: string | null) => Promise<void>;
+  updateWorkingState: (
+    topicId: string,
+    patch: Partial<Pick<WorkingStateCard, "goal" | "constraints" | "decisions" | "rejected_options" | "key_artifacts">>
+  ) => Promise<void>;
+  excludeMemoryEpisode: (topicId: string, episodeId: string) => Promise<void>;
+  fetchMemoryEpisode: (episodeId: string) => Promise<MemoryEpisodeDetail | null>;
 
   // Navigation & UI Actions
   setActivePage: (page: ActivePage) => void;
@@ -360,6 +412,11 @@ interface NeuralStoreState {
   setRightPanelTab: (tab: RightPanelTab) => void;
   openSpecialistTask: (taskId: string, artifactIndex?: number) => void;
   clearFocusedArtifact: () => void;
+  fetchCollabPlans: (sessionId?: string | null) => Promise<void>;
+  fetchBoardSnapshot: (planId: string) => Promise<PlanBoardSnapshot | null>;
+  selectBoardPlan: (planId: string) => void;
+  openBoard: (planId?: string | null, openModal?: boolean) => void;
+  setBoardModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   toggleTheme: () => void;
 }
@@ -466,6 +523,32 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
               : prev.activeSession,
           sessions: upsertWorkspaceSession(prev.sessions, incoming),
         }));
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
+    es.addEventListener("session_deleted", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const { session_id } = JSON.parse((msg as MessageEvent).data) as { session_id: string };
+        set((prev) => {
+          const nextSessions = prev.sessions.filter((s) => s.session_id !== session_id);
+          if (prev.activeSessionId !== session_id) {
+            return { sessions: nextSessions };
+          }
+          const fallback = nextSessions[0] ?? null;
+          syncRouteUrl(fallback?.session_id ?? null, prev.activePage, prev.selectedNeuronId);
+          return {
+            ...resetTaskFocus(prev),
+            sessions: nextSessions,
+            activeSession: fallback,
+            activeSessionId: fallback?.session_id ?? null,
+            turns: [],
+            historyBefore: null,
+            heldApprovals: [],
+          };
+        });
       } catch {
         // Ignore malformed event
       }
@@ -597,6 +680,49 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       }
     });
 
+    es.addEventListener("board", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const event = JSON.parse((msg as MessageEvent).data) as BoardUpdateEvent;
+        if (!event.plan_id) return;
+        set((prev) => {
+          const nextBoards = event.board
+            ? { ...prev.boardsByPlanId, [event.plan_id]: event.board }
+            : prev.boardsByPlanId;
+          let nextPlans = prev.collabPlans;
+          if (event.board) {
+            const b = event.board;
+            const summary: PlanBoardSummary = {
+              plan_id: b.plan_id,
+              status: b.status,
+              user_request: b.user_request,
+              session_id: b.session_id,
+              request_id: b.request_id,
+              step_count: b.steps.length || b.step_specs.length,
+              completed_count: b.steps.filter((s) => s.status === "completed").length,
+              running_count: b.steps.filter((s) => s.status === "running").length,
+              note_count: b.notes.length,
+              board_bytes: b.board_bytes,
+              updated_at: b.updated_at,
+            };
+            const existing = prev.collabPlans.findIndex((p) => p.plan_id === b.plan_id);
+            nextPlans =
+              existing >= 0
+                ? prev.collabPlans.map((p, idx) => (idx === existing ? summary : p))
+                : [summary, ...prev.collabPlans];
+          }
+          return {
+            boardsByPlanId: nextBoards,
+            collabPlans: nextPlans,
+            activeBoardPlanId: prev.activeBoardPlanId ?? event.plan_id,
+            lastBoardPulseStepId: event.reason === "note_added" ? (event.step_id ?? null) : prev.lastBoardPulseStepId,
+          };
+        });
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
     es.onerror = () => {
       if (!isCurrent()) return;
       set({ connectionState: "reconnecting" });
@@ -608,6 +734,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     sessionReady: false,
     storageError: null,
     llmProvider: "连接中...",
+    environment: null,
     focusDndMode: false,
     deferredYellow: [],
     isSleeping: false,
@@ -626,6 +753,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
 
     latestTrace: null,
     latestDesktop: null,
+    memoryContext: null,
 
     turns: [],
     sessions: [],
@@ -642,6 +770,12 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     rightPanelTab: "memory",
     focusedTaskId: null,
     focusedArtifactIndex: null,
+    collabPlans: [],
+    boardsByPlanId: {},
+    activeBoardPlanId: null,
+    boardModalOpen: false,
+    lastBoardPulseStepId: null,
+    loadingBoard: false,
     dismissedTaskIds: readDismissedTasks(),
     seenRunningTaskIds: new Set(),
     commandPaletteOpen: false,
@@ -670,6 +804,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           neurons: prev.neurons.length ? prev.neurons : snap.neurons ?? [],
           synapses: prev.synapses.length ? prev.synapses : snap.synapses ?? [],
           llmProvider: snap.status.llm_provider,
+          environment: snap.status.environment ?? prev.environment,
           focusDndMode: snap.status.focus_dnd_mode,
           deferredYellow: snap.status.deferred_yellow ?? [],
           registeredOrgans: snap.status.registered_organs ?? [],
@@ -701,7 +836,12 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
                 break;
               }
             }
-            return { recentEvents, latestDesktop: desktop, turns: nextTurns };
+            return {
+              recentEvents,
+              latestDesktop: desktop,
+              memoryContext: desktop.memory_context ?? state.memoryContext,
+              turns: nextTurns,
+            };
           }
 
           if (ev.kind === "synapse_updated") {
@@ -810,6 +950,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           neurons: snap.neurons ?? prev.neurons,
           synapses: snap.synapses ?? prev.synapses,
           llmProvider: snap.status.llm_provider,
+          environment: snap.status.environment ?? prev.environment,
           focusDndMode: snap.status.focus_dnd_mode,
           deferredYellow: snap.status.deferred_yellow ?? [],
           registeredOrgans: snap.status.registered_organs ?? [],
@@ -844,6 +985,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           heldApprovals: [],
           latestTrace: null,
           latestDesktop: null,
+          memoryContext: null,
           activePage: "chat",
         }));
         connectWorkspaceStream(id);
@@ -868,6 +1010,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           heldApprovals: [],
           latestTrace: null,
           latestDesktop: null,
+          memoryContext: null,
         } : {}),
         activeSessionId: sessionId,
         activePage: "chat",
@@ -920,7 +1063,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       }
     },
 
-    sendMessage: async (rawText: string) => {
+    sendMessage: async (rawText: string, attachments?: TurnAttachment[]) => {
       const text = rawText.trim();
       if (!text) return;
 
@@ -941,6 +1084,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             userText: text,
             userCreatedAt: new Date().toISOString(),
             pending: true,
+            attachments: attachments?.length ? attachments : undefined,
           },
         ],
         activePage: "chat",
@@ -973,6 +1117,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             session_id: sessionId,
             request_id: requestId,
             text,
+            ...(attachments?.length ? { attachments } : {}),
           }),
         });
 
@@ -992,7 +1137,11 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       }
     },
 
-    resolveApproval: async (taskId: string, approved: boolean) => {
+    resolveApproval: async (
+      taskId: string,
+      approved: boolean,
+      options?: { feedback?: string; grantScope?: "once" | "session_rule" }
+    ) => {
       const sessionId = get().activeSessionId;
       try {
         await fetchJson<{ ok: boolean }>("/api/approve", {
@@ -1002,12 +1151,232 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             ...(sessionId ? { session_id: sessionId } : {}),
             task_id: taskId,
             approved,
+            ...(options?.feedback?.trim() ? { feedback: options.feedback.trim() } : {}),
+            ...(options?.grantScope ? { grant_scope: options.grantScope } : {}),
           }),
         });
       } catch (err) {
         set({
           errorBanner: describeError(err, "提交审批决定失败"),
         });
+      }
+    },
+
+    cancelTask: async (taskId: string) => {
+      try {
+        await fetchJson<{ ok: boolean }>(`/api/tasks/${encodeURIComponent(taskId)}/cancel`, {
+          method: "POST",
+        });
+      } catch (err) {
+        set({ errorBanner: describeError(err, "停止任务失败") });
+      }
+    },
+
+    cancelTurn: async (requestId: string) => {
+      try {
+        await fetchJson<{ ok: boolean }>(`/api/turns/${encodeURIComponent(requestId)}/cancel`, {
+          method: "POST",
+        });
+      } catch (err) {
+        set({ errorBanner: describeError(err, "停止生成失败") });
+      }
+    },
+
+    uploadAttachment: async (file: File) => {
+      let sessionId = get().activeSessionId;
+      if (!sessionId) {
+        await get().startNewSession();
+        sessionId = get().activeSessionId;
+      }
+      if (!sessionId) return null;
+      try {
+        const contentBase64 = await new Promise<string>((resolve, reject) => {
+          const reader = new FileReader();
+          reader.onload = () => resolve(String(reader.result || ""));
+          reader.onerror = () => reject(new Error("读取文件失败"));
+          reader.readAsDataURL(file);
+        });
+        const { attachment } = await fetchJson<{ attachment: TurnAttachment }>(
+          `/api/sessions/${encodeURIComponent(sessionId)}/attachments`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              name: file.name,
+              mime: file.type || "application/octet-stream",
+              content_base64: contentBase64,
+            }),
+          }
+        );
+        return attachment;
+      } catch (err) {
+        set({ errorBanner: describeError(err, "上传附件失败") });
+        return null;
+      }
+    },
+
+    searchWorkspaceFiles: async (query: string) => {
+      try {
+        const { files } = await fetchJson<{ files: WorkspaceFileItem[] }>(
+          `/api/workspace/files?q=${encodeURIComponent(query)}&limit=25`
+        );
+        return files ?? [];
+      } catch {
+        return [];
+      }
+    },
+
+    renameSession: async (sessionId: string, title: string) => {
+      const cleaned = title.trim();
+      if (!cleaned) return;
+      try {
+        const { session } = await fetchJson<{ session: WorkspaceSession }>(
+          `/api/sessions/${encodeURIComponent(sessionId)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ title: cleaned }),
+          }
+        );
+        set((prev) => ({
+          sessions: upsertWorkspaceSession(prev.sessions, session),
+          activeSession: prev.activeSessionId === sessionId ? session : prev.activeSession,
+        }));
+      } catch (err) {
+        set({ errorBanner: describeError(err, "重命名对话失败") });
+      }
+    },
+
+    togglePinSession: async (sessionId: string, pinned: boolean) => {
+      try {
+        const { session } = await fetchJson<{ session: WorkspaceSession }>(
+          `/api/sessions/${encodeURIComponent(sessionId)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ pinned }),
+          }
+        );
+        set((prev) => ({
+          sessions: upsertWorkspaceSession(prev.sessions, session),
+          activeSession: prev.activeSessionId === sessionId ? session : prev.activeSession,
+        }));
+      } catch (err) {
+        set({ errorBanner: describeError(err, "更新置顶状态失败") });
+      }
+    },
+
+    deleteSession: async (sessionId: string) => {
+      try {
+        await fetchJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
+          method: "DELETE",
+        });
+        const remaining = get().sessions.filter((s) => s.session_id !== sessionId);
+        const wasActive = get().activeSessionId === sessionId;
+        if (wasActive) {
+          const fallback = remaining[0] ?? null;
+          syncRouteUrl(fallback?.session_id ?? null, get().activePage, get().selectedNeuronId);
+          set((prev) => ({
+            ...resetTaskFocus(prev),
+            sessions: remaining,
+            activeSession: fallback,
+            activeSessionId: fallback?.session_id ?? null,
+            turns: [],
+            historyBefore: null,
+            heldApprovals: [],
+          }));
+          if (fallback) {
+            connectWorkspaceStream(fallback.session_id);
+          }
+        } else {
+          set({ sessions: remaining });
+        }
+      } catch (err) {
+        set({ errorBanner: describeError(err, "删除对话失败") });
+      }
+    },
+
+    searchSessions: async (query: string) => {
+      if (!query.trim()) return [];
+      try {
+        const { results } = await fetchJson<{ results: SessionSearchResult[] }>(
+          `/api/sessions/search?q=${encodeURIComponent(query.trim())}&limit=20`
+        );
+        return results ?? [];
+      } catch {
+        return [];
+      }
+    },
+
+    fetchMemoryContext: async (sessionId?: string | null) => {
+      const target = sessionId ?? get().activeSessionId ?? "default";
+      try {
+        const { memory_context } = await fetchJson<{ memory_context: MemoryContextBundle | null }>(
+          `/api/memory/context?session_id=${encodeURIComponent(target)}`
+        );
+        if (memory_context) {
+          set({ memoryContext: memory_context });
+        }
+      } catch {
+        // Ignore transient lookup errors
+      }
+    },
+
+    updateWorkingState: async (topicId, patch) => {
+      try {
+        const { working_state } = await fetchJson<{ working_state: WorkingStateCard }>(
+          `/api/memory/topics/${encodeURIComponent(topicId)}/state`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(patch),
+          }
+        );
+        set((prev) => ({
+          memoryContext: prev.memoryContext
+            ? { ...prev.memoryContext, working_state }
+            : prev.memoryContext,
+        }));
+      } catch (err) {
+        set({ errorBanner: describeError(err, "更新任务记忆卡失败") });
+      }
+    },
+
+    excludeMemoryEpisode: async (topicId, episodeId) => {
+      try {
+        const { working_state } = await fetchJson<{ working_state: WorkingStateCard }>(
+          `/api/memory/episodes/${encodeURIComponent(episodeId)}/exclude`,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ topic_id: topicId }),
+          }
+        );
+        set((prev) => ({
+          memoryContext: prev.memoryContext
+            ? {
+                ...prev.memoryContext,
+                working_state,
+                recent_episodes: prev.memoryContext.recent_episodes.filter(
+                  (ep) => ep.episode_id !== episodeId
+                ),
+              }
+            : prev.memoryContext,
+        }));
+      } catch (err) {
+        set({ errorBanner: describeError(err, "屏蔽背景记录失败") });
+      }
+    },
+
+    fetchMemoryEpisode: async (episodeId) => {
+      try {
+        const { episode } = await fetchJson<{ episode: MemoryEpisodeDetail }>(
+          `/api/memory/episodes/${encodeURIComponent(episodeId)}`
+        );
+        return episode;
+      } catch (err) {
+        set({ errorBanner: describeError(err, "读取原始记录失败") });
+        return null;
       }
     },
 
@@ -1101,6 +1470,72 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     }),
 
     clearFocusedArtifact: () => set({ focusedArtifactIndex: null }),
+
+    fetchCollabPlans: async (sessionId) => {
+      try {
+        const target = sessionId === undefined ? get().activeSessionId : sessionId;
+        const qs = target ? `?session_id=${encodeURIComponent(target)}&limit=20` : "?limit=20";
+        const data = await fetchJson<{ plans: PlanBoardSummary[] }>(`/api/collab/plans${qs}`);
+        let plans = data.plans ?? [];
+        if (plans.length === 0 && target) {
+          const globalData = await fetchJson<{ plans: PlanBoardSummary[] }>("/api/collab/plans?limit=20");
+          plans = globalData.plans ?? [];
+        }
+        set((prev) => {
+          const validCurrent = prev.activeBoardPlanId && plans.some((p) => p.plan_id === prev.activeBoardPlanId)
+            ? prev.activeBoardPlanId
+            : plans[0]?.plan_id ?? prev.activeBoardPlanId;
+          return { collabPlans: plans, activeBoardPlanId: validCurrent };
+        });
+        const chosen = get().activeBoardPlanId;
+        if (chosen) {
+          await get().fetchBoardSnapshot(chosen);
+        }
+      } catch {
+        // Ignore background fetch failure
+      }
+    },
+
+    fetchBoardSnapshot: async (planId) => {
+      if (!planId) return null;
+      set({ loadingBoard: true });
+      try {
+        const data = await fetchJson<{ board: PlanBoardSnapshot }>(`/api/collab/plans/${encodeURIComponent(planId)}`);
+        if (data.board) {
+          set((prev) => ({
+            boardsByPlanId: { ...prev.boardsByPlanId, [planId]: data.board },
+            loadingBoard: false,
+          }));
+          return data.board;
+        }
+        set({ loadingBoard: false });
+        return null;
+      } catch {
+        set({ loadingBoard: false });
+        return null;
+      }
+    },
+
+    selectBoardPlan: (planId) => {
+      set({ activeBoardPlanId: planId });
+      void get().fetchBoardSnapshot(planId);
+    },
+
+    openBoard: (planId, openModal = false) => {
+      set((prev) => ({
+        activeBoardPlanId: planId ?? prev.activeBoardPlanId,
+        rightPanelTab: "board",
+        rightInspectorOpen: true,
+        boardModalOpen: openModal ? true : prev.boardModalOpen,
+      }));
+      if (planId) {
+        void get().fetchBoardSnapshot(planId);
+      } else {
+        void get().fetchCollabPlans();
+      }
+    },
+
+    setBoardModalOpen: (open) => set({ boardModalOpen: open }),
 
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
 

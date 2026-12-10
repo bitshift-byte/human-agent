@@ -19,7 +19,7 @@ from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException, tool
 from langchain_openai import ChatOpenAI
 
-from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
+from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools
 from human_agent.adapters.subagent_runtime.command_sandbox import command_refusal
 from human_agent.contracts import (
     SubAgentRunOutput, TaskContextPack, TaskTextFilter, display_command_summary, display_tool_path, visible_task_text,
@@ -44,6 +44,8 @@ TOOL_LABELS = {
     "run_workspace_command": "执行命令",
     "confirm_task_source": "核对原文",
     "request_missing_input": "等待补充信息",
+    "read_collab_board": "查看协作看板",
+    "post_collab_note": "发布协作备忘",
 }
 TOOL_KINDS = {
     "list_workspace_dir": "search",
@@ -56,6 +58,8 @@ TOOL_KINDS = {
     "run_workspace_command": "command",
     "confirm_task_source": "verify",
     "request_missing_input": "status",
+    "read_collab_board": "read",
+    "post_collab_note": "status",
 }
 _READ_ONLY = re.compile(
     r"(?:只读|只(?:能)?读取|不(?:要|允许)?(?:更改|改动|修改|改|写入|创建)(?:任何)?(?:项目)?文件)|"
@@ -279,6 +283,8 @@ class LangGraphSubAgentRuntime:
         context_pack: TaskContextPack | None = None,
         writable: bool = True,
         scope_paths: Collection[str] = (),
+        board_path: str | None = None,
+        notes_path: str | None = None,
         allowed_tools: Collection[str] | None = None,
     ) -> SubAgentRunOutput:
         self._logs_dir.mkdir(parents=True, exist_ok=True)
@@ -332,6 +338,8 @@ class LangGraphSubAgentRuntime:
             hidden_tools.add("write_workspace_file")
         tools = [tool for tool in tools if tool.name not in hidden_tools]
         tools.append(request_missing_input)
+        collab_tools = [] if peer_review else build_collab_tools(board_path, notes_path)
+        tools.extend(collab_tools)
 
         @wrap_tool_call
         async def require_action_approval(request, handler):
@@ -384,6 +392,12 @@ class LangGraphSubAgentRuntime:
             static_system_prompt += "\n当前工单需要代码变更。只使用 apply_patch 修改，先读到唯一上下文再提交补丁。"
         if scope_paths:
             static_system_prompt += "\n当前可写路径：" + "、".join(scope_paths)
+        if collab_tools:
+            static_system_prompt += (
+                "\n你正在和其他专员并行协作同一项编排。开始前先调用 read_collab_board，了解同伴的负责范围和已发布的共享契约，"
+                "只修改自己的范围。定下会被同伴依赖的接口（路由、字段名、类型、文件约定）后，立即调用 post_collab_note 发布，"
+                "并在编码前再读一次看板核对同伴的契约；与已发布契约冲突时以看板为准。"
+            )
         if self._write_roots is not None:
             static_system_prompt += "\n这个工作区包含正在运行的应用。可以读取其代码。新生成的文件默认放在 data/artifacts/。"
         if read_only:

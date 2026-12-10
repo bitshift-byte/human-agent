@@ -157,6 +157,124 @@ class LimbStatusRecord:
     artifact_paths: list[str] = field(default_factory=list)
 
 
+@dataclass(slots=True)
+class BoardNoteRecord:
+    seq: int
+    plan_id: str
+    organ_id: str
+    note: str
+    created_at: str = ""
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "seq": self.seq,
+            "plan_id": self.plan_id,
+            "organ_id": self.organ_id,
+            "note": self.note,
+            "created_at": self.created_at,
+        }
+
+
+@dataclass(slots=True)
+class PlanBoardSummary:
+    plan_id: str
+    status: str
+    user_request: str
+    session_id: str | None
+    request_id: str | None
+    step_count: int
+    completed_count: int
+    running_count: int
+    note_count: int
+    board_bytes: int
+    updated_at: str
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "plan_id": self.plan_id,
+            "status": self.status,
+            "user_request": self.user_request,
+            "session_id": self.session_id,
+            "request_id": self.request_id,
+            "step_count": self.step_count,
+            "completed_count": self.completed_count,
+            "running_count": self.running_count,
+            "note_count": self.note_count,
+            "board_bytes": self.board_bytes,
+            "updated_at": self.updated_at,
+        }
+
+
+@dataclass(slots=True)
+class PlanBoardSnapshot:
+    plan_id: str
+    status: str
+    updated_at: str
+    user_request: str
+    session_id: str | None
+    request_id: str | None
+    require_merge_approval: bool
+    verify_command: str | None
+    step_specs: list[LimbStepSpec]
+    steps: list[LimbStatusRecord]
+    notes: list[BoardNoteRecord]
+    board_path: str
+    board_markdown: str
+    board_bytes: int
+    board_in_sync: bool = True
+
+    def to_dict(self) -> dict[str, object]:
+        return {
+            "plan_id": self.plan_id,
+            "status": self.status,
+            "updated_at": self.updated_at,
+            "user_request": self.user_request,
+            "session_id": self.session_id,
+            "request_id": self.request_id,
+            "require_merge_approval": self.require_merge_approval,
+            "verify_command": self.verify_command,
+            "step_specs": [
+                {
+                    "step_id": s.step_id,
+                    "organ_id": s.organ_id,
+                    "organ_name": PLAN_ORGAN_LABELS.get(s.organ_id, s.organ_id),
+                    "instruction": s.instruction,
+                    "depends_on": list(s.depends_on),
+                    "scope_paths": list(s.scope_paths),
+                    "expected_result": s.expected_result,
+                    "verify_command": s.verify_command,
+                    "on_failure_retry_step": s.on_failure_retry_step,
+                    "max_retries": s.max_retries,
+                    "read_only": s.read_only,
+                }
+                for s in self.step_specs
+            ],
+            "steps": [
+                {
+                    "plan_id": r.plan_id,
+                    "step_id": r.step_id,
+                    "organ_id": r.organ_id,
+                    "organ_name": PLAN_ORGAN_LABELS.get(r.organ_id, r.organ_id),
+                    "status": r.status,
+                    "worktree_path": r.worktree_path,
+                    "branch_name": r.branch_name,
+                    "scope_paths": list(r.scope_paths),
+                    "milestone_note": r.milestone_note,
+                    "updated_at": r.updated_at,
+                    "attempt": r.attempt,
+                    "detail": r.detail,
+                    "artifact_paths": list(r.artifact_paths),
+                }
+                for r in self.steps
+            ],
+            "notes": [n.to_dict() for n in self.notes],
+            "board_path": self.board_path,
+            "board_markdown": self.board_markdown,
+            "board_bytes": self.board_bytes,
+            "board_in_sync": self.board_in_sync,
+        }
+
+
 def validate_limb_steps(steps: list[LimbStepSpec], organ_ids: Collection[str]) -> dict[str, set[str]]:
     if not 1 <= len(steps) <= 12:
         raise ValueError("编排需要 1 至 12 个步骤。")
@@ -208,6 +326,18 @@ CLI_ORGAN_LABELS = {
     "organ_codex": "Codex",
     "organ_claude_code": "Claude Code",
     "organ_opencode": "OpenCode",
+}
+COMBO_ORGAN_LABELS = {
+    **CLI_ORGAN_LABELS,
+    "organ_search_eyes": "检索专员",
+    "organ_code_hands": "代码专员",
+    "organ_acp": "ACP 扩展专员",
+}
+PLAN_ORGAN_LABELS = {
+    "organ_search_eyes": "检索专员",
+    "organ_code_hands": "代码专员",
+    "organ_acp": "ACP 扩展专员",
+    **{organ_id: f"{label} 专员" for organ_id, label in CLI_ORGAN_LABELS.items()},
 }
 CLI_PROFILE_EDGE_PREFIXES = ("cli:", "cli_combo:", "cli_preferred:")
 

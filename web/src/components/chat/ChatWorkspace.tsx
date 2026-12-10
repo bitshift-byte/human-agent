@@ -6,6 +6,7 @@ import { useNeuralStore } from "@/store/useNeuralStore";
 import { TurnItem } from "@/components/chat/TurnItem";
 import { Composer } from "@/components/chat/Composer";
 import { RightInspector } from "@/components/chat/RightInspector";
+import { ProprioceptionModal } from "@/components/collab/ProprioceptionModal";
 import { Button } from "@/components/ui/primitives";
 import type { DesktopApprovalLink } from "@/lib/desktop";
 
@@ -351,6 +352,7 @@ export function ChatWorkspace({
           </Dialog.Portal>
         </Dialog.Root>
       )}
+      <ProprioceptionModal onJumpToApproval={handleApprovalJump} />
     </div>
   );
 }

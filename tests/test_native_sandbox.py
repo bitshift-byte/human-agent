@@ -137,3 +137,32 @@ class SandboxRouterTest(unittest.TestCase):
             output, evidence = build_command_sandbox("auto").execute(WorkspaceFiles(Path(directory)), "touch created")
             self.assertFalse(evidence["executed"], output)
             self.assertFalse((Path(directory) / "created").exists())
+
+    def test_snapshot_excludes_common_build_and_cache_directories(self):
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "build.rs").write_text("fn main() {}", encoding="utf-8")
+            (root / "src").mkdir()
+            (root / "src" / "app.py").write_text("print(1)\n", encoding="utf-8")
+            for rel in (
+                "desktop/src-tauri/target/release/huge.bin",
+                "desktop/src-tauri/engine/python/lib.bin",
+                "web/dist/bundle.js",
+                ".next/cache/chunk.js",
+                "venv/bin/python",
+                "build/output.o",
+                "coverage/index.html",
+            ):
+                p = root / rel
+                p.parent.mkdir(parents=True, exist_ok=True)
+                p.write_bytes(b"x" * 1024)
+            with WorkspaceFiles(root).snapshot() as snap:
+                self.assertTrue((snap / "build.rs").is_file())
+                self.assertTrue((snap / "src" / "app.py").is_file())
+                self.assertFalse((snap / "desktop" / "src-tauri" / "target").exists())
+                self.assertFalse((snap / "desktop" / "src-tauri" / "engine").exists())
+                self.assertFalse((snap / "web" / "dist").exists())
+                self.assertFalse((snap / ".next").exists())
+                self.assertFalse((snap / "venv").exists())
+                self.assertFalse((snap / "build").exists())
+                self.assertFalse((snap / "coverage").exists())

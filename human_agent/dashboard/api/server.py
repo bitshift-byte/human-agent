@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 from collections.abc import Callable, Mapping
 import hmac
 import json
@@ -11,6 +12,8 @@ import mimetypes
 import os
 import re
 import stat
+import subprocess
+import time
 from collections import deque
 from http import HTTPStatus
 from pathlib import Path
@@ -23,7 +26,9 @@ from human_agent.channels.scheduler import HeartbeatScheduler
 from human_agent.contracts import DEFAULT_SESSION_ID, ChatTurn, EventKind, NeuralEvent, SignalLamp
 from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
-from human_agent.ports import ConversationStore, CredentialStoreError, GraphStore, RuntimeSettingsPort
+from human_agent.ports import (
+    ConversationStore, CredentialStoreError, GraphStore, ProprioceptionStore, RuntimeSettingsPort,
+)
 
 from .workspace import TURN_EVENT_KINDS, completion_feedback_preview, display_task, display_tool_step, project_turn
 
@@ -32,6 +37,17 @@ logger = logging.getLogger(__name__)
 _IDENTIFIER = re.compile(r"[a-zA-Z0-9_-]{1,64}")
 _PAGE_SIZE = 30
 _MAX_REQUEST_BYTES = 768 * 1024
+_MAX_ATTACHMENT_REQUEST_BYTES = 10 * 1024 * 1024
+_MAX_ATTACHMENT_DECODED_BYTES = 6 * 1024 * 1024
+_ALLOWED_ATTACHMENT_EXTS = frozenset({
+    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".svg",
+    ".txt", ".md", ".markdown", ".json", ".csv", ".log", ".yaml", ".yml", ".xml", ".pdf",
+    ".py", ".ts", ".tsx", ".js", ".jsx", ".css", ".html", ".sql", ".sh",
+})
+_IGNORED_WORKSPACE_DIRS = frozenset({
+    ".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".pytest_cache",
+    "dist", "build", "target", ".human-agent-worktrees", "data",
+})
 StreamQueue = asyncio.Queue[tuple[str | None, dict[str, Any]]]
 _STORAGE_ERROR = "会话存储发生错误。请重启服务后检查未完成的任务。"
 _DESKTOP_CSP = (
@@ -87,6 +103,7 @@ class DashboardServer:
         port: int = 8765,
         workspace_dir: Path | None = None,
         conversations: ConversationStore | None = None,
+        proprioception: ProprioceptionStore | None = None,
         frontend_dir: Path | None = None,
         nightly_status: Callable[[], dict[str, Any]] | None = None,
         *,
@@ -117,6 +134,7 @@ class DashboardServer:
         )
         self._frontend_dir = frontend_dir.resolve() if frontend_dir else None
         self._history = conversations
+        self._proprioception = proprioception
         self._workspace_error: str | None = None
         self._instance_id = uuid4().hex
         self._sse_clients: dict[StreamQueue, tuple[asyncio.StreamWriter, str | None]] = {}
@@ -128,6 +146,7 @@ class DashboardServer:
         self._chat_requests: dict[str, str] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=25)
         self._conversation: deque[dict[str, Any]] = deque(maxlen=80)
+        self._env_cache: tuple[float, dict[str, Any]] | None = None
         self._server: asyncio.AbstractServer | None = None
         self._unsub_tap = self._bus.tap(self._on_bus_event)
 
@@ -170,6 +189,20 @@ class DashboardServer:
     def _project_workspace(self, event: NeuralEvent, serializable: dict[str, Any]) -> None:
         assert self._history is not None
         payload = event.payload
+        if event.kind == EventKind.BOARD_UPDATED:
+            if self._proprioception is not None and (plan_id := payload.get("plan_id")):
+                snapshot = self._proprioception.get_board_snapshot(str(plan_id))
+                self._broadcast(
+                    "board",
+                    {
+                        "plan_id": str(plan_id),
+                        "reason": str(payload.get("reason", "updated")),
+                        "step_id": payload.get("step_id"),
+                        "board": snapshot.to_dict() if snapshot is not None else None,
+                    },
+                    session_id=payload.get("session_id"),
+                )
+            return
         if event.kind in (EventKind.BRAIN_REPLY_DELTA, EventKind.ORGAN_STREAM):
             if (session_id := payload.get("session_id")) and payload.get("request_id"):
                 if event.kind == EventKind.ORGAN_STREAM:
@@ -270,8 +303,47 @@ class DashboardServer:
             "synapses": [s.to_dict() for s in self._store.list_synapses(include_expired=True)],
         }
 
+    def _environment_summary(self) -> dict[str, Any]:
+        now = time.monotonic()
+        if self._env_cache is not None and now - self._env_cache[0] < 5.0:
+            return dict(self._env_cache[1])
+        workspace = self._workspace_dir
+        summary: dict[str, Any] = {
+            "workspace_name": workspace.name if workspace else "",
+            "workspace_path": str(workspace) if workspace else "",
+            "git_branch": None,
+            "git_dirty_count": 0,
+            "sandbox_mode": os.environ.get("HUMAN_AGENT_SANDBOX", "auto"),
+        }
+        if self._runtime_settings is not None:
+            try:
+                rt = self._runtime_settings.load()
+                if rt.get("sandbox"):
+                    summary["sandbox_mode"] = str(rt["sandbox"])
+            except Exception:
+                pass
+        if workspace is not None and (workspace / ".git").exists():
+            try:
+                branch_proc = subprocess.run(
+                    ["git", "rev-parse", "--abbrev-ref", "HEAD"],
+                    cwd=str(workspace), capture_output=True, text=True, timeout=1.5, check=False,
+                )
+                if branch_proc.returncode == 0:
+                    summary["git_branch"] = branch_proc.stdout.strip() or None
+                status_proc = subprocess.run(
+                    ["git", "status", "--porcelain"],
+                    cwd=str(workspace), capture_output=True, text=True, timeout=1.5, check=False,
+                )
+                if status_proc.returncode == 0:
+                    summary["git_dirty_count"] = sum(1 for line in status_proc.stdout.splitlines() if line.strip())
+            except Exception:
+                pass
+        self._env_cache = (now, summary)
+        return dict(summary)
+
     def build_full_state(self) -> dict[str, Any]:
         status = self._brain.get_status_snapshot()
+        status["environment"] = self._environment_summary()
         if self._nightly_status:
             status["nightly_sleep"] = self._nightly_status()
         for key in ("active_tasks", "recent_tasks", "held_approvals"):
@@ -381,7 +453,12 @@ class DashboardServer:
                     return
 
             content_length = int(headers.get("content-length", "0"))
-            if not 0 <= content_length <= _MAX_REQUEST_BYTES:
+            max_bytes = (
+                _MAX_ATTACHMENT_REQUEST_BYTES
+                if method == "POST" and path.endswith("/attachments")
+                else _MAX_REQUEST_BYTES
+            )
+            if not 0 <= content_length <= max_bytes:
                 await self._send_json(writer, 413, {"error": "请求内容太长"})
                 return
             body_bytes = await reader.readexactly(content_length) if content_length > 0 else b""
@@ -440,6 +517,40 @@ class DashboardServer:
                 await self._send_json(writer, 200, self._brain.get_status_snapshot()["peer_space"])
                 return
 
+            if method == "GET" and path == "/api/collab/plans":
+                if self._proprioception is None:
+                    await self._send_json(writer, 200, {"plans": []})
+                    return
+                raw_session = query.get("session_id", [None])[0]
+                if raw_session is not None and raw_session != "" and not _identifier(raw_session):
+                    await self._send_json(writer, 400, {"error": "无效的会话编号"})
+                    return
+                raw_limit = query.get("limit", ["20"])[0]
+                if not re.fullmatch(r"[0-9]{1,3}", raw_limit):
+                    await self._send_json(writer, 400, {"error": "无效的数量限制"})
+                    return
+                plans = self._proprioception.list_plans(
+                    session_id=raw_session or None,
+                    limit=int(raw_limit),
+                )
+                await self._send_json(writer, 200, {"plans": [item.to_dict() for item in plans]})
+                return
+
+            if method == "GET" and path.startswith("/api/collab/plans/"):
+                plan_id = unquote(path.removeprefix("/api/collab/plans/"))
+                if not _identifier(plan_id):
+                    await self._send_json(writer, 400, {"error": "无效的编排编号"})
+                    return
+                if self._proprioception is None:
+                    await self._send_json(writer, 404, {"error": "找不到编排看板"})
+                    return
+                snapshot = self._proprioception.get_board_snapshot(plan_id)
+                if snapshot is None:
+                    await self._send_json(writer, 404, {"error": "找不到编排看板"})
+                else:
+                    await self._send_json(writer, 200, {"board": snapshot.to_dict()})
+                return
+
             if self._history is not None:
                 if method == "GET" and path == "/api/workspace/events":
                     session_id = query.get("session_id", [""])[0]
@@ -466,6 +577,43 @@ class DashboardServer:
                         self._broadcast("session", session.to_dict())
                     await self._send_json(writer, 201 if created else 200, {"session": session.to_dict()})
                     return
+                if method == "GET" and path == "/api/sessions/search":
+                    q = query.get("q", [""])[0]
+                    limit_raw = query.get("limit", ["20"])[0]
+                    limit = max(1, min(50, int(limit_raw))) if limit_raw.isdigit() else 20
+                    results = self._history.search_sessions(q, limit=limit)
+                    await self._send_json(writer, 200, {"results": results})
+                    return
+                if method == "POST" and path.startswith("/api/sessions/") and path.endswith("/attachments"):
+                    session_id = path.removeprefix("/api/sessions/").removesuffix("/attachments")
+                    await self._handle_upload_attachment(writer, session_id, data)
+                    return
+                if method == "PATCH" and path.startswith("/api/sessions/"):
+                    session_id = path.removeprefix("/api/sessions/")
+                    if not _identifier(session_id):
+                        await self._send_json(writer, 400, {"error": "无效的会话编号"})
+                        return
+                    title = data.get("title") if isinstance(data.get("title"), str) else None
+                    pinned = data.get("pinned") if isinstance(data.get("pinned"), bool) else None
+                    updated = self._history.update_session(session_id, title=title, pinned=pinned)
+                    if updated is None:
+                        await self._send_json(writer, 404, {"error": "找不到会话"})
+                    else:
+                        self._broadcast("session", updated.to_dict())
+                        await self._send_json(writer, 200, {"session": updated.to_dict()})
+                    return
+                if method == "DELETE" and path.startswith("/api/sessions/"):
+                    session_id = path.removeprefix("/api/sessions/")
+                    if not _identifier(session_id):
+                        await self._send_json(writer, 400, {"error": "无效的会话编号"})
+                        return
+                    deleted = self._history.delete_session(session_id)
+                    if not deleted:
+                        await self._send_json(writer, 404, {"error": "找不到会话"})
+                    else:
+                        self._broadcast("session_deleted", {"session_id": session_id})
+                        await self._send_json(writer, 200, {"ok": True, "session_id": session_id})
+                    return
                 if method == "GET" and path.startswith("/api/sessions/"):
                     session_id = path.removeprefix("/api/sessions/")
                     before = query.get("before", [None])[0]
@@ -478,6 +626,101 @@ class DashboardServer:
                     else:
                         await self._send_json(writer, 200, page)
                     return
+
+            if method == "GET" and path == "/api/memory/context":
+                session_id = query.get("session_id", [DEFAULT_SESSION_ID])[0] or DEFAULT_SESSION_ID
+                if not _identifier(session_id):
+                    await self._send_json(writer, 400, {"error": "无效的会话编号"})
+                    return
+                ctx = self._brain.get_latest_memory_context(session_id)
+                await self._send_json(writer, 200, {"memory_context": ctx})
+                return
+
+            if method == "PATCH" and path.startswith("/api/memory/topics/") and path.endswith("/state"):
+                topic_id = path.removeprefix("/api/memory/topics/").removesuffix("/state")
+                engine = self._brain.memory_engine
+                if engine is None:
+                    await self._send_json(writer, 503, {"error": "记忆引擎未启用"})
+                    return
+                if not topic_id or len(topic_id) > 80:
+                    await self._send_json(writer, 400, {"error": "无效的话题编号"})
+                    return
+                updated = engine.update_working_state(
+                    topic_id,
+                    goal=data.get("goal") if isinstance(data.get("goal"), str) else None,
+                    constraints=data.get("constraints") if isinstance(data.get("constraints"), list) else None,
+                    decisions=data.get("decisions") if isinstance(data.get("decisions"), list) else None,
+                    rejected_options=data.get("rejected_options") if isinstance(data.get("rejected_options"), list) else None,
+                    key_artifacts=data.get("key_artifacts") if isinstance(data.get("key_artifacts"), list) else None,
+                )
+                if updated is None:
+                    await self._send_json(writer, 404, {"error": "找不到话题记忆卡"})
+                else:
+                    await self._send_json(writer, 200, {"working_state": updated.to_dict()})
+                return
+
+            if method == "GET" and path.startswith("/api/memory/episodes/"):
+                episode_id = path.removeprefix("/api/memory/episodes/")
+                engine = self._brain.memory_engine
+                if engine is None:
+                    await self._send_json(writer, 503, {"error": "记忆引擎未启用"})
+                    return
+                ep = engine.fetch_episode(episode_id)
+                if ep is None:
+                    await self._send_json(writer, 404, {"error": "找不到对应的历史情景记录"})
+                else:
+                    await self._send_json(writer, 200, {"episode": ep.to_dict()})
+                return
+
+            if method == "POST" and path.startswith("/api/memory/episodes/") and path.endswith("/exclude"):
+                episode_id = path.removeprefix("/api/memory/episodes/").removesuffix("/exclude")
+                topic_id = str(data.get("topic_id") or "")
+                engine = self._brain.memory_engine
+                if engine is None or not topic_id:
+                    await self._send_json(writer, 400, {"error": "缺少话题编号或记忆引擎未启用"})
+                    return
+                updated = engine.exclude_episode(topic_id, episode_id)
+                if updated is None:
+                    await self._send_json(writer, 404, {"error": "找不到话题记忆卡"})
+                else:
+                    await self._send_json(writer, 200, {"working_state": updated.to_dict()})
+                return
+
+            if method == "GET" and path == "/api/memory/facts":
+                engine = self._brain.memory_engine
+                if engine is None:
+                    await self._send_json(writer, 200, {"facts": []})
+                    return
+                include_hist = query.get("include_historical", ["0"])[0] == "1"
+                facts = [f.to_dict() for f in engine.query_facts(include_historical=include_hist, limit=60)]
+                await self._send_json(writer, 200, {"facts": facts})
+                return
+
+            if method == "GET" and path == "/api/workspace/files":
+                q = query.get("q", [""])[0]
+                limit_raw = query.get("limit", ["30"])[0]
+                limit = max(1, min(100, int(limit_raw))) if limit_raw.isdigit() else 30
+                files = await asyncio.to_thread(self._list_workspace_files, q, limit)
+                await self._send_json(writer, 200, {"files": files})
+                return
+
+            if method == "POST" and path.startswith("/api/tasks/") and path.endswith("/cancel"):
+                task_id = path.removeprefix("/api/tasks/").removesuffix("/cancel")
+                if not _identifier(task_id):
+                    await self._send_json(writer, 400, {"error": "无效的任务编号"})
+                    return
+                result = self._brain.cancel_task(task_id)
+                await self._send_json(writer, 200, result)
+                return
+
+            if method == "POST" and path.startswith("/api/turns/") and path.endswith("/cancel"):
+                request_id = path.removeprefix("/api/turns/").removesuffix("/cancel")
+                if not _identifier(request_id):
+                    await self._send_json(writer, 400, {"error": "无效的请求编号"})
+                    return
+                result = self._brain.cancel_turn(request_id)
+                await self._send_json(writer, 200, result)
+                return
 
             if method == "GET" and path.startswith("/api/task-files/"):
                 await self._serve_task_file(writer, path, inline=(query.get("inline") == ["1"]))
@@ -532,12 +775,19 @@ class DashboardServer:
                     await self._send_json(writer, 409, {"error": "任务已处理或不在等待审批"})
                     return
                 self._pending_approvals.add(task_id)
+                feedback = data.get("feedback")
+                grant_scope = data.get("grant_scope")
+                approval_payload: dict[str, Any] = {"task_id": task_id, "approved": approved}
+                if isinstance(feedback, str) and feedback.strip():
+                    approval_payload["feedback"] = feedback.strip()[:500]
+                if grant_scope in ("once", "session_rule"):
+                    approval_payload["grant_scope"] = grant_scope
                 try:
                     await self._bus.publish(NeuralEvent(
                         kind=EventKind.APPROVAL_RESOLVED,
                         lamp=SignalLamp.RED,
                         source="human_chairman",
-                        payload={"task_id": task_id, "approved": approved},
+                        payload=approval_payload,
                     ))
                 except Exception:
                     self._pending_approvals.discard(task_id)
@@ -650,15 +900,36 @@ class DashboardServer:
             await self._send_json(writer, 404, {"error": "找不到会话"})
             return
         text = text.strip()
-        turn, created = self._history.add_turn(ChatTurn(session_id, request_id, text))
+        raw_attachments = data.get("attachments")
+        attachments: list[dict[str, Any]] = []
+        if isinstance(raw_attachments, list):
+            for entry in raw_attachments[:6]:
+                if isinstance(entry, dict) and isinstance(entry.get("rel_path"), str) and isinstance(entry.get("name"), str):
+                    attachments.append({
+                        "attachment_id": str(entry.get("attachment_id") or ""),
+                        "name": str(entry["name"])[:120],
+                        "rel_path": str(entry["rel_path"])[:260],
+                        "mime": str(entry.get("mime") or "application/octet-stream")[:80],
+                        "size": int(entry.get("size") or 0),
+                    })
+        turn, created = self._history.add_turn(ChatTurn(session_id, request_id, text, attachments=attachments))
         if turn.user_text != text:
             await self._send_json(writer, 409, {"error": "这条消息编号已用于另一条消息"})
             return
         if created:
             try:
+                effective_text = text
+                if attachments:
+                    attachment_lines = "\n".join(
+                        f"- {item['name']} ({item['rel_path']})" for item in attachments
+                    )
+                    effective_text = f"{text}\n\n[附带文件]\n{attachment_lines}"
                 await self._bus.publish(NeuralEvent(
                     EventKind.USER_MESSAGE, SignalLamp.YELLOW, "web_dashboard",
-                    {"text": text, "session_id": session_id, "request_id": request_id},
+                    {
+                        "text": effective_text, "session_id": session_id, "request_id": request_id,
+                        **({"attachments": attachments} if attachments else {}),
+                    },
                 ))
             except asyncio.QueueFull:
                 turn.status = "failed"
@@ -667,6 +938,81 @@ class DashboardServer:
             self._broadcast_session(session_id)
             self._broadcast("turn", self._display_turn(turn), session_id=session_id)
         await self._send_json(writer, 200, {"ok": True, "turn": self._display_turn(turn)})
+
+    def _list_workspace_files(self, query: str, limit: int) -> list[dict[str, Any]]:
+        if self._workspace_dir is None or not self._workspace_dir.is_dir():
+            return []
+        needle = query.strip().casefold()
+        matches: list[dict[str, Any]] = []
+        root = self._workspace_dir
+        for dirpath, dirnames, filenames in os.walk(root):
+            dirnames[:] = sorted(
+                d for d in dirnames
+                if d not in _IGNORED_WORKSPACE_DIRS and not d.startswith(".")
+            )
+            rel_dir = Path(dirpath).relative_to(root)
+            for fname in sorted(filenames):
+                if fname.startswith("."):
+                    continue
+                rel = str(rel_dir / fname) if str(rel_dir) != "." else fname
+                if needle and needle not in rel.casefold():
+                    continue
+                matches.append({"path": rel, "name": fname})
+                if len(matches) >= limit:
+                    return matches
+        return matches
+
+    async def _handle_upload_attachment(
+        self, writer: asyncio.StreamWriter, session_id: str, data: dict[str, Any],
+    ) -> None:
+        if not _identifier(session_id):
+            await self._send_json(writer, 400, {"error": "无效的会话编号"})
+            return
+        if self._workspace_dir is None:
+            await self._send_json(writer, 503, {"error": "当前未配置工作区目录"})
+            return
+        raw_name = str(data.get("name") or "").strip()
+        raw_b64 = data.get("content_base64")
+        if not raw_name or not isinstance(raw_b64, str) or not raw_b64:
+            await self._send_json(writer, 400, {"error": "请提供文件名和内容"})
+            return
+        safe_name = re.sub(r"[^a-zA-Z0-9._\-\u4e00-\u9fff]+", "_", Path(raw_name).name)[:80] or "attachment"
+        ext = Path(safe_name).suffix.lower()
+        if ext not in _ALLOWED_ATTACHMENT_EXTS:
+            await self._send_json(writer, 400, {"error": f"暂不支持上传 {ext or '无后缀'} 类型文件"})
+            return
+        if "," in raw_b64 and raw_b64.startswith("data:"):
+            raw_b64 = raw_b64.split(",", 1)[1]
+        try:
+            decoded = base64.b64decode(raw_b64, validate=True)
+        except Exception:
+            await self._send_json(writer, 400, {"error": "附件编码无效"})
+            return
+        if not 0 < len(decoded) <= _MAX_ATTACHMENT_DECODED_BYTES:
+            await self._send_json(writer, 413, {"error": "单个附件不能超过 6 MiB"})
+            return
+        attachment_id = uuid4().hex[:12]
+        target_dir = (self._workspace_dir / "data" / "attachments" / session_id).resolve()
+        if not target_dir.is_relative_to(self._workspace_dir):
+            await self._send_json(writer, 400, {"error": "无效的存储路径"})
+            return
+        target_dir.mkdir(parents=True, exist_ok=True)
+        target_file = (target_dir / f"{attachment_id}_{safe_name}").resolve()
+        if not target_file.is_relative_to(target_dir):
+            await self._send_json(writer, 400, {"error": "无效的文件名"})
+            return
+        await asyncio.to_thread(target_file.write_bytes, decoded)
+        rel_path = str(target_file.relative_to(self._workspace_dir))
+        mime, _ = mimetypes.guess_type(safe_name)
+        await self._send_json(writer, 201, {
+            "attachment": {
+                "attachment_id": attachment_id,
+                "name": safe_name,
+                "rel_path": rel_path,
+                "mime": str(data.get("mime") or mime or "application/octet-stream")[:80],
+                "size": len(decoded),
+            }
+        })
 
     def _accepts_request(self, headers: dict[str, str]) -> bool:
         host = headers.get("host", "").lower()

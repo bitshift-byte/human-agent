@@ -9,8 +9,9 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 
 from human_agent.contracts import (
-    HandoffPacket, LimbPlan, LimbStatusRecord, LimbStepSpec, OrganResult, OrganTicket,
-    CLI_ORGAN_LABELS, SignalLamp, WorktreeSpec, plan_completion_feedback, utc_now_iso, validate_limb_steps,
+    COMBO_ORGAN_LABELS, HandoffPacket, LimbPlan, LimbStatusRecord, LimbStepSpec, OrganExecutionRecord, OrganResult,
+    OrganTicket, PLAN_ORGAN_LABELS, SignalLamp, WorktreeSpec, organ_task_tags, plan_completion_feedback, utc_now_iso,
+    validate_limb_steps,
 )
 from human_agent.core.plasticity import execution_record
 from human_agent.ports import OrganRecordStore, ProprioceptionStore, WorktreeError, WorktreeManagerPort
@@ -48,6 +49,7 @@ class CerebellumOrchestrator:
         save_patch: Callable[[str, WorktreeSpec, str, str], Awaitable[str | None]] | None = None,
         organ_records: OrganRecordStore | None = None,
         on_artifacts: Callable[[str, list[str]], None] | None = None,
+        on_board: Callable[[str, str, str | None], None] | None = None,
         on_outcomes: Callable[[str, list[tuple[OrganTicket, OrganResult]], OrganResult], None] | None = None,
     ) -> None:
         self._worktrees = worktrees
@@ -61,8 +63,13 @@ class CerebellumOrchestrator:
         self._save_patch = save_patch
         self._organ_records = organ_records
         self._on_artifacts = on_artifacts
+        self._on_board = on_board
         self._on_outcomes = on_outcomes
         self._live: dict[tuple[str, str], LimbStatusRecord] = {}
+
+    def _emit_board(self, plan_id: str, reason: str, step_id: str | None = None) -> None:
+        if self._on_board is not None:
+            self._on_board(plan_id, reason, step_id)
 
     @property
     def organ_ids(self) -> frozenset[str]:
@@ -115,6 +122,7 @@ class CerebellumOrchestrator:
             else:
                 target = await asyncio.to_thread(self._worktrees.current_target) if has_baseline else None
             run = _Run(plan, ancestors, self._board.init_plan_board(plan), target)
+            self._emit_board(plan.plan_id, "init")
             for step in self._board.get_plan_snapshot(plan.plan_id):
                 self._on_step(step)
             failure = await self._run_steps(run)
@@ -136,6 +144,7 @@ class CerebellumOrchestrator:
         except asyncio.CancelledError:
             if run:
                 self._board.finish_plan(plan.plan_id, "interrupted")
+                self._emit_board(plan.plan_id, "finished")
             raise
         except (OSError, WorktreeError, ValueError) as exc:
             result.one_line_summary = f"编排未完成。{str(exc)[:300]}"
@@ -161,6 +170,7 @@ class CerebellumOrchestrator:
             )
             try:
                 self._board.finish_plan(plan.plan_id, status)
+                self._emit_board(plan.plan_id, "finished")
             except Exception:
                 logger.exception("Could not update plan board after final result: %s", plan.plan_id)
         return result
@@ -188,10 +198,16 @@ class CerebellumOrchestrator:
                 jobs.append((step, spec, packets))
             # A wave starts only after each member received its pinned base. Results are
             # applied in plan order so retries and dependency invalidation are deterministic.
-            async with asyncio.TaskGroup() as tasks:
-                batch = [
-                    (step, tasks.create_task(self._call(run, step, spec, packets))) for step, spec, packets in jobs
-                ]
+            watcher = asyncio.create_task(self._watch_live_notes(run.plan.plan_id)) if len(jobs) > 1 else None
+            try:
+                async with asyncio.TaskGroup() as tasks:
+                    batch = [
+                        (step, tasks.create_task(self._call(run, step, spec, packets))) for step, spec, packets in jobs
+                    ]
+            finally:
+                if watcher is not None:
+                    watcher.cancel()
+                    await asyncio.gather(watcher, return_exceptions=True)
             for step, task in batch:
                 run.results[step.step_id] = task.result()
             failures = [(step, run.results[step.step_id]) for step, _ in batch if not run.results[step.step_id].success]
@@ -211,6 +227,7 @@ class CerebellumOrchestrator:
                 previous = run.results[target_id]
                 previous.verification_passed = False
                 self._board.append_note(run.plan.plan_id, step.organ_id, f"{key} 验收失败，回打 {target_id}。")
+                self._emit_board(run.plan.plan_id, "note_added", key)
                 retry = await self._call(
                     run, steps[target_id], previous.worktree, [self._packet(key, bad, failure=True)],
                     cli_session_id=previous.cli_session_id,
@@ -241,9 +258,26 @@ class CerebellumOrchestrator:
         run.worktrees[spec.worktree_id] = spec
         return spec
 
+    async def _watch_live_notes(self, plan_id: str) -> None:
+        while True:
+            await asyncio.sleep(0.15)
+            for current_plan, step_id in list(self._live):
+                if current_plan != plan_id:
+                    continue
+                record = self._live.get((current_plan, step_id))
+                if record is None:
+                    continue
+                note = self._board.collect_note(current_plan, step_id)
+                if note and note != record.milestone_note:
+                    updated = replace(record, milestone_note=note, updated_at=utc_now_iso())
+                    self._publish(updated)
+                    self._emit_board(current_plan, "note_added", step_id)
+                    self._live[(current_plan, step_id)] = updated
+
     def _publish(self, record: LimbStatusRecord) -> None:
         self._board.update_step_status(record)
         self._on_step(record)
+        self._emit_board(record.plan_id, "step_status", record.step_id)
 
     async def _call(
         self, run: _Run, step: LimbStepSpec, spec: WorktreeSpec | None, packets: list[HandoffPacket],
@@ -312,9 +346,9 @@ class CerebellumOrchestrator:
             record for ticket, outcome in run.evidence
             if (record := execution_record(ticket, outcome, plan_outcome=result)) is not None
         ]
-        if not records:
-            return
-        attempted = {ticket.step_id: ticket.organ_id for ticket, _ in run.evidence if ticket.organ_id in CLI_ORGAN_LABELS}
+        attempted = {
+            ticket.step_id: ticket.organ_id for ticket, _ in run.evidence if ticket.organ_id in COMBO_ORGAN_LABELS
+        }
         chain = [key for key in run.ancestors if key in attempted]
         combo = [attempted[key] for key in chain]
         terminal = run.results.get(chain[-1]) if chain else None
@@ -330,9 +364,24 @@ class CerebellumOrchestrator:
             not result.success and (failed_verification or result.merge_approved is False)
         )
         if score_combo and len(set(combo)) >= 2 and all(a in run.ancestors[b] for a, b in zip(chain, chain[1:])):
+            all_tags = sorted({
+                tag for ticket, outcome in run.evidence
+                for tag in (organ_task_tags(" ".join([
+                    ticket.instruction[:600], *ticket.scope_paths, *outcome.changed_files,
+                ])) or ["coding"])
+            })
+            if not records:
+                last_ticket, last_outcome = run.evidence[-1]
+                records.append(OrganExecutionRecord(
+                    f"combo_{run.plan.plan_id}", last_ticket.task_id, run.plan.plan_id, last_ticket.organ_id,
+                    all_tags or ["coding"], result.exit_code, result.verification_passed, result.merge_approved,
+                    last_outcome.duration_ms, accepted=result.success,
+                ))
             records[-1].combo_sequence = combo
             records[-1].combo_success = result.success
-            records[-1].combo_tags = sorted({tag for record in records for tag in record.task_tags})
+            records[-1].combo_tags = all_tags or ["coding"]
+        if not records:
+            return
         try:
             self._organ_records.save_execution_records(records)
         except Exception:
@@ -393,15 +442,10 @@ class CerebellumOrchestrator:
                 if not await self._run_verification(plan, result, spec, run.base, [plan.verify_command]):
                     return
             result.success, result.lamp, result.exit_code = True, SignalLamp.YELLOW, 0
-            summaries = []
-            for index, step in enumerate(plan.steps, start=1):
-                label = CLI_ORGAN_LABELS.get(step.organ_id)
-                if label:
-                    label = f"{label} 专员"
-                else:
-                    label = "检索专员" if step.organ_id == "organ_search_eyes" else f"第 {index} 步"
-                receipt = run.results[step.step_id]
-                summaries.append((label, receipt.command_summary or receipt.one_line_summary))
+            summaries = [
+                (PLAN_ORGAN_LABELS.get(step.organ_id, f"第 {index} 步"), run.results[step.step_id].command_summary or run.results[step.step_id].one_line_summary)
+                for index, step in enumerate(plan.steps, start=1)
+            ]
             result.one_line_summary = plan_completion_feedback(summaries)
             await self._cleanup(run)
             return
@@ -436,6 +480,7 @@ class CerebellumOrchestrator:
             f"文件 {'、'.join(result.changed_files)[:1000]}\n{stat}\n{verdict}"
         )
         self._board.finish_plan(plan.plan_id, "waiting_approval")
+        self._emit_board(plan.plan_id, "waiting_approval")
         result.merge_approved = await self._authorize(plan.plan_id, PLAN_ORGAN_ID, approval, rule="merge_worktree_changes")
         if not result.merge_approved:
             result.lamp = SignalLamp.YELLOW

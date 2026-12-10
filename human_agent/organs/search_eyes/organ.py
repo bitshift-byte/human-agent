@@ -36,16 +36,28 @@ class SearchEyesOrgan:
 
     async def execute(self, ticket: OrganTicket) -> OrganResult:
         skill_md = self._skill_path.read_text(encoding="utf-8") if self._skill_path.exists() else ""
+        instruction = ticket.instruction
+        if ticket.handoff_packets:
+            notes = "\n".join(
+                f"{packet.from_step_id}：{packet.one_line_summary[:240]} {packet.failure_summary[:200]}"
+                for packet in ticket.handoff_packets[:12]
+            )
+            instruction += f"\n\n协作步骤回执（供检查当前工作树时参考）\n{notes}"
+        collab = (
+            {"board_path": ticket.collab_board_path, "notes_path": ticket.notes_path}
+            if ticket.collab_board_path and ticket.notes_path else {}
+        )
         out = await self._runtime.run_task(
             task_id=ticket.task_id,
             organ_id=self.organ_id,
             system_skill_md=skill_md,
-            instruction=ticket.instruction,
+            instruction=instruction,
             toolset_kind="research",
             source_needed=ticket.source_needed,
             expected_result=ticket.expected_result,
             user_request=ticket.user_request,
             context_pack=ticket.context_pack,
+            **collab,
             **({"force_read_only": True, "workspace_override": ticket.worktree.worktree_path if ticket.worktree else None}
                if ticket.defer_merge_approval or ticket.read_only else {}),
         )

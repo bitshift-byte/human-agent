@@ -416,6 +416,49 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
             system += ("请根据已有信息处理本轮请求。用户明确要求去工作区找线索时可以派检索专员做只读检查。"
                        "仍缺少关键材料时，请用户指出具体话题或关键词。")
     history_sections = []
+    if desktop.memory_context and not greeting:
+        mc = desktop.memory_context
+        ws = mc.get("working_state") or {}
+        ws_lines: list[str] = []
+        if ws.get("goal"):
+            ws_lines.append(f"- 核心目标：{ws['goal']}")
+        if ws.get("constraints"):
+            ws_lines.append("- 已确认约束：" + "；".join(ws["constraints"][:8]))
+        if ws.get("decisions"):
+            dec_text = "；".join(
+                f"{d.get('text', '')} [mem://ep/{d.get('episode_id', '')}]" if d.get("episode_id") else str(d.get("text", ""))
+                for d in ws["decisions"][:8]
+            )
+            ws_lines.append(f"- 已定决策：{dec_text}")
+        if ws.get("rejected_options"):
+            ws_lines.append("- 已否决方案：" + "；".join(ws["rejected_options"][:6]))
+        if ws.get("key_artifacts"):
+            ws_lines.append("- 关键文件/产物：" + "、".join(ws["key_artifacts"][:10]))
+        if ws.get("compacted_milestones"):
+            ms_text = " | ".join(str(m.get("summary", "")) for m in ws["compacted_milestones"][-4:])
+            if ms_text:
+                ws_lines.append(f"- 早期阶段压缩摘要：{ms_text}")
+        if ws_lines:
+            history_sections.append("【当前任务记忆卡（持久约束与已定决策）】\n" + "\n".join(ws_lines))
+
+        recent_eps = mc.get("recent_episodes") or []
+        if recent_eps:
+            ep_lines = []
+            for ep in recent_eps[:4]:
+                age_h = float(ep.get("age_hours", 0.0))
+                age_label = f"{round(age_h)}小时前" if age_h >= 1 else "刚刚"
+                ep_lines.append(
+                    f"- [{age_label} · {ep.get('reason', '近期相关')} · mem://ep/{ep.get('episode_id', '')}] "
+                    f"{ep.get('summary', '')}"
+                )
+            history_sections.append("【近 72 小时自动关联的相关背景】\n" + "\n".join(ep_lines))
+
+        active_facts = mc.get("active_facts") or []
+        if active_facts:
+            fact_lines = [f"- {f.get('fact_text', '')}" for f in active_facts[:8] if f.get("fact_text")]
+            if fact_lines:
+                history_sections.append("【当前生效的双时态事实】\n" + "\n".join(fact_lines))
+
     if desktop.recalled_notes and not greeting:
         notes = [
             {"标题": item.label, "摘要": item.summary, **({"关联文件": item.artifact_paths} if item.artifact_paths else {})}

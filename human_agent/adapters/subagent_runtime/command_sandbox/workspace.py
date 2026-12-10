@@ -15,11 +15,21 @@ from uuid import uuid4
 from .file_access import PinnedDirectory, is_reparse_point, open_directory
 
 _PRIVATE_NAMES = {
-    ".git", ".env", ".envrc", ".venv", ".ssh", ".aws", ".docker", ".netrc", ".npmrc", ".pypirc",
+    ".git", ".env", ".envrc", ".venv", "venv", ".ssh", ".aws", ".docker", ".netrc", ".npmrc", ".pypirc",
     "keychains", "brain.db", "brain.db-wal", "brain.db-shm", "brain.db-journal",
     "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache",
+    ".tox", ".nox", ".eggs", ".hypothesis", ".cache", ".vite", ".turbo", ".parcel-cache",
+    ".next", ".nuxt", ".svelte-kit", ".gradle", "htmlcov", "pods", "deriveddata",
     ".sleep_cursor", "supervisor.log", "neural_events.jsonl", "dashboard_process.log",
     ".human-agent", ".human-agent-worktrees", ".cli-state",
+}
+_SNAPSHOT_EXCLUDED_DIR_NAMES = {
+    "target", "dist", "build", "out", "coverage", ".angular", "__pypackages__", "storybook-static",
+}
+_SNAPSHOT_EXCLUDED_PATHS = {
+    ("desktop", "src-tauri", "target"),
+    ("desktop", "src-tauri", "engine"),
+    ("desktop", "src-tauri", "binaries"),
 }
 _PRIVATE_LOG_DIRECTORIES = {"conversation_acceptance", "native_supervisor_acceptance"}
 _DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
@@ -206,6 +216,12 @@ class WorkspaceFiles:
                     raise WorkspaceBoundaryError("工作区快照包含过多文件，请缩小工作区范围。")
                 for path, info in entries:
                     if stat.S_ISDIR(info.st_mode):
+                        parts = _normalized_parts(path)
+                        if (
+                            parts[-1] in _SNAPSHOT_EXCLUDED_DIR_NAMES
+                            or any(parts[:len(prefix)] == prefix for prefix in _SNAPSHOT_EXCLUDED_PATHS)
+                        ):
+                            continue
                         pending.append(path)
                     else:
                         remaining -= self._copy_file(path, root / path, remaining, preserve_mode=preserve_mode)

@@ -1,6 +1,4 @@
 import { useState } from "react";
-import { Streamdown } from "streamdown";
-import { cjk } from "@streamdown/cjk";
 import {
   AlertTriangle,
   ArrowRight,
@@ -11,8 +9,12 @@ import {
   GitMerge,
   HelpCircle,
   Loader2,
+  MessageSquareReply,
+  Paperclip,
+  RotateCcw,
   ShieldAlert,
   Sparkles,
+  Square,
   Users,
 } from "lucide-react";
 import type {
@@ -22,6 +24,7 @@ import type {
 } from "@/types/neural";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { cn, formatShortTime } from "@/lib/utils";
+import { MarkdownView } from "@/components/ui/MarkdownView";
 import { Badge, Button } from "@/components/ui/primitives";
 
 const TASK_STATUS_LABELS: Record<string, string> = {
@@ -34,66 +37,6 @@ const TASK_STATUS_LABELS: Record<string, string> = {
   interrupted: "已中断",
   rejected: "未合并",
 };
-
-function extractNodeText(node: React.ReactNode): string {
-  if (typeof node === "string" || typeof node === "number") return String(node);
-  if (Array.isArray(node)) return node.map(extractNodeText).join("");
-  if (node && typeof node === "object" && "props" in node) {
-    const props = (node as { props?: { children?: React.ReactNode } }).props;
-    return extractNodeText(props?.children);
-  }
-  return "";
-}
-
-function CodeBlock({
-  lang,
-  children,
-}: {
-  lang: string;
-  children: React.ReactNode;
-}) {
-  const [copied, setCopied] = useState(false);
-
-  const handleCopy = async () => {
-    const raw = extractNodeText(children).replace(/\n$/, "");
-    if (!raw) return;
-    try {
-      await navigator.clipboard.writeText(raw);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
-    } catch {
-      // Ignore clipboard error
-    }
-  };
-
-  return (
-    <div className="my-2.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
-      <div className="flex items-center justify-between border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">
-        <span className="font-mono">{lang || "code"}</span>
-        <button
-          type="button"
-          onClick={() => void handleCopy()}
-          className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] cursor-pointer"
-        >
-          {copied ? (
-            <>
-              <Check className="h-3 w-3 text-[var(--status-ok)]" />
-              <span>已复制</span>
-            </>
-          ) : (
-            <>
-              <Copy className="h-3 w-3" />
-              <span>复制</span>
-            </>
-          )}
-        </button>
-      </div>
-      <code className="block overflow-x-auto p-3 font-mono text-xs leading-relaxed text-[var(--fg-primary)]">
-        {children}
-      </code>
-    </div>
-  );
-}
 
 function MarkdownReplyBlock({
   text,
@@ -121,68 +64,13 @@ function MarkdownReplyBlock({
   return (
     <div
       className={cn(
-        "group/reply prose-container text-sm leading-7 text-[var(--fg-primary)]",
+        "group/reply",
         isDanger
           ? "rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5"
           : ""
       )}
     >
-      <Streamdown
-        mode={isStreaming ? "streaming" : "static"}
-        isAnimating={isStreaming}
-        animated={{
-          animation: "fadeIn",
-          duration: 160,
-          stagger: 22,
-          sep: "char",
-        }}
-        caret={isStreaming ? "block" : undefined}
-        plugins={{ cjk }}
-        controls={{ code: false, table: true }}
-        components={{
-          p: ({ children }) => (
-            <p className="mb-2.5 last:mb-0 leading-relaxed">{children}</p>
-          ),
-          ul: ({ children }) => (
-            <ul className="mb-2.5 list-disc space-y-1 pl-5">{children}</ul>
-          ),
-          ol: ({ children }) => (
-            <ol className="mb-2.5 list-decimal space-y-1 pl-5">{children}</ol>
-          ),
-          code: ({ className, children }) => {
-            const match = className?.match(/language-([\w-]+)/);
-            if (match) {
-              return <CodeBlock lang={match[1]}>{children}</CodeBlock>;
-            }
-            const textVal = extractNodeText(children);
-            if (textVal.includes("\n")) {
-              return <CodeBlock lang="">{children}</CodeBlock>;
-            }
-            return (
-              <code className="rounded border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-1.5 py-0.5 font-mono text-xs">
-                {children}
-              </code>
-            );
-          },
-          table: ({ children }) => (
-            <div className="my-2.5 overflow-x-auto rounded-lg border border-[var(--border-subtle)]">
-              <table className="w-full border-collapse text-xs">{children}</table>
-            </div>
-          ),
-          th: ({ children }) => (
-            <th className="border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-left font-medium text-[var(--fg-secondary)]">
-              {children}
-            </th>
-          ),
-          td: ({ children }) => (
-            <td className="border-b border-[var(--border-subtle)] px-3 py-2">
-              {children}
-            </td>
-          ),
-        }}
-      >
-        {text}
-      </Streamdown>
+      <MarkdownView text={text} variant="chat" streaming={isStreaming} />
 
       {!isStreaming && (
         <div className="mt-1 flex items-center gap-2.5 text-[11px] text-[var(--fg-muted)]">
@@ -214,8 +102,13 @@ function MarkdownReplyBlock({
 function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
   const selected = useNeuralStore((state) => state.rightInspectorOpen && state.rightPanelTab === "specialist" && state.focusedTaskId === task.task_id);
   const openSpecialistTask = useNeuralStore((state) => state.openSpecialistTask);
+  const openBoard = useNeuralStore((state) => state.openBoard);
+  const cancelTask = useNeuralStore((state) => state.cancelTask);
+  const [stopping, setStopping] = useState(false);
+  const isOrchestration = Boolean(task.step_details && task.step_details.length > 0);
   const running = task.status === "running";
   const active = running || task.status === "held";
+  const recentFeed = running ? (task.feed ?? []).slice(-2) : [];
   const latestTool = running && task.step_details?.length ? task.feed?.at(-1) : undefined;
   const latestAction = latestTool
     ? [latestTool.title, latestTool.detail].filter(Boolean).join(" · ")
@@ -230,31 +123,113 @@ function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
     : <AlertTriangle aria-hidden className={cn(iconClass, "text-[var(--status-danger)]")} />;
 
   return (
-    <button
-      type="button"
-      aria-pressed={selected}
-      data-specialist-task-id={task.task_id}
-      onClick={() => openSpecialistTask(task.task_id)}
+    <div
       className={cn(
-        "group flex w-full min-w-0 items-center gap-2.5 rounded-xl border px-3 py-2.5 text-left text-xs transition-colors cursor-pointer hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent-neural)]",
+        "overflow-hidden rounded-xl border transition-colors",
         selected
           ? "border-[var(--accent-neural)] bg-[var(--accent-neural-soft)]"
           : "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
       )}
     >
-      {icon}
-      <span className="min-w-0 truncate font-medium text-[var(--fg-primary)]">
-        {task.organ_status === "trial" ? "试用专员 · " : ""}{task.organ_name}
-      </span>
-      {Boolean(task.followup_timeline?.some((attempt) => attempt.round > 0)) && (
-        <span className="shrink-0 text-[11px] text-[var(--fg-secondary)]">已追派</span>
+      <button
+        type="button"
+        aria-pressed={selected}
+        data-specialist-task-id={task.task_id}
+        onClick={() => openSpecialistTask(task.task_id)}
+        className="group flex w-full min-w-0 items-center gap-2.5 px-3 py-2.5 text-left text-xs transition-colors cursor-pointer hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent-neural)]"
+      >
+        {icon}
+        <span className="min-w-0 truncate font-medium text-[var(--fg-primary)]">
+          {task.organ_status === "trial" ? "试用专员 · " : ""}{task.organ_name}
+        </span>
+        {Boolean(task.followup_timeline?.some((attempt) => attempt.round > 0)) && (
+          <span className="shrink-0 text-[11px] text-[var(--fg-secondary)]">已追派</span>
+        )}
+        <span className="min-w-0 flex-1 truncate text-[var(--fg-secondary)]">{summary}</span>
+        {active && (
+          <span
+            role="button"
+            tabIndex={0}
+            aria-label="停止任务"
+            onClick={async (e) => {
+              e.stopPropagation();
+              if (stopping) return;
+              setStopping(true);
+              try {
+                await cancelTask(task.task_id);
+              } finally {
+                setStopping(false);
+              }
+            }}
+            onKeyDown={async (e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                e.stopPropagation();
+                if (stopping) return;
+                setStopping(true);
+                try {
+                  await cancelTask(task.task_id);
+                } finally {
+                  setStopping(false);
+                }
+              }
+            }}
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-danger)] hover:opacity-90"
+          >
+            <Square className="h-2.5 w-2.5 fill-current" />
+            <span>{stopping ? "停止中" : "停止"}</span>
+          </span>
+        )}
+        {isOrchestration && (
+          <span
+            role="button"
+            tabIndex={0}
+            onClick={(e) => {
+              e.stopPropagation();
+              openBoard(task.task_id, false);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "Enter" || e.key === " ") {
+                e.preventDefault();
+                e.stopPropagation();
+                openBoard(task.task_id, false);
+              }
+            }}
+            className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-primary)] transition hover:border-[var(--accent-neural)] hover:text-[var(--accent-neural)]"
+          >
+            协作看板
+          </span>
+        )}
+        <span className="flex shrink-0 items-center gap-1 font-medium text-[var(--accent-neural)]">
+          {active ? "查看实况" : "查看回放"}
+          <ArrowRight aria-hidden className="h-3 w-3" />
+        </span>
+      </button>
+      {recentFeed.length > 0 && (
+        <div className="border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 px-3 py-1.5 space-y-1">
+          {recentFeed.map((entry) => (
+            <div key={entry.id} className="flex items-center gap-2 text-[11px] text-[var(--fg-secondary)]">
+              <span
+                className={cn(
+                  "h-1.5 w-1.5 shrink-0 rounded-full",
+                  entry.status === "running"
+                    ? "bg-[var(--accent-neural)] animate-pulse"
+                    : entry.status === "error"
+                    ? "bg-[var(--status-danger)]"
+                    : "bg-[var(--status-ok)]"
+                )}
+              />
+              <span className="shrink-0 font-medium text-[var(--fg-primary)]">{entry.title}</span>
+              {entry.detail && entry.detail !== entry.title && (
+                <span className="min-w-0 truncate font-mono text-[10px] text-[var(--fg-muted)]">
+                  {entry.detail}
+                </span>
+              )}
+            </div>
+          ))}
+        </div>
       )}
-      <span className="min-w-0 flex-1 truncate text-[var(--fg-secondary)]">{summary}</span>
-      <span className="flex shrink-0 items-center gap-1 font-medium text-[var(--accent-neural)]">
-        {active ? "查看实况" : "查看回放"}
-        <ArrowRight aria-hidden className="h-3 w-3" />
-      </span>
-    </button>
+    </div>
   );
 }
 
@@ -346,23 +321,32 @@ function ApprovalGateCard({
   hasPatch,
 }: {
   approval: HeldApproval;
-  onResolve: (taskId: string, approved: boolean) => Promise<void>;
+  onResolve: (
+    taskId: string,
+    approved: boolean,
+    options?: { feedback?: string; grantScope?: "once" | "session_rule" }
+  ) => Promise<void>;
   onViewPatch?: () => void;
   hasPatch?: boolean;
 }) {
   const [submitting, setSubmitting] = useState(false);
+  const [showFeedback, setShowFeedback] = useState(false);
+  const [feedbackText, setFeedbackText] = useState("");
   const status = approval.status ?? (approval.resolved ?? "pending");
   const isPending = status === "pending";
 
   const isMerge =
+    approval.approval_kind === "merge" ||
     approval.matched_rule === "merge_worktree_changes" ||
     (approval.reason || "").includes("合并到工单的目标分支") ||
     /^(?:统一合并编排改动|合并\s+\S+\s+的改动)/.test(approval.instruction || "");
   const isBaseline =
+    approval.approval_kind === "git_baseline" ||
     approval.matched_rule === "init_git_baseline" ||
     (approval.reason || "").includes("建立初始基线提交") ||
     /^(?:初始化 Git 仓库并建立初始基线提交|建立 Git 初始基线提交)/.test(approval.instruction || "");
   const isPeer =
+    approval.approval_kind === "peer" ||
     approval.matched_rule === "peer_consultation" ||
     (approval.reason || "").includes("共享空间里的同伴");
   const isNeuralGate = isMerge || isBaseline;
@@ -371,11 +355,16 @@ function ApprovalGateCard({
   const mergeInfo = isMerge ? parseMergeInstruction(approval.instruction) : null;
   const baselineInfo = isBaseline ? parseBaselineInstruction(approval.instruction) : null;
 
-  const handleDecision = async (approved: boolean) => {
+  const handleDecision = async (
+    approved: boolean,
+    options?: { feedback?: string; grantScope?: "once" | "session_rule" }
+  ) => {
     if (submitting) return;
     setSubmitting(true);
     try {
-      await onResolve(approval.task_id, approved);
+      await onResolve(approval.task_id, approved, options);
+      setShowFeedback(false);
+      setFeedbackText("");
     } finally {
       setSubmitting(false);
     }
@@ -548,68 +537,124 @@ function ApprovalGateCard({
           等待已结束，如需继续请重新发起。
         </div>
       ) : !isPending ? (
-        <div className="flex items-center justify-between gap-2 text-[11px] text-[var(--fg-muted)]">
-          <span>
-            {showPatch ? (
-              <button
-                type="button"
-                onClick={onViewPatch}
-                className="inline-flex items-center gap-1 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] underline underline-offset-2 cursor-pointer"
-              >
-                <FileDiff className="h-3.5 w-3.5" />
-                <span>查看代码改动 Diff</span>
-              </button>
-            ) : null}
-          </span>
-          <span>
-            处理结果：{status === "approved"
-              ? isMerge
-                ? "已批准合并"
+        <div className="space-y-1.5 text-[11px] text-[var(--fg-muted)]">
+          <div className="flex items-center justify-between gap-2">
+            <span>
+              {showPatch ? (
+                <button
+                  type="button"
+                  onClick={onViewPatch}
+                  className="inline-flex items-center gap-1 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] underline underline-offset-2 cursor-pointer"
+                >
+                  <FileDiff className="h-3.5 w-3.5" />
+                  <span>查看代码改动 Diff</span>
+                </button>
+              ) : null}
+            </span>
+            <span>
+              处理结果：{status === "approved"
+                ? isMerge
+                  ? "已批准合并"
+                  : isBaseline
+                  ? "已初始化 Git 基线并继续执行"
+                  : approval.grant_scope === "session_rule"
+                  ? "已允许（本会话同类免确认）"
+                  : "已允许执行"
+                : isMerge
+                ? "未合并（项目文件保持原样）"
                 : isBaseline
-                ? "已初始化 Git 基线并继续执行"
-                : "已允许执行"
-              : isMerge
-              ? "未合并（项目文件保持原样）"
-              : isBaseline
-              ? "未初始化（目录保持未改动）"
-              : "已拒绝"}
-          </span>
+                ? "未初始化（目录保持未改动）"
+                : "已拒绝"}
+            </span>
+          </div>
+          {approval.decision_feedback && (
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 text-[11px] text-[var(--fg-secondary)]">
+              拒绝意见：{approval.decision_feedback}
+            </div>
+          )}
         </div>
       ) : (
-        <div className="flex flex-wrap items-center justify-between gap-2">
-          <div>
-            {showPatch && (
-              <Button variant="secondary" size="xs" onClick={onViewPatch}>
-                <FileDiff className="h-3.5 w-3.5 text-[var(--accent-neural)]" />
-                <span>查看改动 Diff</span>
+        <div className="space-y-2">
+          {showFeedback && (
+            <div className="flex items-center gap-2">
+              <input
+                type="text"
+                value={feedbackText}
+                onChange={(e) => setFeedbackText(e.target.value)}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && feedbackText.trim()) {
+                    e.preventDefault();
+                    void handleDecision(false, { feedback: feedbackText });
+                  }
+                }}
+                placeholder="说明拒绝原因或修改建议，按 Enter 提交..."
+                className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-neural)] focus:outline-none"
+                autoFocus
+              />
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={submitting || !feedbackText.trim()}
+                onClick={() => void handleDecision(false, { feedback: feedbackText })}
+              >
+                发送并拒绝
               </Button>
-            )}
-          </div>
-          <div className="flex items-center gap-2">
-            <Button
-              variant="secondary"
-              size="xs"
-              disabled={submitting}
-              onClick={() => void handleDecision(false)}
-            >
-              {isMerge ? "暂不合并" : isBaseline ? "暂不初始化" : "取消"}
-            </Button>
-            <Button
-              variant={isNeuralGate ? "primary" : "danger"}
-              size="xs"
-              disabled={submitting}
-              onClick={() => void handleDecision(true)}
-            >
-              {submitting
-                ? "正在提交…"
-                : isMerge
-                ? "批准合并"
-                : isBaseline
-                ? "确认初始化并继续"
-                : isPeer
-                ? "确认发送"
-                : "允许执行"}
-            </Button>
+            </div>
+          )}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-1.5">
+              {showPatch && (
+                <Button variant="secondary" size="xs" onClick={onViewPatch}>
+                  <FileDiff className="h-3.5 w-3.5 text-[var(--accent-neural)]" />
+                  <span>查看改动 Diff</span>
+                </Button>
+              )}
+              <Button
+                variant="ghost"
+                size="xs"
+                disabled={submitting}
+                onClick={() => setShowFeedback((v) => !v)}
+              >
+                <MessageSquareReply className="h-3.5 w-3.5" />
+                <span>{showFeedback ? "收起意见" : "带意见拒绝"}</span>
+              </Button>
+            </div>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="secondary"
+                size="xs"
+                disabled={submitting}
+                onClick={() => void handleDecision(false)}
+              >
+                {isMerge ? "暂不合并" : isBaseline ? "暂不初始化" : "取消"}
+              </Button>
+              {approval.allow_session_grant && !isNeuralGate && (
+                <Button
+                  variant="secondary"
+                  size="xs"
+                  disabled={submitting}
+                  onClick={() => void handleDecision(true, { grantScope: "session_rule" })}
+                >
+                  本会话允许同类
+                </Button>
+              )}
+              <Button
+                variant={isNeuralGate ? "primary" : "danger"}
+                size="xs"
+                disabled={submitting}
+                onClick={() => void handleDecision(true, { grantScope: "once" })}
+              >
+                {submitting
+                  ? "正在提交…"
+                  : isMerge
+                  ? "批准合并"
+                  : isBaseline
+                  ? "确认初始化并继续"
+                  : isPeer
+                  ? "确认发送"
+                  : "允许执行"}
+              </Button>
+            </div>
           </div>
         </div>
       )}
@@ -629,6 +674,7 @@ export function TurnItem({
   const setRightPanelTab = useNeuralStore((s) => s.setRightPanelTab);
   const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
   const resolveApproval = useNeuralStore((s) => s.resolveApproval);
+  const sendMessage = useNeuralStore((s) => s.sendMessage);
 
   const traceNodes = turn.trace?.top_nodes ?? [];
   const recalledHabits = traceNodes.filter(
@@ -671,12 +717,26 @@ export function TurnItem({
     <article className="space-y-3.5">
       {/* User Prompt */}
       {turn.userText && (
-        <div className="flex justify-end">
+        <div className="flex flex-col items-end gap-1.5">
           <div className="max-w-[84%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--fg-primary)]">
             <div className="whitespace-pre-wrap break-words">
               {turn.userText}
             </div>
           </div>
+          {turn.attachments && turn.attachments.length > 0 && (
+            <div className="flex max-w-[84%] flex-wrap justify-end gap-1.5">
+              {turn.attachments.map((att, idx) => (
+                <span
+                  key={`${att.attachment_id || att.rel_path}-${idx}`}
+                  title={att.rel_path}
+                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--fg-secondary)]"
+                >
+                  <Paperclip className="h-3 w-3 text-[var(--accent-neural)]" />
+                  <span className="max-w-[160px] truncate">{att.name}</span>
+                </span>
+              ))}
+            </div>
+          )}
         </div>
       )}
 
@@ -798,9 +858,33 @@ export function TurnItem({
             />
           ))}
 
+          {turn.metrics && (turn.metrics.total_tokens || turn.metrics.input_tokens || turn.metrics.elapsed_ms) ? (
+            <div className="flex flex-wrap items-center gap-2 font-mono text-[10px] text-[var(--fg-muted)]">
+              {turn.metrics.elapsed_ms ? (
+                <span>耗时 {(turn.metrics.elapsed_ms / 1000).toFixed(1)}s</span>
+              ) : null}
+              {(turn.metrics.total_tokens || turn.metrics.input_tokens) ? (
+                <span>
+                  {((turn.metrics.total_tokens ?? ((turn.metrics.input_tokens ?? 0) + (turn.metrics.output_tokens ?? 0))) / 1000).toFixed(1)}k tok
+                </span>
+              ) : null}
+            </div>
+          ) : null}
+
           {turn.error && (
-            <div className="rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--status-danger)]">
-              {turn.error}
+            <div className="flex items-center justify-between gap-2 rounded-xl border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--status-danger)]">
+              <span>{turn.error}</span>
+              {turn.userText && (
+                <Button
+                  type="button"
+                  variant="secondary"
+                  size="xs"
+                  onClick={() => void sendMessage(turn.userText!, turn.attachments)}
+                >
+                  <RotateCcw className="h-3 w-3" />
+                  <span>重试</span>
+                </Button>
+              )}
             </div>
           )}
         </div>

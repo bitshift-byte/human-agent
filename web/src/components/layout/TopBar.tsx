@@ -1,10 +1,12 @@
 import {
   Activity,
+  FolderGit2,
   Moon,
   PanelLeft,
   PanelRight,
   Search,
   Settings2,
+  Shield,
   Sun,
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
@@ -21,6 +23,7 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
   const tasksById = useNeuralStore((s) => s.tasksById);
   const heldApprovals = useNeuralStore((s) => s.heldApprovals);
   const deferredYellow = useNeuralStore((s) => s.deferredYellow);
+  const environment = useNeuralStore((s) => s.environment);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
 
   const setLeftSidebarOpen = useNeuralStore((s) => s.setLeftSidebarOpen);
@@ -88,8 +91,30 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
         ) : null}
       </div>
 
-      {/* Right: Quick Search + Deferred Notice + Theme + Runtime Details Toggle */}
+      {/* Right: Environment Status + Quick Search + Deferred Notice + Theme + Runtime Details Toggle */}
       <div className="flex shrink-0 items-center gap-1.5">
+        {environment?.workspace_name && (
+          <div
+            className="hidden xl:inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--fg-secondary)]"
+            title={`${environment.workspace_path}${environment.git_branch ? ` (${environment.git_branch})` : ""} · 隔离: ${environment.sandbox_mode}`}
+          >
+            <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--accent-neural)]" />
+            <span className="max-w-[120px] truncate">{environment.workspace_name}</span>
+            {environment.git_branch && (
+              <span className="text-[var(--fg-muted)]">
+                · {environment.git_branch}
+                {environment.git_dirty_count > 0 ? `*${environment.git_dirty_count}` : ""}
+              </span>
+            )}
+            {environment.sandbox_mode && (
+              <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--fg-muted)]">
+                <Shield className="h-2.5 w-2.5" />
+                {environment.sandbox_mode}
+              </span>
+            )}
+          </div>
+        )}
+
         {deferredYellow.length > 0 && (
           <button
             type="button"

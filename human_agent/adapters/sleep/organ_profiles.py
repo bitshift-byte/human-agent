@@ -7,8 +7,8 @@ from dataclasses import replace
 
 from human_agent.adapters.storage.sqlite import SQLiteOrganRecordStore
 from human_agent.contracts import (
-    CLI_ORGAN_LABELS, ORGAN_TASK_CUES, Neuron, NeuronType, OrganExecutionRecord, Synapse, SynapseStatus,
-    utc_now_iso,
+    CLI_ORGAN_LABELS, COMBO_ORGAN_LABELS, ORGAN_TASK_CUES, Neuron, NeuronType, OrganExecutionRecord, Synapse,
+    SynapseStatus, utc_now_iso,
 )
 
 
@@ -26,14 +26,13 @@ class OrganProfileDistiller:
         affected: dict[str, set[str]] = {}
         messages = []
         for record in batch:
-            if record.organ_id not in CLI_ORGAN_LABELS or store.graph.get_neuron(record.organ_id) is None:
-                continue
             tags = set(record.task_tags) & ORGAN_TASK_CUES.keys() or {"coding"}
-            outcome = record.succeeded
-            store.add_outcome(record.organ_id, "_all", outcome)
-            for tag in sorted(tags):
-                store.add_outcome(record.organ_id, tag, outcome)
-                affected.setdefault(record.organ_id, set()).add(tag)
+            if record.organ_id in CLI_ORGAN_LABELS and store.graph.get_neuron(record.organ_id) is not None:
+                outcome = record.succeeded
+                store.add_outcome(record.organ_id, "_all", outcome)
+                for tag in sorted(tags):
+                    store.add_outcome(record.organ_id, tag, outcome)
+                    affected.setdefault(record.organ_id, set()).add(tag)
             if record.combo_success is not None and len(set(record.combo_sequence)) >= 2:
                 combo_tags = sorted(set(record.combo_tags) & ORGAN_TASK_CUES.keys() or tags)
                 combo = self._combo(store, record.combo_sequence, record.combo_success, combo_tags)
@@ -81,7 +80,7 @@ class OrganProfileDistiller:
 
     @staticmethod
     def _combo(store: SQLiteOrganRecordStore, sequence: list[str], success: bool, tags: list[str]) -> str:
-        if any(organ not in CLI_ORGAN_LABELS or store.graph.get_neuron(organ) is None for organ in sequence):
+        if any(organ not in COMBO_ORGAN_LABELS or store.graph.get_neuron(organ) is None for organ in sequence):
             return ""
         fingerprint = hashlib.sha256("\0".join(sequence).encode()).hexdigest()[:16]
         combo_id = f"cli_combo_{fingerprint}"
@@ -90,7 +89,7 @@ class OrganProfileDistiller:
         node = store.graph.get_neuron(habit_id)
         if passed == 0 or (node and node.retired_at):
             return ""
-        labels = [CLI_ORGAN_LABELS[organ] for organ in sequence]
+        labels = [COMBO_ORGAN_LABELS[organ] for organ in sequence]
         prefix = "已验证的协作顺序" if streak >= 3 else "试用中的协作顺序"
         summary = f"{prefix} {' → '.join(labels)}。连续通过 {streak} 次。"
         cues = list(dict.fromkeys([*(node.trigger_cues if node else []),

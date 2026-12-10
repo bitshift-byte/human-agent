@@ -1,3 +1,4 @@
+import { useEffect, useState } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Command } from "cmdk";
 import {
@@ -14,6 +15,7 @@ import {
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { Badge } from "@/components/ui/primitives";
+import type { SessionSearchResult } from "@/types/neural";
 
 const TYPE_NAMES: Record<string, string> = {
   concept: "概念",
@@ -27,10 +29,38 @@ export function CommandPalette() {
   const setOpen = useNeuralStore((s) => s.setCommandPaletteOpen);
   const neurons = useNeuralStore((s) => s.neurons);
   const selectNeuron = useNeuralStore((s) => s.selectNeuron);
+  const selectSession = useNeuralStore((s) => s.selectSession);
+  const searchSessions = useNeuralStore((s) => s.searchSessions);
   const setActivePage = useNeuralStore((s) => s.setActivePage);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
   const runSleepCycle = useNeuralStore((s) => s.runSleepCycle);
+
+  const [query, setQuery] = useState("");
+  const [sessionHits, setSessionHits] = useState<SessionSearchResult[]>([]);
+
+  useEffect(() => {
+    if (!open) {
+      setQuery("");
+      setSessionHits([]);
+      return;
+    }
+    const q = query.trim();
+    if (!q) {
+      setSessionHits([]);
+      return;
+    }
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void searchSessions(q).then((hits) => {
+        if (!cancelled) setSessionHits(hits);
+      });
+    }, 150);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [open, query, searchSessions]);
 
   const runAndClose = (fn: () => void) => {
     fn();
@@ -51,7 +81,9 @@ export function CommandPalette() {
               <Search className="h-4 w-4 shrink-0 text-[var(--fg-muted)]" />
               <Command.Input
                 autoFocus
-                placeholder="搜索已记住的偏好、专员或快捷操作..."
+                value={query}
+                onValueChange={setQuery}
+                placeholder="搜索历史对话、已记住的偏好、专员或快捷操作..."
                 className="w-full bg-transparent text-sm text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none"
               />
             </div>
@@ -60,6 +92,37 @@ export function CommandPalette() {
               <Command.Empty className="py-8 text-center text-[var(--fg-muted)]">
                 没有找到匹配的内容
               </Command.Empty>
+
+              {sessionHits.length > 0 && (
+                <Command.Group
+                  heading={`历史对话 (${sessionHits.length})`}
+                  className="mb-1 border-b border-[var(--border-subtle)] pb-1.5 [&_[cmdk-group-heading]]:px-2 [&_[cmdk-group-heading]]:py-1.5 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:font-medium [&_[cmdk-group-heading]]:text-[var(--fg-muted)]"
+                >
+                  {sessionHits.map((hit) => (
+                    <Command.Item
+                      key={`session-${hit.session_id}`}
+                      value={`${query} ${hit.title} ${hit.snippet}`}
+                      onSelect={() => runAndClose(() => selectSession(hit.session_id))}
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                    >
+                      <div className="flex min-w-0 items-center gap-2">
+                        <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--accent-neural)]" />
+                        <div className="min-w-0">
+                          <div className="truncate font-medium">{hit.title}</div>
+                          {hit.snippet && (
+                            <div className="truncate text-[11px] text-[var(--fg-muted)]">
+                              {hit.snippet}
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                      <Badge tone="neutral" className="shrink-0">
+                        {hit.match_type === "title" ? "标题" : "消息"}
+                      </Badge>
+                    </Command.Item>
+                  ))}
+                </Command.Group>
+              )}
 
               <Command.Group
                 heading="快捷操作"

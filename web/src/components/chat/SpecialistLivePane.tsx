@@ -1,5 +1,4 @@
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { cjk } from "@streamdown/cjk";
 import {
   ArrowDown,
   ArrowUpRight,
@@ -11,14 +10,17 @@ import {
   CircleCheck,
   ClipboardList,
   Clock3,
+  Code2,
   Copy,
   Cpu,
+  Eye,
   LoaderCircle,
   Pin,
   ShieldAlert,
+  Square,
 } from "lucide-react";
-import { Streamdown, type Components } from "streamdown";
 import { ArtifactGallery } from "@/components/chat/ArtifactGallery";
+import { MarkdownView } from "@/components/ui/MarkdownView";
 import { Badge, Button } from "@/components/ui/primitives";
 import { cn, formatShortTime } from "@/lib/utils";
 import { useNeuralStore } from "@/store/useNeuralStore";
@@ -29,11 +31,6 @@ const NO_FEED: TaskFeedItem[] = [];
 const NO_ARTIFACTS: string[] = [];
 const TASK_OVERVIEW = "";
 const SELECT_STYLE = "min-h-8 w-full min-w-0 appearance-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-7 text-xs text-[var(--fg-primary)] outline-offset-2 focus-visible:outline-[var(--accent-neural)]";
-const OUTPUT_PLUGINS = { cjk };
-const OUTPUT_CONTROLS = { code: false, table: true };
-const OUTPUT_COMPONENTS: Components = {
-  img: ({ alt }) => alt ? <span>{alt}</span> : null,
-};
 
 const STATUS: Record<string, { label: string; tone: "neutral" | "neural" | "ok" | "warn" | "danger" }> = {
   pending: { label: "待执行", tone: "neutral" },
@@ -206,6 +203,7 @@ function Timeline({ entries, structured }: { entries: TimelineEntry[]; structure
 
 function TaskOutput({ label, text, streaming = false }: { label: string; text: string; streaming?: boolean }) {
   const [copyState, setCopyState] = useState<"idle" | "copied" | "error">("idle");
+  const [viewMode, setViewMode] = useState<"rendered" | "source">("rendered");
   const copyLabel = copyState === "copied" ? "已复制" : copyState === "error" ? "复制失败" : "复制";
   useEffect(() => {
     if (copyState === "idle") return;
@@ -226,22 +224,57 @@ function TaskOutput({ label, text, streaming = false }: { label: string; text: s
     <section aria-label={label} className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
       <div className="flex min-w-0 items-center justify-between gap-1 border-b border-[var(--border-subtle)] px-2.5 py-1">
         <h3 className="pl-0.5 text-xs font-semibold text-[var(--fg-primary)]">{label}</h3>
-        <Button type="button" variant="ghost" size="xs" onClick={() => void copyText()} aria-label={`${copyLabel}${copyState === "idle" ? label : ""}`}>
-          {copyState === "copied" ? <Check className="size-3.5 text-[var(--status-ok)]" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
-          <span role="status">{copyLabel}</span>
-        </Button>
+        <div className="flex items-center gap-1">
+          <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+            <button
+              type="button"
+              onClick={() => setViewMode("rendered")}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition",
+                viewMode === "rendered"
+                  ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] shadow-2xs"
+                  : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+              )}
+              title="排版视图"
+            >
+              <Eye className="size-3" aria-hidden="true" />
+              <span>阅读</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => setViewMode("source")}
+              className={cn(
+                "inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition",
+                viewMode === "source"
+                  ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] shadow-2xs"
+                  : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+              )}
+              title="原始 Markdown"
+            >
+              <Code2 className="size-3" aria-hidden="true" />
+              <span>源码</span>
+            </button>
+          </div>
+          <Button type="button" variant="ghost" size="xs" onClick={() => void copyText()} aria-label={`${copyLabel}${copyState === "idle" ? label : ""}`}>
+            {copyState === "copied" ? <Check className="size-3.5 text-[var(--status-ok)]" aria-hidden="true" /> : <Copy className="size-3.5" aria-hidden="true" />}
+            <span role="status">{copyLabel}</span>
+          </Button>
+        </div>
       </div>
-      <Streamdown
-        className="prose-container min-w-0 px-3 py-2.5 text-xs leading-relaxed text-[var(--fg-primary)] [overflow-wrap:anywhere] [&_h1]:text-lg [&_h2]:text-base [&_h3]:text-sm motion-reduce:[&_*]:animate-none"
-        mode={streaming ? "streaming" : "static"}
-        isAnimating={streaming}
-        caret={streaming ? "block" : undefined}
-        plugins={OUTPUT_PLUGINS}
-        controls={OUTPUT_CONTROLS}
-        components={OUTPUT_COMPONENTS}
-      >
-        {text}
-      </Streamdown>
+      {viewMode === "source" ? (
+        <pre className="overflow-x-auto px-3 py-2.5 font-mono text-[11.5px] leading-relaxed text-[var(--fg-primary)] whitespace-pre-wrap break-words">
+          {text}
+        </pre>
+      ) : (
+        <div className="px-3.5 py-3">
+          <MarkdownView
+            text={text}
+            variant="compact"
+            streaming={streaming}
+            allowImages={false}
+          />
+        </div>
+      )}
     </section>
   );
 }
@@ -256,6 +289,8 @@ function TaskLiveView({
   const openArtifactIndex = useNeuralStore((s) => s.focusedArtifactIndex);
   const focusedTaskId = useNeuralStore((s) => s.focusedTaskId);
   const clearFocusedArtifact = useNeuralStore((s) => s.clearFocusedArtifact);
+  const cancelTask = useNeuralStore((s) => s.cancelTask);
+  const [cancelling, setCancelling] = useState(false);
   const [pinnedStep, setPinnedStep] = useState<string | null>(null);
   const [pausedStep, setPausedStep] = useState<string | null>(null);
   const [hasNewOutput, setHasNewOutput] = useState(false);
@@ -361,6 +396,28 @@ function TaskLiveView({
           <div className="flex shrink-0 items-center gap-1.5">
             <Badge tone={status.tone} className="text-[var(--fg-primary)]" role="status">{status.label}</Badge>
             {task.status === "running" && Number.isFinite(started) && <ElapsedTime key={started} started={started} />}
+            {(task.status === "running" || task.status === "held") && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={cancelling}
+                onClick={async () => {
+                  setCancelling(true);
+                  try {
+                    await cancelTask(task.task_id);
+                  } finally {
+                    setCancelling(false);
+                  }
+                }}
+                aria-label="停止任务"
+                title="停止当前后台任务"
+                className="text-[var(--status-danger)] hover:bg-[var(--status-danger-soft)]"
+              >
+                <Square className="size-3 fill-current" aria-hidden="true" />
+                <span>{cancelling ? "停止中" : "停止"}</span>
+              </Button>
+            )}
           </div>
         </div>
 
