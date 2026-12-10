@@ -220,7 +220,6 @@ function RuntimeSettingsForm({
               <option value="lan">局域网发现</option>
               <option value="disabled">关闭协作</option>
               <option value="relay">房间中继</option>
-              {initial.peer_mode === "redis" && <option value="redis">Redis 兼容</option>}
             </select>
           </label>
           {draft.peer_mode === "relay" && (

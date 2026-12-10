@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import tempfile
 import time
 import unittest
@@ -23,6 +24,30 @@ class SettingsModesTest(unittest.TestCase):
         self.assertNotEqual(local.room_hash, relay.room_hash)
         with self.assertRaises(ValueError):
             PeerSpaceSettings(mode="relay", relay_url="ws://192.0.2.10", room_code="123456")
+
+    def test_environment_is_opt_in_and_rejects_removed_or_invalid_settings(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertIsNone(PeerSpaceSettings.from_env())
+        with patch.dict(os.environ, {
+            "HUMAN_AGENT_SPACE_MODE": "lan",
+            "HUMAN_AGENT_INSTANCE_NAME": "罗小宁",
+            "HUMAN_AGENT_INSTANCE_TITLE": "审阅专员",
+            "HUMAN_AGENT_INSTANCE_CAPABILITIES": " legal, research, legal ",
+        }, clear=True):
+            settings = PeerSpaceSettings.from_env()
+        self.assertIsNotNone(settings)
+        assert settings is not None
+        self.assertEqual(settings.mode, "lan")
+        self.assertEqual(settings.space_name, "office")
+        self.assertEqual(settings.instance_name, "罗小宁")
+        self.assertEqual(settings.instance_title, "审阅专员")
+        self.assertEqual(settings.instance_capabilities, ("legal", "research"))
+        with self.assertRaises(ValueError):
+            PeerSpaceSettings(mode="redis")  # type: ignore[arg-type]
+        with self.assertRaises(ValueError):
+            PeerSpaceSettings(space_name="other:room")
+        with self.assertRaises(ValueError):
+            PeerSpaceSettings(instance_capabilities=("unknown",))
 
 
 class PeerStatusTest(unittest.TestCase):

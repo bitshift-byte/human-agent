@@ -1,4 +1,4 @@
-"""Select a collaboration transport without importing optional server dependencies."""
+"""Select a collaboration transport for LAN discovery or blind relay links."""
 
 from __future__ import annotations
 
@@ -10,23 +10,13 @@ from pathlib import Path
 
 from human_agent.ports import PeerTransport
 
+from .mesh_transport import MeshPeerTransport
 from .settings import PeerSpaceSettings
 
 
 def build_peer_transport(
     settings: PeerSpaceSettings, workspace: Path, *, state_root: Path | None = None,
 ) -> PeerTransport:
-    if settings.mode == "redis":
-        try:
-            from .redis_transport import RedisPeerSpace
-        except ModuleNotFoundError as exc:
-            if exc.name != "redis":
-                raise
-            raise ValueError("Redis 协作需要安装 human-agent 的 redis 可选依赖。") from exc
-        return RedisPeerSpace(settings)
-
-    from .mesh_transport import MeshPeerTransport
-
     workspace = workspace.resolve()
     if state_root is None:
         if sys.platform == "darwin":

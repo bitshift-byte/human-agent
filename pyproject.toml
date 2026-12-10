@@ -21,5 +21,4 @@ dependencies = [
 
 [project.optional-dependencies]
 desktop = ["keyring>=25,<27", "tzdata>=2025.2; platform_system == 'Windows'"]
-redis = ["redis>=5.2,<8"]
 microvm = ["pydantic-monty>=0.0.23,<0.0.24"]

@@ -10,7 +10,6 @@ from collections.abc import Callable, Collection
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, urlsplit
 
 from human_agent.adapters.peer_space import PeerSpaceSettings, build_peer_transport
 from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
@@ -34,12 +33,7 @@ def _receipt_id(requester_id: str, request_id: str) -> str:
 
 
 def _room_key(settings: PeerSpaceSettings) -> str:
-    if settings.mode != "redis":
-        return f"mesh:{settings.room_hash}"
-    url = urlsplit(settings.url)
-    endpoint = url.path if url.scheme == "unix" else (url.hostname, url.port or 6379)
-    database = parse_qs(url.query).get("db", [url.path.lstrip("/") if url.scheme != "unix" else ""])[0] or "0"
-    return repr((endpoint, database, settings.space_name))
+    return f"mesh:{settings.room_hash}"
 
 
 class _RemoteOrgan:
@@ -70,7 +64,6 @@ class WorkspacePeerService:
             settings, workspace, state_root=runtime_dir / "peer-spaces" if runtime_dir else None,
         )
         self._instance_id = str(self._transport.status()["instance_id"])
-        self._mode = settings.mode
         self._directory = PeerDirectory(graph, room_key=_room_key(settings))
         self._bus = bus
         self._on_progress = on_progress
@@ -138,8 +131,6 @@ class WorkspacePeerService:
         }
 
     async def archive(self) -> bool:
-        if self._mode == "redis" and not await self._transport.wait_until_connected(4):
-            return False
         archived = await asyncio.to_thread(
             self._directory.archive, self._transport.known_peers(), self._transport.observations(),
         )

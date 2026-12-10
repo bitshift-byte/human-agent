@@ -97,34 +97,32 @@ docker pull python:3.13-slim
 
 ## 4. 跨实例协作与夜间复盘
 
-同一共享空间里的 Human Agent 通过 Redis 7+ 发现在线同伴。显示名和头衔可公开，也可以通过两次独立的已验证工作识别未公开的专长。请同伴协助时，任务卡展示目标实例和待发送工单，批准后再发送。接收方可读取自己配置的共享资料，回传分析或补充材料请求。
+同一共享空间里的 Human Agent 通过局域网 mDNS 自动发现或加密 WebSocket 中继认识在线同伴。显示名和头衔可公开，也可以通过两次独立的已验证工作识别未公开的专长。请同伴协助时，任务卡展示目标实例和待发送工单，批准后再发送。接收方可读取自己配置的共享资料，回传分析或补充材料请求。
 
-以下命令在本机启动一个演示空间。可以复用已有 Redis，并为两个工作区提供各自的 GLM 配置。
+以下命令在本机启动两个独立的局域网演示工作区（可为两个工作区提供各自的模型配置）：
 
 ```bash
-docker run --rm -d --name human-agent-space -p 127.0.0.1:6379:6379 redis:7-alpine
 mkdir -p /tmp/human-agent-demo/alpha /tmp/human-agent-demo/beta
-export HUMAN_AGENT_SPACE_URL=redis://127.0.0.1:6379/0
+export HUMAN_AGENT_SPACE_MODE=lan
 export HUMAN_AGENT_SPACE_NAME=office
 ```
 
-在两个终端使用同一组空间变量，分别运行以下命令。每个实例使用独立的工作区和数据库。
+在两个终端使用同一组空间变量，分别运行以下命令。每个实例使用独立的工作区、数据库与持久身份密钥：
 
 ```bash
-HUMAN_AGENT_INSTANCE_ID=alpha HUMAN_AGENT_INSTANCE_NAME=甲 \
+HUMAN_AGENT_SPACE_IDENTITY_PATH=/tmp/human-agent-demo/alpha.key HUMAN_AGENT_INSTANCE_NAME=甲 \
   .venv/bin/python run.py --workspace /tmp/human-agent-demo/alpha --port 8766
-HUMAN_AGENT_INSTANCE_ID=beta HUMAN_AGENT_INSTANCE_NAME=乙 HUMAN_AGENT_INSTANCE_TITLE=资料助理 \
-  HUMAN_AGENT_INSTANCE_CAPABILITIES=research,report \
+HUMAN_AGENT_SPACE_IDENTITY_PATH=/tmp/human-agent-demo/beta.key HUMAN_AGENT_INSTANCE_NAME=乙 \
+  HUMAN_AGENT_INSTANCE_TITLE=资料助理 HUMAN_AGENT_INSTANCE_CAPABILITIES=research,report \
   .venv/bin/python run.py --workspace /tmp/human-agent-demo/beta --port 8767
 ```
 
 | 配置 | 作用 |
 | --- | --- |
-| `HUMAN_AGENT_SPACE_MODE` | `disabled`、`lan`、`relay` 或 `redis`。桌面版默认使用局域网发现，源码模式默认单实例 |
-| `HUMAN_AGENT_SPACE_URL` | Redis 可选部署的共享连接。设定后兼容原 Redis 模式，先安装项目的 `redis` 可选依赖 |
+| `HUMAN_AGENT_SPACE_MODE` | `disabled`、`lan` 或 `relay`。桌面版默认使用局域网发现，源码模式默认单实例 |
 | `HUMAN_AGENT_SPACE_RELAY_URL`、`HUMAN_AGENT_SPACE_ROOM_CODE` | 跨网中继地址和房间码。远端地址使用 `wss://` |
 | `HUMAN_AGENT_SPACE_NAME` | 同一传输内的房间，默认 `office` |
-| `HUMAN_AGENT_INSTANCE_ID` | Redis 实例 ID。局域网和中继从持久公钥生成稳定 ID |
+| `HUMAN_AGENT_SPACE_IDENTITY_PATH` | 可选的身份密钥文件路径；默认按工作区保存在独立应用数据目录并从公钥生成稳定实例 ID |
 | `HUMAN_AGENT_INSTANCE_NAME`、`HUMAN_AGENT_INSTANCE_TITLE` | 可公开的显示名和头衔 |
 | `HUMAN_AGENT_INSTANCE_CAPABILITIES` | 可公开的专长，逗号分隔。支持 `engineering`、`testing`、`research`、`report`、`data_analysis` 和 `legal` |
 | `HUMAN_AGENT_PEER_SHARE_DIR` | 供同伴只读查阅的目录。默认在该工作区下创建 `data/peer_share` |
@@ -134,9 +132,9 @@ HUMAN_AGENT_INSTANCE_ID=beta HUMAN_AGENT_INSTANCE_NAME=乙 HUMAN_AGENT_INSTANCE_
 
 有两台局域网工作台时可用 `HUMAN_AGENT_SPACE_MODE=lan` 自动发现同伴。自托管测试中继可运行 `.venv/bin/python scripts/peer_relay_server.py --host 127.0.0.1 --port 8764`，远程通过 TLS 或反向代理提供 WSS。 [协作架构与回执](.agents/notes/implemented/architecture/2026-12-07-desktop-peer-transports.md)
 
-夜间复盘和同伴归档各有 SQLite 执行回执。计划时间起六小时内可补跑，忙碌或可恢复错误会推迟。值守进程需要在当天启动。Redis 离线时，本地复盘仍按计划运行，同伴归档独立重试。`GET /api/state` 的 `status.peer_space` 和 `status.nightly_sleep` 可查在线同伴、下次触发时间和最后一次回执。
+夜间复盘和同伴归档各有 SQLite 执行回执。计划时间起六小时内可补跑，忙碌或可恢复错误会推迟。值守进程需要在当天启动。协作网络离线时，本地复盘仍按计划运行，本地队列已有记录也可独立归档。`GET /api/state` 的 `status.peer_space` 和 `status.nightly_sleep` 可查在线同伴、下次触发时间和最后一次回执。
 
-共享空间的公开事件只有实例 ID、专长类别和工作编号。资料、审批正文和咨询结果通过定向工单处理。命令行可用 `/approve 任务号` 或 `/reject 任务号` 处理其待审批工单。已开始的工单中断后会产生中断回执，以免自动重放结果不确定的工作。
+共享空间的公开事件只有实例 ID、专长类别和工作编号。资料、审批正文和咨询结果通过端到端加密的定向工单处理。命令行可用 `/approve 任务号` 或 `/reject 任务号` 处理其待审批工单。已开始的工单中断后会产生中断回执，以免自动重放结果不确定的工作。
 
 ## 5. 运行架构防耦合门禁与全链路测试
 
@@ -145,4 +143,3 @@ env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v
 ```
 
 要同时验证真实容器的退出码、资源限制和超时清理，添加 `HUMAN_AGENT_TEST_DOCKER=1`。
-要同时验证真实 Redis，设置 `HUMAN_AGENT_TEST_REDIS_URL` 指向可丢弃的 Redis 7 实例。

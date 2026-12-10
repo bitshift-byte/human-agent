@@ -15,7 +15,7 @@ Status: implemented
 ### 入口与边界
 
 - `WorkspacePeerService` 依赖 `ports.PeerTransport`，保持现有总管协作端口、`ask_peer` 审批和 `PeerDirectory`。工作台侧栏从 `GET /api/peers` 读取在线名片。名片的发现和能力排行由各自既有渠道提供，缺少能力标签的在线同伴仍显示。
-- `HUMAN_AGENT_SPACE_MODE=disabled|lan|relay|redis` 切换传输。桌面模式无 Redis 配置时启用 `lan`，开发启动默认单实例。旧 `HUMAN_AGENT_SPACE_URL` 仍会选择 Redis。Redis Streams 逻辑继续使用原房间键，安装 `redis` 可选依赖后可回退到原传输。
+- `HUMAN_AGENT_SPACE_MODE=disabled|lan|relay` 切换传输。桌面模式默认启用 `lan`，源码开发启动默认单实例（`disabled`）。原 Redis Streams 传输、`HUMAN_AGENT_SPACE_URL`、`HUMAN_AGENT_INSTANCE_ID` 与 `redis` 可选依赖已移除。
 - `lan` 会通过 mDNS 注册 `_human-agent._tcp.local.`。局域网接口广播受控实例标识、公开显示名、专长和指纹。当前发现范围为同子网 IPv4。直连 WebSocket 验证目标和签名，网卡状态变化时重新发现并注册。 [python-zeroconf 接口](https://python-zeroconf.readthedocs.io/en/latest/api.html)
 - `relay` 使用 `HUMAN_AGENT_SPACE_RELAY_URL` 和 `HUMAN_AGENT_SPACE_ROOM_CODE`。远程客户端要求 WSS，回环测试可用 WS。中继转发密文、受控公共事件和在线名片。可在本机运行 `.venv/bin/python scripts/peer_relay_server.py --host 127.0.0.1 --port 8764`。直接提供公网 WSS 时传入 PEM 证书的 `--cert` 和私钥的 `--key`，或在回环端口前配置 TLS 反向代理。中继不保留聊天或离线队列。现阶段提供 Human Agent 协议，外部 A2A 工单互操作保留在设计范围。 [WebSocket 服务端接口](https://websockets.readthedocs.io/en/stable/reference/asyncio/server.html)
 - Ed25519 签名把名片和事件绑定到首次启动生成的身份。定向工单、结果和确认回执使用 X25519、HKDF 和 ChaCha20-Poly1305 加密。公开脉冲正文仅有经过白名单校验的能力类别和工作编号。房间码承担发现和路由，签名验证的是实例密钥。只有现有审批授权的发送端工单才进入投递队列。收件端仍使用单独的只读共享目录。 [X25519 文档](https://cryptography.io/en/latest/hazmat/primitives/asymmetric/x25519/)
@@ -23,7 +23,7 @@ Status: implemented
 ### 回执与旧库
 
 - 局域网与中继共享本地 SQLite 队列。发送端重试到收到对应回执或工单过期。接收端按发送实例和工单号去重，服务中断后把已开始的工单标为结果未知，待执行的工单可恢复。慢连接按上次发送时间重新排队。公开观察独立补发，重连时最多传最近 32 条本地脉冲。
-- 新模式按工作区和房间隔离本地队列，在应用数据目录持久化身份与回执。旧 Redis 发现和批准记录按原逻辑兼容。夜间人脉仍由 APScheduler 调度，归档结果和执行回执写入原 `brain.db`。本地队列有持久的数据时，新传输离线仍可归档已发现的记录。
+- 协作队列按工作区和房间隔离，在应用数据目录持久化身份与回执。原 `brain.db` 中已归档的历史同伴节点与突触继续保留。夜间人脉仍由 APScheduler 调度，归档结果和执行回执写入原 `brain.db`。本地队列有持久的数据时，传输离线仍可归档已发现的记录。
 
 ## Alternatives considered
 

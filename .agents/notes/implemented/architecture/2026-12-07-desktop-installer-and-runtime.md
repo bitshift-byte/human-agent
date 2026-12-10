@@ -23,7 +23,7 @@ Status: implemented
 
 ### 旧库与回退
 
-源码模式沿用 `run.py`、`.env` 和原工作区数据路径。桌面首次运行在 AppData 建库，也可以用退出或 SQLite 备份后的旧 `brain.db` 初始化 AppData。现有 SQLite 迁移保留历史数据，工作区设置仍通过向导完成。安装包包含本地协作和隔离后端，源码部署可以独立选择已有 Redis、Docker 适配器。
+源码模式沿用 `run.py`、`.env` 和原工作区数据路径。桌面首次运行在 AppData 建库，也可以用退出或 SQLite 备份后的旧 `brain.db` 初始化 AppData。现有 SQLite 迁移保留历史数据，工作区设置仍通过向导完成。安装包包含本地协作和隔离后端，源码部署可按需选择 Docker 隔离适配器。
 
 ## Alternatives considered
 
