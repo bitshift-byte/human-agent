@@ -37,7 +37,7 @@ class CliHandsOrgan:
             verification_message=out.verification_message,
             baseline_approved=out.baseline_approved,
             structured_findings=out.structured_findings, spinal_violation=out.spinal_violation,
-            approval_denied=out.approval_denied,
+            approval_denied=out.approval_denied, deliverable_text=out.deliverable_text,
         )
 
 

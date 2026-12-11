@@ -74,4 +74,5 @@ class CodeHandsOrgan:
             verification_exit_code=out.verification_exit_code,
             verification_message=out.verification_message,
             baseline_approved=out.baseline_approved,
+            deliverable_text=out.deliverable_text,
         )

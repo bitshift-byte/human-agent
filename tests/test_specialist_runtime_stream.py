@@ -88,3 +88,97 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
                         )
                     self.assertEqual(output.success, bool(expected))
                     self.assertEqual([entry["text"] for _, _, entry in stream if entry["kind"] == "message"], expected)
+
+    async def test_collab_note_acknowledgement_preserves_prior_substantive_table(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            board = workspace / "board.md"
+            note = workspace / "note.txt"
+            board.write_text("# board\n", encoding="utf-8")
+            note.write_text("", encoding="utf-8")
+            table_report = (
+                "统计完成（只读，未修改任何文件）。以下是当前工作区的结构统计：\n\n"
+                "| 目录 | 文件数 | 说明 |\n| --- | --- | --- |\n"
+                "| `human_agent/` | 179 | 核心 Python 包 |\n"
+                "| `tests/` | 48 | 测试套件 |\n"
+                "| `web/` | 46 | React 前端 |\n"
+                "| **合计** | **325** | 工作区总计 |"
+            )
+            stream = []
+            runtime = LangGraphSubAgentRuntime(workspace, api_key="fixture", on_stream=lambda *event: stream.append(event))
+            model = ScriptedModel(responses=[
+                AIMessage(table_report, tool_calls=[
+                    {"id": "note_1", "name": "post_collab_note", "args": {"note": "工作区共 325 个文件"}},
+                ]),
+                AIMessage("", tool_calls=[{"id": "check_board", "name": "read_collab_board", "args": {}}]),
+                AIMessage("统计结果已发布到协作看板，供 summarize 步骤引用。任务完成，全程只读，未修改任何文件。"),
+            ])
+            with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model):
+                output = await runtime.run_task(
+                    task_id="survey_structure_task", organ_id="organ_code_hands", system_skill_md="",
+                    instruction="统计工作区目录", board_path=str(board), notes_path=str(note),
+                )
+            self.assertTrue(output.success)
+            self.assertEqual(note.read_text(encoding="utf-8"), "工作区共 325 个文件\n")
+            self.assertIn("| `human_agent/` | 179 | 核心 Python 包 |", output.deliverable_text)
+            self.assertIn("| `human_agent/` | 179 | 核心 Python 包 |", output.one_line_summary)
+            self.assertEqual(
+                [entry["text"] for _, _, entry in stream if entry["kind"] == "message"],
+                [table_report],
+            )
+
+    async def test_a_corrected_short_conclusion_survives_an_earlier_draft(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            (workspace / "counts.txt").write_text("复核结果：173 个文件。", encoding="utf-8")
+            board = workspace / "board.md"
+            board.write_text("# board\n", encoding="utf-8")
+            note = workspace / "note.txt"
+            draft = "# 初步统计\n\n| 范围 | 文件数 |\n| --- | --- |\n| 核心目录 | 179 |\n\n" + "尚待核实。" * 70
+            for case, tool_call, final, note_exists in (
+                ("read", {"name": "read_file_slice", "args": {"rel_path": "counts.txt"}},
+                 "最终核对为 173 个文件，初稿统计有误。", True),
+                ("posted", {"name": "post_collab_note", "args": {"note": "初步报告待核实"}},
+                 "最终计数修正为 173，统计口径见上文。", True),
+                ("failed", {"name": "post_collab_note", "args": {"note": "初步报告待核实"}},
+                 "报告见上文。", False),
+            ):
+                with self.subTest(case=case):
+                    if note_exists:
+                        note.write_text("", encoding="utf-8")
+                    else:
+                        note.unlink()
+                    stream = []
+                    runtime = LangGraphSubAgentRuntime(workspace, api_key="fixture", on_stream=lambda *event: stream.append(event))
+                    model = ScriptedModel(responses=[
+                        AIMessage("", tool_calls=[{"id": "read_source", "name": "read_file_slice", "args": {"rel_path": "counts.txt"}}]),
+                        AIMessage(draft, tool_calls=[{"id": "check", **tool_call}]),
+                        AIMessage(final),
+                    ])
+                    with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model):
+                        output = await runtime.run_task(
+                            task_id=f"corrected_{case}", organ_id="fixture", system_skill_md="",
+                            instruction="核对文件数", board_path=str(board), notes_path=str(note),
+                        )
+                    self.assertTrue(output.success)
+                    self.assertEqual(output.deliverable_text, final)
+                    self.assertEqual([entry["text"] for _, _, entry in stream if entry["kind"] == "message"], [final])
+
+    async def test_short_report_is_kept_after_confirmed_handoff(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            note = workspace / "note.txt"
+            note.touch()
+            report = "工作区有 42 个文件，其中 13 个是测试文件。"
+            model = ScriptedModel(responses=[
+                AIMessage(report, tool_calls=[{"id": "post", "name": "post_collab_note", "args": {"note": report}}]),
+                AIMessage("The full report is above."),
+            ])
+            runtime = LangGraphSubAgentRuntime(workspace, api_key="fixture")
+            with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model):
+                output = await runtime.run_task(
+                    task_id="short_report", organ_id="fixture", system_skill_md="",
+                    instruction="报告文件统计", notes_path=str(note),
+                )
+            self.assertTrue(output.success)
+            self.assertEqual(output.deliverable_text, report)

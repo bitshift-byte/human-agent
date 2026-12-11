@@ -54,13 +54,13 @@ from human_agent.core.dynamic_organs import (
     WRITE_RESULTS, DynamicOrganManager, OrganPlasticityEngine, explicit_specialist_creation,
     has_specialist_gap,
 )
-from human_agent.core.memory import HippocampalMemoryEngine
+from human_agent.core.memory import HippocampalMemoryEngine, strip_synced_section
 from human_agent.core.orchestration import CerebellumOrchestrator, PlanOrgan
 from human_agent.core.plasticity import SynapticPlasticity, execution_record
 from human_agent.core.spinal_guard import SpinalGuard
 from human_agent.ports import (
-    ConversationStore, GraphStore, LLMClient, OrganPlugin, OrganRecordStore, OrganResultReviewer,
-    PeerCollaboration, TopicRouter,
+    ConversationStore, GraphStore, LLMClient, MemoryMarkdownPort, OrganPlugin, OrganRecordStore,
+    OrganResultReviewer, PeerCollaboration, TopicRouter,
 )
 
 from .approval_helpers import (
@@ -72,7 +72,9 @@ from .approval_helpers import (
     mark_task_cancelled,
 )
 from .desktop_builder import DesktopBuilder
-from .organ_review import allowed_review_actions, approval_rejected, build_report, continuation_ticket
+from .organ_review import (
+    allowed_review_actions, approval_rejected, build_report, continuation_ticket, ensure_valuable_delivery,
+)
 from .recall_helpers import (
     AFTER_LOOKUP_ACTION,
     EXPLICIT_LOOKUP,
@@ -132,6 +134,7 @@ class SupervisorBrain:
         self._project_key = project_key or "default"
         self._session_seq: dict[str, int] = {}
         self._latest_memory_meta: dict[str, tuple[str, str]] = {}
+        self._memory_markdown: MemoryMarkdownPort | None = None
         self._default_context = _ConversationContext(desktop_builder or DesktopBuilder())
         self._contexts: dict[str, _ConversationContext] = {}
 
@@ -250,6 +253,19 @@ class SupervisorBrain:
     def set_peer_collaboration(self, peers: PeerCollaboration) -> None:
         self._peers = peers
 
+    def set_memory_markdown(self, memory_markdown: MemoryMarkdownPort) -> None:
+        self._memory_markdown = memory_markdown
+
+    def _read_pinned_user_profile(self) -> str:
+        if self._memory_markdown is None:
+            return ""
+        try:
+            doc = self._memory_markdown.read_document("user")
+            stripped = strip_synced_section(doc.content)
+            return stripped[:1800].strip()
+        except Exception:
+            return ""
+
     def set_orchestration(self, orchestrator: CerebellumOrchestrator) -> None:
         self._plan_organ = PlanOrgan(orchestrator)
 
@@ -268,7 +284,7 @@ class SupervisorBrain:
             result.spinal_violation |= ticket.task_id in self._spinal_violations
             item = self._active_tasks.get(ticket.plan_id) if ticket.plan_id else None
             if item is not None and ticket.step_id and (not result.success or ticket.step_id not in item.step_outputs):
-                item.step_outputs[ticket.step_id] = result.one_line_summary
+                item.step_outputs[ticket.step_id] = result.deliverable_text or result.one_line_summary
             return result
         finally:
             self._plan_children.pop(ticket.task_id, None)
@@ -1405,8 +1421,10 @@ class SupervisorBrain:
                 logger.exception("Could not persist organ execution receipt: %s", ticket.task_id)
         self._rejected_actions = {key for key in self._rejected_actions if key[0] != ticket.task_id}
         task.status, task.one_line_status = "running", "正在复核结果"
-        if not result.success or not task.final_text:
-            task.final_text = result.one_line_summary
+        if not result.success or result.spinal_violation or result.verification_passed is False or approval_rejected(result):
+            task.final_text = result.command_summary or result.one_line_summary
+        elif not task.final_text:
+            task.final_text = result.deliverable_text or result.one_line_summary
         for feed_item in task.feed:
             if feed_item.get("status") == "running":
                 feed_item["status"] = "error"
@@ -1449,7 +1467,10 @@ class SupervisorBrain:
     ) -> None:
         try:
             actions, reason = allowed_review_actions(ticket, result)
-            packet = build_report(ticket, result, task.organ_name, reason)
+            packet = build_report(
+                ticket, result, task.organ_name, reason,
+                user_style_hint=self._read_pinned_user_profile()[:400],
+            )
             if (BrainReviewAction.HANDOFF_OTHER_ORGAN in actions and self.dynamic_organs
                     and self.dynamic_organs.auto_spawn != "off"):
                 candidates = {
@@ -1659,18 +1680,18 @@ class SupervisorBrain:
                 context.pending_cli_topics.pop(next(iter(context.pending_cli_topics)))
         elif not ask:
             self._cleanup_review_checkout(result)
-        message = decision.user_reply.strip()[:3200]
+        message = decision.user_reply.strip()[:4000]
         if approval_rejected(result):
             message = "这项操作未获批准，已停止自动续做。"
             if result.success:
                 message += packet.one_line_summary
         elif not message:
-            message = result.command_summary or result.one_line_summary or (
+            message = packet.deliverable_text or result.command_summary or result.one_line_summary or (
                 "请提供完成任务所需的材料。" if ask else "任务未取得可交付结果。"
             )
         if not approval_rejected(result) and not ask:
             facts: list[str] = []
-            if packet.stop_reason:
+            if packet.stop_reason and (not result.success or not packet.deliverable_text):
                 facts.append(packet.stop_reason)
             if result.verification_passed is False:
                 facts.append("验收未通过")
@@ -1685,6 +1706,8 @@ class SupervisorBrain:
                 message = "。".join([*facts, *([summary] if summary and not any(summary.startswith(fact) for fact in facts) else [])])
                 if not message.endswith(("。", "！", "？", ".", "!", "?")):
                     message += "。"
+            elif result.success and packet.deliverable_text:
+                message = ensure_valuable_delivery(message, packet)[:4000]
         self._schedule_memory_ingest(
             session_id=ticket.session_id,
             topic_id=ticket.topic_id,

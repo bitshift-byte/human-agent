@@ -43,10 +43,11 @@ class SearchEyesOrgan:
                 for packet in ticket.handoff_packets[:12]
             )
             instruction += f"\n\n协作步骤回执（供检查当前工作树时参考）\n{notes}"
-        collab = (
-            {"board_path": ticket.collab_board_path, "notes_path": ticket.notes_path}
-            if ticket.collab_board_path and ticket.notes_path else {}
-        )
+        collab: dict[str, str] = {}
+        if ticket.collab_board_path:
+            collab["board_path"] = ticket.collab_board_path
+        if ticket.notes_path:
+            collab["notes_path"] = ticket.notes_path
         out = await self._runtime.run_task(
             task_id=ticket.task_id,
             organ_id=self.organ_id,
@@ -75,4 +76,5 @@ class SearchEyesOrgan:
             learning_outcome=out.learning_outcome,
             structured_findings=out.structured_findings, command_summary=out.command_summary,
             spinal_violation=out.spinal_violation, approval_denied=out.approval_denied,
+            deliverable_text=out.deliverable_text,
         )

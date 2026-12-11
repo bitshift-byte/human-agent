@@ -145,8 +145,8 @@ class BuiltinCodeRuntime:
             force_read_only=ticket.read_only or (spec is not None and spec.read_only),
             context_pack=ticket.context_pack, writable=writable, scope_paths=ticket.scope_paths,
             **({"allowed_tools": ticket.restricted_tools} if ticket.restricted_tools is not None else {}),
-            **({"board_path": ticket.collab_board_path, "notes_path": ticket.notes_path}
-               if ticket.collab_board_path and ticket.notes_path else {}),
+            **({"board_path": ticket.collab_board_path} if ticket.collab_board_path else {}),
+            **({"notes_path": ticket.notes_path} if ticket.notes_path else {}),
         )
 
     async def _verify_revision(self, ticket: OrganTicket, outcome: SubAgentRunOutput, commit: str) -> None:

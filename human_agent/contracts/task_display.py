@@ -22,7 +22,52 @@ _SHELLS = frozenset({"bash", "fish", "sh", "zsh"})
 _THINK_OPEN = re.compile(r"<think>", re.I)
 _THINK_CLOSE = re.compile(r"</think>", re.I)
 LEGACY_PLAN_FEEDBACK_LIMIT = 360
+DELIVERABLE_TEXT_LIMIT = 3600
 _PLAN_FEEDBACK_HEADING = re.compile(r"^已完成 \d+ 个协作步骤。\n- ")
+_MARKDOWN_FENCE = re.compile(
+    r"^(?P<quote>(?: {0,3}>[ \t]*)*) {0,3}(?P<fence>`{3,}|~{3,})[ \t]*(?P<info>[^\n]*)\n"
+    r"(?P<body>.*?)(?:^(?P=quote) {0,3}(?P=fence)[`~]*[ \t]*$|\Z)", re.M | re.S
+)
+_LOG_FENCE_TYPES = {"console", "shell-session", "shellsession", "terminal", "log", "output", "stdout", "stderr"}
+_LOG_LINE = re.compile(
+    r"^[ \t]*(?:>[ \t]*)*(?:\$\s+\S|PS [^\n]+>\s+\S|[\w.-]+@[\w.-]+:[^\n]+[$#]\s+\S"
+    r"|Traceback \(most recent call last\):|Ran \d+ tests?\b|(?:Process )?Exit(?:ed with)? code[: ]+\d+\b"
+    r"|On branch \S+|nothing to commit\b|(?:fatal|error|stdout|stderr):\s+\S"
+    r"|\d+ (?:passed|failed|skipped|errors?)\b[^\n]*\bin \d+(?:\.\d+)?s\b)",
+    re.M | re.I,
+)
+_COLLAB_DIR = r"\.human-agent[/\\]collab[/\\]"
+_COLLAB_DIR_PATH = re.compile(
+    r"""(?P<quote>[`"'])(?:[^`"'\n]+?[/\\])?""" + _COLLAB_DIR + r"""[^`"'\n]+(?P=quote)"""
+    r"""|(?:(?:[A-Za-z]:)?[/\\](?:[^/\\\s`'"()\[\]，。；、]+[/\\])*)?"""
+    + _COLLAB_DIR + r"""[^\s`'")\]】>，。；、！？]+""",
+    re.I,
+)
+_NOTE_PATH = r"(?<![A-Za-z0-9_./\\-])`?notes[/\\][A-Za-z0-9_*-]+\.txt`?(?![A-Za-z0-9_.-])"
+_COLLAB_NOTE_CLAUSE = re.compile(
+    r"[，,;；]?\s*(?:同时|并|最后)?(?:已将)?(?:交接备忘|协作备忘|交接笔记)[^。\n]*?"
+    + _NOTE_PATH + r"[^。\n]*[。.]?"
+    r"|[，,;；]?\s*(?:如需[^，,\n]*，)?可查阅\s*" + _NOTE_PATH + r"[^。\n]*[。.]?",
+    re.I,
+)
+_NOTES_REL_PATH = re.compile(_NOTE_PATH, re.I)
+_COLLAB_LEADIN = re.compile(
+    r"(?:\n+---\s*)?\n*(?:最后|下面|接下来)[^\n]{0,40}(?:交接笔记|协作看板|交接备忘|备忘)[^\n]*[:：]?\s*$"
+)
+_ABOVE = r"(?:please )?see above(?: for (?:the )?(?:full )?report)?|(?:the )?(?:full )?report is above"
+_HANDOFF_CUE = re.compile(
+    r"(?:见|如)(?:上文|前文)|已(?:经)?(?:成功)?(?:发布|写入|写好|追加|记录)|\bnote saved\b|" + _ABOVE, re.I,
+)
+_HANDOFF_CLAUSE = re.compile(
+    r"(?:(?:完整)?(?:报告|结论|结果))?(?:请)?(?:详见|参见|见|如)(?:上文|前文)"
+    r"|(?:交接备忘|协作备忘|交接笔记|统计结果|备忘|结果|报告)?"
+    r"已(?:经)?(?:成功)?(?:发布|写入|写好|追加|记录)(?:(?:到|至|在)?(?:协作看板|看板|交接备忘|交接笔记|备忘))?"
+    r"|(?:任务|报告汇总|汇总报告|报告|汇总|统计|统计结果)?(?:已)?(?:完成|交付)"
+    r"|供\s*(?:[\w-]+\s*)?步骤引用|结论|全程只读|未修改任何文件"
+    r"|(?:handoff )?note saved|" + _ABOVE,
+    re.I,
+)
+_HANDOFF_INTRO = re.compile(r"^(?:我先|我现在|让我先|接下来我|下面我|正在)(?:去|来)?(?:查看|读取|检查|统计|记录|写)")
 
 
 def display_tool_path(value: str, workspace: PurePath | None = None) -> str:
@@ -147,3 +192,58 @@ def restore_legacy_plan_feedback(task: ActiveTaskItem, text: str) -> str | None:
         for step in task.step_details if step.get("status") == "completed"
     ]
     return plan_completion_feedback(steps) if steps else None
+
+
+def has_internal_collaboration_path(text: str) -> bool:
+    return bool(_COLLAB_DIR_PATH.search(text) or _NOTES_REL_PATH.search(text))
+
+
+def _only_handoff_receipt(text: str) -> bool:
+    receipt = _NOTES_REL_PATH.sub("", _COLLAB_DIR_PATH.sub("", text)).replace("**", "").strip()
+    if len(receipt) > 120 or not _HANDOFF_CUE.search(receipt):
+        return False
+    clauses = [part.strip() for part in re.split(r"[。.!！？?，,；;\n（）()：:]+", receipt) if part.strip()]
+    return bool(clauses) and all(_HANDOFF_CLAUSE.fullmatch(part) for part in clauses)
+
+
+def select_specialist_prose(final_text: str, *, before_handoff: str = "") -> str:
+    """Use prior prose only when a confirmed handoff is followed by a receipt without new content."""
+    last = visible_task_text(final_text)
+    if not before_handoff or not _only_handoff_receipt(last):
+        return last
+    candidate = _COLLAB_LEADIN.sub("", visible_task_text(before_handoff)).strip()
+    if not candidate or _only_handoff_receipt(candidate) or (len(candidate) < 120 and _HANDOFF_INTRO.match(candidate)):
+        return last
+    return candidate
+
+
+def sanitize_deliverable_text(value: str, limit: int | None = DELIVERABLE_TEXT_LIMIT) -> str:
+    """Keep report Markdown, removing command transcripts and internal collaboration paths."""
+    text = visible_task_text(value)
+    if not text:
+        return ""
+
+    def keep_fence(match: re.Match[str]) -> str:
+        info = match["info"].strip().casefold().split(maxsplit=1)
+        language = info[0] if info else ""
+        if language in _LOG_FENCE_TYPES:
+            return ""
+        if language in {"", "text", "plaintext", "txt", "sh", "bash", "shell", "zsh", "powershell"} and _LOG_LINE.search(match["body"]):
+            return ""
+        return match[0]
+
+    text = _MARKDOWN_FENCE.sub(keep_fence, text)
+    text = _COLLAB_LEADIN.sub("", text)
+    text = _COLLAB_DIR_PATH.sub("", text)
+    text = _COLLAB_NOTE_CLAUSE.sub("", text)
+    text = _NOTES_REL_PATH.sub("", text)
+    text = re.sub(r"\n{3,}", "\n\n", text).strip()
+    if limit is None or len(text) <= limit:
+        return text
+    boundary = max(text.rfind("\n", 0, limit), *(text.rfind(mark, 0, limit) for mark in "。！？"))
+    end = boundary + 1 if boundary >= limit // 2 else limit - 1
+    for match in _MARKDOWN_FENCE.finditer(text):
+        if match.start() < end < match.end():
+            end = match.start()
+            break
+    return text[:end].rstrip() + ("…" if end < limit else "")

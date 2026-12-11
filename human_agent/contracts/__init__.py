@@ -81,12 +81,15 @@ from .skill_evolution_models import (
 )
 from .skill_models import AgentSkillDocument, AgentSkillMetadata
 from .task_display import (
-    LEGACY_PLAN_FEEDBACK_LIMIT, TaskTextFilter, compact_task_feedback, display_command_summary, display_tool_path,
-    plan_completion_feedback, restore_legacy_plan_feedback, visible_task_text,
+    DELIVERABLE_TEXT_LIMIT, LEGACY_PLAN_FEEDBACK_LIMIT, TaskTextFilter, compact_task_feedback, display_command_summary,
+    display_tool_path, has_internal_collaboration_path,
+    plan_completion_feedback, restore_legacy_plan_feedback, sanitize_deliverable_text, select_specialist_prose,
+    visible_task_text,
 )
 
 __all__ = [
     "CommandArtifact",
+    "DELIVERABLE_TEXT_LIMIT",
     "ContextTokenBudget",
     "DesktopRuntimeConfig",
     "ActionType",
@@ -191,6 +194,7 @@ __all__ = [
     "compact_task_feedback",
     "display_command_summary",
     "display_tool_path",
+    "has_internal_collaboration_path",
     "estimate_text_tokens",
     "explicit_habit_rule",
     "explicit_organ_preference",
@@ -202,7 +206,9 @@ __all__ = [
     "organ_task_tags",
     "plan_completion_feedback",
     "restore_legacy_plan_feedback",
+    "sanitize_deliverable_text",
     "scope_contains",
+    "select_specialist_prose",
     "short_ascii_cues",
     "utc_now_iso",
     "validate_limb_steps",

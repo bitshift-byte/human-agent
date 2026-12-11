@@ -9,9 +9,9 @@ from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 
 from human_agent.contracts import (
-    COMBO_ORGAN_LABELS, HandoffPacket, LimbPlan, LimbStatusRecord, LimbStepSpec, OrganExecutionRecord, OrganResult,
-    OrganTicket, PLAN_ORGAN_LABELS, SignalLamp, WorktreeSpec, organ_task_tags, plan_completion_feedback, utc_now_iso,
-    validate_limb_steps,
+    COMBO_ORGAN_LABELS, DELIVERABLE_TEXT_LIMIT, HandoffPacket, LimbPlan, LimbStatusRecord, LimbStepSpec, OrganExecutionRecord, OrganResult,
+    OrganTicket, PLAN_ORGAN_LABELS, SignalLamp, WorktreeSpec, organ_task_tags, plan_completion_feedback,
+    sanitize_deliverable_text, utc_now_iso, validate_limb_steps,
 )
 from human_agent.core.plasticity import execution_record
 from human_agent.ports import OrganRecordStore, ProprioceptionStore, WorktreeError, WorktreeManagerPort
@@ -36,6 +36,10 @@ class _Run:
     @property
     def base(self) -> str | None:
         return self.target[1] if self.target else None
+
+    @property
+    def handoff_steps(self) -> set[str]:
+        return {parent for step in self.plan.steps for parent in step.depends_on}
 
 
 class CerebellumOrchestrator:
@@ -141,6 +145,9 @@ class CerebellumOrchestrator:
                     result.one_line_summary += " 补齐材料后可重新提交这项编排。"
             else:
                 await self._complete(run, result)
+                if result.success:
+                    result.deliverable_text = self._build_plan_deliverable(run)
+                    result.structured_findings = result.deliverable_text[:800]
         except asyncio.CancelledError:
             if run:
                 self._board.finish_plan(plan.plan_id, "interrupted")
@@ -304,7 +311,8 @@ class CerebellumOrchestrator:
                 worktree_base_ref=spec.base_ref if spec else None, scope_paths=step.scope_paths,
                 verify_command=step.verify_command, handoff_packets=packets, worktree=spec,
                 worktree_key=spec.worktree_id if spec else None,
-                collab_board_path=run.board_path, notes_path=self._board.note_path(*key),
+                collab_board_path=run.board_path,
+                notes_path=self._board.note_path(*key) if step.step_id in run.handoff_steps else None,
                 cli_session_id=cli_session_id, defer_merge_approval=True, read_only=step.read_only,
                 plan_id=plan.plan_id, step_id=step.step_id,
                 context_pack=None if cli_session_id else plan.context_pack,
@@ -334,10 +342,35 @@ class CerebellumOrchestrator:
             run.evidence.append((ticket, outcome))
         self._publish(replace(
             record, status="completed" if outcome.success else "needs_input" if outcome.needs_input else "failed",
-            detail=outcome.one_line_summary[:220], milestone_note=self._board.collect_note(*key),
+            detail=outcome.one_line_summary[:220],
+            milestone_note=self._board.collect_note(*key) if ticket is not None and ticket.notes_path else "",
             updated_at=utc_now_iso(), artifact_paths=outcome.artifact_paths,
         ))
         return outcome
+
+    @staticmethod
+    def _build_plan_deliverable(run: _Run) -> str:
+        reports: list[tuple[str, str]] = []
+        handoff_steps = run.handoff_steps
+        for step in run.plan.steps:
+            if step.step_id in handoff_steps or step.expected_result != "inspect":
+                continue
+            result = run.results[step.step_id]
+            text = sanitize_deliverable_text(result.deliverable_text or result.structured_findings)
+            if text:
+                reports.append((PLAN_ORGAN_LABELS.get(step.organ_id, "结果"), text))
+        if len(reports) < 2:
+            return reports[0][1] if reports else ""
+
+        headings = ["" if text.startswith("#") else f"### {label}\n" for label, text in reports]
+        bodies = [text for _, text in reports]
+        remaining = DELIVERABLE_TEXT_LIMIT - sum(map(len, headings)) - 2 * (len(bodies) - 1)
+        # Short reports use only their share, leaving the rest for longer reports.
+        for rank, index in enumerate(sorted(range(len(bodies)), key=lambda i: len(bodies[i]))):
+            share = remaining // (len(bodies) - rank)
+            bodies[index] = sanitize_deliverable_text(bodies[index], share)
+            remaining -= len(bodies[index])
+        return "\n\n".join(heading + body for heading, body in zip(headings, bodies))
 
     def _record_outcomes(self, run: _Run, result: OrganResult) -> None:
         if self._organ_records is None:

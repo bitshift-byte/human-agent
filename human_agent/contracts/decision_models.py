@@ -305,6 +305,7 @@ class OrganResult:
     command_summary: str = ""
     spinal_violation: bool = False
     approval_denied: bool = False
+    deliverable_text: str = ""
 
 
 class BrainReviewAction(str, Enum):
@@ -347,6 +348,8 @@ class OrganReportPacket:
     allow_specialist_spawn: bool = False
     merge_completed: bool = False
     verification_exit_code: int | None = None
+    deliverable_text: str = ""
+    user_style_hint: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -377,6 +380,7 @@ class SubAgentRunOutput:
     command_summary: str = ""
     spinal_violation: bool = False
     approval_denied: bool = False
+    deliverable_text: str = ""
 
 
 @dataclass(slots=True)

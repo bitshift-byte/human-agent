@@ -328,6 +328,83 @@ Path(os.environ['HA_CLI_HOOK_LOG']).write_text('{"rule":"destructive_delete"}')
         self.assertTrue(ro_out.success, ro_out.one_line_summary)
         self.assertEqual(rules, [])
 
+    async def test_claude_handoff_ack_after_report_preserves_full_report_and_scrubs_note_path(self):
+        collab = self.root / "temporary workspace" / ".human-agent" / "collab" / "plan_survey"
+        note = collab / "notes" / "survey.txt"
+        note.parent.mkdir(parents=True)
+        board = collab / "board.md"
+        board.write_text("# 协作看板\n", encoding="utf-8")
+        note.write_text("", encoding="utf-8")
+        self.driver.parse_stream_line = ClaudeDriver(self.driver.settings).parse_stream_line
+        self.driver.prepare = lambda run: {"HA_TEST_NOTE_PATH": str(run.notes_path)}
+        self.driver.script = '''
+import json
+import os
+import shlex
+import subprocess
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False), flush=True)
+
+report = (
+    "# Human Agent 项目勘察汇总报告\\n\\n"
+    "## 一、项目概况\\n"
+    "Human Agent 采用微内核与事件总线架构，实现大脑与躯体零耦合。\\n\\n"
+    "| 目录 | 文件数 | 说明 |\\n| --- | --- | --- |\\n"
+    "| `human_agent/` | 179 | 核心 Python 包 |\\n"
+    "| `tests/` | 48 | 单元测试 |\\n\\n"
+    "## 二、后续建议\\n"
+    "1. 补充专员接入指南。\\n2. 核查核心模块测试覆盖率。\\n\\n"
+    "---\\n\\n最后在交接笔记中留一行备忘："
+)
+path = os.environ["HA_TEST_NOTE_PATH"]
+ack = f"完整报告见上文，交接备忘已成功写入 `{path}`。"
+command = "printf '%s\\\\n' " + shlex.quote("Human Agent 核心包有 179 个文件") + " >> " + shlex.quote(path)
+emit({"type": "system", "subtype": "init", "session_id": "11111111-1111-4111-8111-111111111111"})
+emit({"type": "assistant", "message": {"content": [{"type": "text", "text": report}]}})
+emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_bash", "name": "Bash", "input": {"command": command}}]}})
+subprocess.run(["/bin/sh", "-c", command], check=True)
+emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_bash", "content": "ok"}]}})
+emit({"type": "assistant", "message": {"content": [{"type": "tool_use", "id": "toolu_read", "name": "Read", "input": {"file_path": path}}]}})
+emit({"type": "user", "message": {"content": [{"type": "tool_result", "tool_use_id": "toolu_read", "content": "note verified"}]}})
+emit({"type": "assistant", "message": {"content": [{"type": "text", "text": ack}]}})
+emit({"type": "result", "is_error": False, "result": ack})
+'''
+        result = await self.runtime.run_ticket(OrganTicket(
+            "claude_handoff", "fixture", "汇总勘察报告", expected_result="inspect", read_only=True,
+            collab_board_path=str(board), notes_path=str(note),
+        ))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertEqual(note.read_text(encoding="utf-8"), "Human Agent 核心包有 179 个文件\n")
+        self.assertIn("# Human Agent 项目勘察汇总报告", result.deliverable_text)
+        self.assertIn("| `human_agent/` | 179 | 核心 Python 包 |", result.deliverable_text)
+        self.assertNotIn("notes/survey.txt", result.deliverable_text)
+        self.assertNotIn(str(collab), result.deliverable_text)
+        self.assertNotIn("最后在交接笔记中留一行备忘", result.deliverable_text)
+        self.assertLessEqual(len(result.one_line_summary), 280)
+        messages = [entry["text"] for _, _, entry in self.stream if entry["kind"] == "message"]
+        self.assertEqual(len(messages), 1)
+        self.assertIn("# Human Agent 项目勘察汇总报告", messages[0])
+        self.assertNotIn("最后在交接笔记中留一行备忘", messages[0])
+
+    async def test_cli_does_not_use_an_old_note_as_evidence_of_a_write(self):
+        note = self.root / "previous-note.txt"
+        note.write_text("上次留下的备注\n", encoding="utf-8")
+        self.driver.script = f'''
+import json
+draft = "# 初步结果\\n\\n| 文件数 |\\n| --- |\\n| 179 |\\n\\n" + "仍待复核。" * 60
+print(json.dumps({{"text": draft}}), flush=True)
+print(json.dumps({{"tool": "command", "detail": "cat " + {str(note)!r}, "tool_id": "check"}}), flush=True)
+print(json.dumps({{"tool": "command", "tool_done": True, "tool_id": "check"}}), flush=True)
+print(json.dumps({{"text": "报告见上文。", "finished": True}}), flush=True)
+'''
+        result = await self.runtime.run_ticket(OrganTicket(
+            "cli_existing_note", "fixture", "核对报告", read_only=True, notes_path=str(note),
+        ))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertEqual(result.deliverable_text, "报告见上文。")
+        self.assertEqual(note.read_text(encoding="utf-8"), "上次留下的备注\n")
+
 
 @unittest.skipUnless(sys.platform == "darwin", "native sandbox runs on macOS")
 class NativeSandboxTest(unittest.IsolatedAsyncioTestCase):

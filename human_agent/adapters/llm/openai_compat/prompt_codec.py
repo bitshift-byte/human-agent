@@ -63,7 +63,7 @@ class TrialSpecialistArgs(SpecialistArgs):
 class ReviewArgs(BaseModel):
     model_config = ConfigDict(extra="forbid")
     action: BrainReviewAction
-    user_reply: Annotated[str, StringConstraints(max_length=3200)] = ""
+    user_reply: Annotated[str, StringConstraints(max_length=4000)] = ""
     followup_instruction: Annotated[str, StringConstraints(max_length=4000)] | None = None
     target_organ: Annotated[str, StringConstraints(max_length=96)] | None = None
     gap_reason: Annotated[str, StringConstraints(max_length=240)] = ""
@@ -87,6 +87,10 @@ def build_review_messages(
             "verification_passed 为 true 表示指定的验收已在隔离环境真实通过。"
             "两者均为 true 且改动匹配目标时直接交付，无需重复合并或复跑同一验收。"
             "若结果完整，deliver 并直接给用户简洁结论和可交付内容，先写核心结果。"
+            "当 report.deliverable_text 包含专员产出的有价值内容（如报告、统计表格、分析、结论或建议）时，"
+            "user_reply 必须直接把这些核心结果与关键数据/表格/建议完整清晰地呈现给用户，不能只回复‘已完成编排/步骤’等过程套话。"
+            "用正常人话自然表达，绝不要向用户提及小脑、编排器官等内部术语，也不要提及 notes/*.txt 或 .human-agent/collab/... 等内部协作路径。"
+            "若 report.user_style_hint 非空，遵循其中的表达风格偏好。"
             "未解决且可继续时，followup_same_organ 提出一条具体补查或修复指令，或 handoff_other_organ 选可用目标。"
             "需要用户补充才使用 ask_user，并在 user_reply 只问具体缺什么。"
             "仅当 report.allow_specialist_spawn 为 true 而且找不到合适的现有专员时，"
@@ -332,7 +336,8 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
             "function": {
                 "name": "dispatch_plan",
                 "description": "提交多专员编排。无依赖的步骤并行。并行写操作必须使用互不重叠的 scope_paths。"
-                               "需要接力时显式填写 depends_on。统一验收后等待合并批准。",
+                               "需要接力时显式填写 depends_on。只有存在下游依赖的步骤可写交接备忘。"
+                               "需要多名写专员共享接口时，安排依赖它们的汇总或验收步骤。统一验收后等待合并批准。",
                 "parameters": schema,
             },
         })

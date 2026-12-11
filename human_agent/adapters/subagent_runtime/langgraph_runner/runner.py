@@ -25,7 +25,8 @@ from human_agent.adapters.skills import build_skill_tools
 from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools
 from human_agent.adapters.subagent_runtime.command_sandbox import command_refusal
 from human_agent.contracts import (
-    SubAgentRunOutput, TaskContextPack, TaskTextFilter, display_command_summary, display_tool_path, visible_task_text,
+    SubAgentRunOutput, TaskContextPack, TaskTextFilter, display_command_summary, display_tool_path,
+    sanitize_deliverable_text, select_specialist_prose, visible_task_text,
 )
 
 from human_agent.ports import CommandSandboxPort, MCPRegistryPort, SkillRegistryPort
@@ -454,11 +455,18 @@ class LangGraphSubAgentRuntime:
             static_system_prompt += "\n当前工单需要代码变更。只使用 apply_patch 修改，先读到唯一上下文再提交补丁。"
         if scope_paths:
             static_system_prompt += "\n当前可写路径：" + "、".join(scope_paths)
-        if collab_tools:
+        if collab_tools and notes_path:
             static_system_prompt += (
                 "\n你正在和其他专员并行协作同一项编排。开始前先调用 read_collab_board，了解同伴的负责范围和已发布的共享契约，"
                 "只修改自己的范围。定下会被同伴依赖的接口（路由、字段名、类型、文件约定）后，立即调用 post_collab_note 发布，"
                 "并在编码前再读一次看板核对同伴的契约；与已发布契约冲突时以看板为准。"
+                "如需发布协作备忘，先调用 post_collab_note，最后一条回复必须包含完整的最终结论与核心内容，"
+                "不要只回复‘已发布到协作看板’或‘见上文’。"
+            )
+        elif collab_tools:
+            static_system_prompt += (
+                "\n你是本次编排的汇总或收尾步骤。开始前先调用 read_collab_board 获取同伴的勘察与交接结果，"
+                "完成后直接输出完整的最终结论与核心内容，无需写交接备忘，也不要提及内部协作路径。"
             )
         if self._write_roots is not None:
             static_system_prompt += "\n这个工作区包含正在运行的应用。可以读取其代码。新生成的文件默认放在 data/artifacts/。"
@@ -574,6 +582,18 @@ class LangGraphSubAgentRuntime:
             )
             last = messages[-1] if messages else None
             result_text = visible_task_text(last.text) if isinstance(last, AIMessage) and not last.tool_calls else ""
+            if result_text and notes_path:
+                receipt = next((
+                    i for i in range(len(messages) - 2, -1, -1)
+                    if isinstance(message := messages[i], ToolMessage)
+                    and message.name == "post_collab_note" and message.status == "success"
+                ), 0)
+                if receipt:
+                    handoff_prose = next((
+                        text for message in reversed(messages[:receipt])
+                        if isinstance(message, AIMessage) and (text := visible_task_text(message.text))
+                    ), "")
+                    result_text = select_specialist_prose(result_text, before_handoff=handoff_prose)
             missing_text = missing.text.strip() if missing is not None else ""
             verified_source = prechecked_sources or progress.has_source
             if source_needed and not verified_source and (not missing_text or len(missing_text) > 120):
@@ -611,7 +631,7 @@ class LangGraphSubAgentRuntime:
                     outcome = None
                     summary += "\n\n还没有生成指定文件。"
                 if outcome is True:
-                    progress.publish_text(result_text)
+                    progress.publish_text(sanitize_deliverable_text(result_text, limit=None))
                 return SubAgentRunOutput(
                     outcome is True, summary, trace_path, steps_taken=len(serialized_msgs),
                     artifact_paths=progress.artifact_paths, learning_outcome=outcome,
@@ -625,6 +645,7 @@ class LangGraphSubAgentRuntime:
                     False, error or summary, trace_path, steps_taken=len(serialized_msgs),
                     artifact_paths=progress.artifact_paths,
                 )
+            result_text = sanitize_deliverable_text(result_text, limit=None)
             if not result_text or (not peer_review and not successful_tools):
                 return SubAgentRunOutput(
                     False, "专员这次没拿到可核对的结果。你可以补充文件路径，或让我再试一次。",
@@ -633,12 +654,13 @@ class LangGraphSubAgentRuntime:
             progress.publish_text(result_text)
             return SubAgentRunOutput(
                 success=True,
-                one_line_summary=result_text,
+                one_line_summary=result_text if peer_review else result_text[:280],
                 trace_file_path=trace_path,
                 structured_findings=result_text[:800],
                 steps_taken=len(serialized_msgs),
                 artifact_paths=progress.artifact_paths,
                 learning_outcome=True if expected_result == "file" or (peer_review and verified_source) else None,
+                deliverable_text=sanitize_deliverable_text(result_text),
             )
         except Exception as exc:
             trace_file.write_text(

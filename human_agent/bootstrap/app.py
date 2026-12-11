@@ -185,6 +185,7 @@ def assemble_system(
         memory_engine=memory_engine,
         project_key=workspace.name,
     )
+    brain.set_memory_markdown(memory_markdown)
     im_config_path = (desktop_paths.root / "im_channels.json") if desktop_paths is not None else (workspace / ".human-agent" / "im_channels.json")
     im_gateway = IMChannelGateway(
         store=JSONIMChannelStore(im_config_path),

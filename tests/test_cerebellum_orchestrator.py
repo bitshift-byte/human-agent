@@ -291,6 +291,12 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
         async def execute(ticket):
             tools = {tool.name: tool for tool in build_collab_tools(ticket.collab_board_path, ticket.notes_path)}
             spec = ticket.worktree
+            if ticket.step_id == "summarize":
+                self.assertEqual(set(tools), {"read_collab_board"})
+                return OrganResult(
+                    ticket.task_id, ticket.organ_id, True, "共享接口已确定", worktree=spec,
+                    deliverable_text="建议将 access_token 响应字段写入接口文档。",
+                )
             if ticket.step_id == "left":
                 await asyncio.sleep(0.05)
                 tools["post_collab_note"].invoke({"note": "POST /login 返回 access_token\n不要使用 token 字段"})
@@ -314,11 +320,15 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
         result = await self.cerebellum.execute_plan(LimbPlan("plan_align", "align contract", [
             LimbStepSpec("left", "organ_codex", "define api", scope_paths=["left.txt"]),
             LimbStepSpec("right", "organ_opencode", "use api", scope_paths=["right.txt"]),
+            LimbStepSpec("summarize", "organ_codex", "记录接口", depends_on=["left", "right"],
+                         expected_result="inspect", read_only=True),
         ]))
         self.assertTrue(result.success, result.one_line_summary)
         self.assertIn("## 共享契约与交接备忘", seen["board"])
         self.assertIn("left · organ_codex", seen["board"])
         self.assertEqual((self.repo / "right.txt").read_text(), "uses access_token")
+        self.assertTrue(result.merge_approved)
+        self.assertEqual(result.deliverable_text, "建议将 access_token 响应字段写入接口文档。")
 
     async def test_board_keeps_every_note_and_rewrites_do_not_duplicate(self):
         plan = LimbPlan("plan_notes", "notes", [LimbStepSpec("a", "organ_codex", "a", scope_paths=["left.txt"])])
@@ -366,4 +376,81 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
             self.assertIn("无法写入", bound["post_collab_note"].invoke({"note": "x"}))
             note.write_text("x" * 4000)
             self.assertIn("已满", tools["post_collab_note"].invoke({"note": "y"}))
+
+    async def test_terminal_sink_omits_note_file_and_exposes_deliverable_text(self):
+        final_report = (
+            "# Human Agent 勘察汇总\n\n"
+            "| 目录 | 文件数 |\n| --- | --- |\n"
+            "| `human_agent/` | 179 |\n| `tests/` | 48 |\n\n"
+            "建议下一步优先补齐核心模块的测试覆盖率与开发文档。"
+        )
+        seen_tickets = {}
+
+        async def run_step(ticket):
+            seen_tickets[ticket.step_id] = ticket
+            if ticket.step_id == "summarize":
+                return OrganResult(
+                    ticket.task_id, ticket.organ_id, True,
+                    one_line_summary="已完成勘察汇总。",
+                    structured_findings=final_report[:800],
+                    deliverable_text=final_report,
+                    worktree=ticket.worktree,
+                )
+            return OrganResult(
+                ticket.task_id, ticket.organ_id, True,
+                one_line_summary=f"{ticket.step_id} 已完成。",
+                worktree=ticket.worktree,
+            )
+
+        self.cerebellum._organ_ids = frozenset({"organ_search_eyes", "organ_code_hands", "organ_claude_code"})
+        self.cerebellum._execute_step = run_step
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_sink_deliverable", "勘察项目并汇总", [
+            LimbStepSpec("survey_docs", "organ_search_eyes", "读 README", expected_result="inspect", read_only=True),
+            LimbStepSpec("survey_structure", "organ_code_hands", "统计目录", expected_result="inspect", read_only=True),
+            LimbStepSpec("summarize", "organ_claude_code", "汇总报告", depends_on=["survey_docs", "survey_structure"],
+                         expected_result="inspect", read_only=True),
+        ]))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertIsNotNone(seen_tickets["survey_docs"].notes_path)
+        self.assertIsNotNone(seen_tickets["survey_structure"].notes_path)
+        self.assertIsNotNone(seen_tickets["summarize"].collab_board_path)
+        self.assertIsNone(seen_tickets["summarize"].notes_path)
+        self.assertLess(len(result.one_line_summary), 360)
+        self.assertEqual(result.deliverable_text, final_report)
+        self.assertIn("Human Agent 勘察汇总", result.structured_findings)
+
+    async def test_multiple_terminal_reports_share_the_budget_without_upstream_text(self):
+        async def inspect(ticket):
+            self.tickets.append(ticket)
+            return OrganResult(ticket.task_id, ticket.organ_id, True, "勘察完成", deliverable_text=reports[ticket.step_id])
+
+        self.cerebellum._execute_step = inspect
+        for case, length in (("fits", 240), ("bounded", 520)):
+            with self.subTest(case=case):
+                self.tickets.clear()
+                reports = {
+                    "survey": "# 仅供前序交接的资料\n" + "上游记录。\n" * 300,
+                    "audit": "# 审计结论\n\n| 目录 | 文件数 |\n| --- | --- |\n| src | 179 |\n\n"
+                             + "本行是审计证据。\n" * length + "审计结尾建议保留基线。",
+                    "recommend": "# 改进建议\n\n- 在发布清单里记录检测结果。",
+                }
+                result = await self.cerebellum.execute_plan(LimbPlan(f"plan_{case}", "勘察项目", [
+                    LimbStepSpec("survey", "organ_codex", "读取资料", expected_result="inspect", read_only=True),
+                    LimbStepSpec("audit", "organ_codex", "审计", depends_on=["survey"], expected_result="inspect", read_only=True),
+                    LimbStepSpec("recommend", "organ_opencode", "给出建议", depends_on=["survey"],
+                                 expected_result="inspect", read_only=True),
+                ]))
+                self.assertTrue(result.success, result.one_line_summary)
+                self.assertEqual(
+                    {ticket.step_id: bool(ticket.notes_path) for ticket in self.tickets},
+                    {"survey": True, "audit": False, "recommend": False},
+                )
+                self.assertNotIn("仅供前序交接", result.deliverable_text)
+                self.assertIn("| src | 179 |", result.deliverable_text)
+                self.assertIn("在发布清单里记录检测结果", result.deliverable_text)
+                self.assertLess(result.deliverable_text.index("审计结论"), result.deliverable_text.index("改进建议"))
+                if case == "fits":
+                    self.assertIn("审计结尾建议保留基线", result.deliverable_text)
+                self.assertLessEqual(len(result.deliverable_text), 3600)
+                self.assertLessEqual(len(result.structured_findings), 800)
 

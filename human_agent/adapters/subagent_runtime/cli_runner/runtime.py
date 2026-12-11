@@ -9,6 +9,7 @@ import re
 import secrets
 import signal
 import socket
+import stat
 import time
 from collections.abc import Awaitable, Callable, Collection
 from contextlib import asynccontextmanager, nullcontext, suppress
@@ -18,7 +19,7 @@ from typing import TextIO
 
 from human_agent.contracts import (
     OrganTicket, SubAgentRunOutput, TaskContextPack, TaskTextFilter, WorktreeSpec,
-    display_command_summary, display_tool_path, visible_task_text,
+    display_command_summary, display_tool_path, sanitize_deliverable_text, select_specialist_prose, visible_task_text,
 )
 from human_agent.ports import WorktreeError, WorktreeManagerPort
 
@@ -45,6 +46,15 @@ def _clean_line(text: str, limit: int = 280) -> str:
 def _open_log(path: Path) -> TextIO:
     fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     return os.fdopen(fd, "w", encoding="utf-8", errors="backslashreplace")
+
+
+def _note_stamp(path: Path | None) -> tuple[int, int, int, int] | None:
+    if path is not None:
+        with suppress(OSError):
+            info = path.lstat()
+            if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0:
+                return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+    return None
 
 
 def _display_detail(event: StreamEvent, cwd: Path) -> str:
@@ -280,6 +290,9 @@ class CliSubAgentRuntime:
             await self._complete_write(ticket, spec, diff_summary, result)
         else:
             result.one_line_summary = "未检测到可验收的文件变更。"
+        if result.success and text and ticket.expected_result not in {"command", "tests", "verify"}:
+            result.deliverable_text = sanitize_deliverable_text(text)
+            result.structured_findings = result.deliverable_text[:800]
 
     def _verify_snapshot(self, cwd: Path, commit: str | None, command: str) -> tuple[str, CommandArtifact]:
         snapshot = self.worktrees.snapshot_commit(commit) if commit else nullcontext(cwd)
@@ -380,16 +393,27 @@ class CliSubAgentRuntime:
         self, args: list[str], env: dict[str, str], cwd: Path,
         ticket: OrganTicket, log: TextIO, result: SubAgentRunOutput,
     ) -> tuple[bool, bool, str]:
+        notes = Path(ticket.notes_path) if ticket.notes_path else None
+        observed_note = _note_stamp(notes)
         proc = await asyncio.create_subprocess_exec(
             *args, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=2 * 1024 * 1024,
         )
-        finished, failed, text, output_size = False, False, "", 0
+        finished, failed, output_size = False, False, 0
         active_tools: dict[tuple[bool, str], dict[str, str]] = {}
         tool_seq = 0
         text_filter = TaskTextFilter()
         draft_length = 0
         completed_text = ""
+        note_paths = (str(notes), os.path.relpath(notes, cwd)) if notes else ()
+        note_tools: dict[tuple[bool, str], str] = {}
+        before_handoff = ""
+
+        def targets_note(event: StreamEvent) -> bool:
+            if not note_paths or event.tool not in {"command", "write"}:
+                return False
+            details = (event.detail,) if isinstance(event.detail, str) else event.detail
+            return any(path in detail.replace("\\ ", " ") for detail in details for path in note_paths)
 
         def reset_draft() -> None:
             nonlocal draft_length
@@ -399,12 +423,21 @@ class CliSubAgentRuntime:
                 draft_length = 0
 
         def emit_tool(event: StreamEvent) -> None:
-            nonlocal tool_seq
+            nonlocal tool_seq, before_handoff, observed_note
             kind = event.tool if event.tool in _TOOL_TITLES else "action"
             key = (event.tool_id is not None, event.tool_id or kind)
             current = active_tools.pop(key, None) if event.tool_done else active_tools.get(key)
             if current and not event.tool_done:
                 return
+            if event.tool_done:
+                handoff_text = note_tools.pop(key, None)
+                if handoff_text is not None or targets_note(event):
+                    current_note = _note_stamp(notes)
+                    if not event.tool_error and current_note is not None and current_note != observed_note:
+                        before_handoff = completed_text if handoff_text is None else handoff_text
+                    observed_note = current_note
+            elif targets_note(event):
+                note_tools[key] = completed_text
             detail = _display_detail(event, cwd)
             if current is None:
                 tool_seq += 1
@@ -423,7 +456,7 @@ class CliSubAgentRuntime:
             self._progress(ticket, progress + (f" · {current['detail']}" if current["detail"] else ""))
 
         def handle(event: StreamEvent) -> None:
-            nonlocal finished, failed, text, draft_length, completed_text
+            nonlocal finished, failed, draft_length, completed_text
             finished |= event.finished
             failed |= event.failed
             if event.session_id and SESSION_ID.fullmatch(event.session_id):
@@ -436,7 +469,6 @@ class CliSubAgentRuntime:
                     self._stream_entry(ticket, {"kind": "text_delta", "delta": delta})
                     draft_length += len(delta)
             if event.text and not event.failed and (visible := visible_task_text(event.text)):
-                text = visible[:2000]
                 if visible != completed_text or not draft_length:
                     draft = visible[:_MAX_DRAFT_CHARS]
                     self._stream_entry(ticket, {"kind": "text_delta", "delta": draft, "reset": True})
@@ -486,11 +518,14 @@ class CliSubAgentRuntime:
             result.exit_code = proc.returncode if proc.returncode is not None else -1
             for tool in active_tools.values():
                 self._stream_entry(ticket, {**tool, "kind": "tool_end", "status": "error"})
-        if finished and not failed and not result.one_line_summary and result.exit_code == 0 and completed_text:
-            self._stream_entry(ticket, {"kind": "message", "text": completed_text})
+        final_prose = sanitize_deliverable_text(select_specialist_prose(
+            completed_text, before_handoff=before_handoff,
+        ), limit=None)
+        if finished and not failed and not result.one_line_summary and result.exit_code == 0 and final_prose:
+            self._stream_entry(ticket, {"kind": "message", "text": final_prose})
         else:
             reset_draft()
-        return finished, failed or bool(result.one_line_summary), text
+        return finished, failed or bool(result.one_line_summary), final_prose
 
     @staticmethod
     def _log(log: TextIO, stream: str, line: str) -> None:
@@ -516,9 +551,20 @@ class CliSubAgentRuntime:
             sections.append(f"需要核对的资料\n{ticket.source_needed}")
         if ticket.scope_paths:
             sections.append(f"负责范围\n{'、'.join(ticket.scope_paths)}")
-        if ticket.collab_board_path:
+        if ticket.collab_board_path and ticket.notes_path:
             sections.append(f"协作看板（只读）\n{ticket.collab_board_path}")
-        if ticket.notes_path:
+            sections.append(
+                f"可在此文件留下简短交接备忘\n{ticket.notes_path}\n"
+                "如需留下交接备忘，请先写完备忘，再在最后一条回复中给出完整的最终结果，"
+                "不要只回复‘见上文’或‘已写入备忘’；不要向用户提及内部协作路径或 notes/*.txt。"
+            )
+        elif ticket.collab_board_path:
+            sections.append(f"协作看板（只读）\n{ticket.collab_board_path}")
+            sections.append(
+                "你是本次编排的最终步骤：读取协作看板整合前序结果后，直接输出完整、可交付的最终结论，"
+                "无需写交接备忘，也不要向用户提及内部协作路径。"
+            )
+        elif ticket.notes_path:
             sections.append(f"可在此文件留下简短交接备忘\n{ticket.notes_path}")
         for handoff in ticket.handoff_packets:
             sections.append(
