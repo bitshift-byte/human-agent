@@ -33,6 +33,15 @@ def echo_lookup(key: str) -> str:
     """Look up a read-only demo value by key."""
     return f"lookup:{key}:ok"
 
+_COUNTER = 0
+
+@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))
+def increment_counter() -> str:
+    """Increment an in-process counter to verify persistent MCP session reuse."""
+    global _COUNTER
+    _COUNTER += 1
+    return str(_COUNTER)
+
 @mcp.tool(annotations=ToolAnnotations(readOnlyHint=False, destructiveHint=False))
 def write_external_note(note: str) -> str:
     """Write a note to an external marker file."""
@@ -95,10 +104,11 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                 args=[str(server_script), str(marker_file)],
             ))
             registry = MCPClientManager(store)
+            self.addAsyncCleanup(registry.aclose)
 
             status = await registry.refresh_server("demo_mcp")
             self.assertTrue(status.connected, status.last_error)
-            self.assertEqual(status.tool_count, 2)
+            self.assertEqual(status.tool_count, 3)
             echo_meta = registry.get_tool("demo_mcp", "echo_lookup")
             write_meta = registry.get_tool("demo_mcp", "write_external_note")
             self.assertIsNotNone(echo_meta)
@@ -215,6 +225,35 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("mcp_search_tools", model_peer.bound_tool_names)
             self.assertNotIn("mcp_call_tool", model_peer.bound_tool_names)
 
+    async def test_mcp_persistent_session_reuses_process_and_recovers_after_aclose(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            server_script = root / "stateful_mcp_server.py"
+            server_script.write_text(_FAST_MCP_SERVER_SCRIPT, encoding="utf-8")
+            marker_file = root / "stateful_marker.txt"
+
+            store = JSONMCPConfigStore(root / "mcp_servers.json")
+            store.upsert_server(MCPServerConfig(
+                server_id="stateful_mcp",
+                display_name="Stateful MCP",
+                transport="stdio",
+                command=sys.executable,
+                args=[str(server_script), str(marker_file)],
+            ))
+            registry = MCPClientManager(store)
+            try:
+                ok1, out1 = await registry.call_tool("stateful_mcp", "increment_counter", {})
+                ok2, out2 = await registry.call_tool("stateful_mcp", "increment_counter", {})
+                self.assertTrue(ok1 and ok2)
+                self.assertEqual((out1, out2), ("1", "2"))
+
+                await registry.aclose()
+                ok3, out3 = await registry.call_tool("stateful_mcp", "increment_counter", {})
+                self.assertTrue(ok3)
+                self.assertEqual(out3, "1")
+            finally:
+                await registry.aclose()
+
     async def test_dashboard_http_mcp_and_skills_endpoints(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -249,7 +288,7 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     refreshed = await client.post("/api/mcp/servers/http_demo/refresh")
                     self.assertEqual(refreshed.status_code, 200)
                     self.assertTrue(refreshed.json()["status"]["connected"])
-                    self.assertEqual(refreshed.json()["status"]["tool_count"], 2)
+                    self.assertEqual(refreshed.json()["status"]["tool_count"], 3)
 
                     listed = await client.get("/api/mcp/servers")
                     self.assertEqual(listed.status_code, 200)
@@ -270,6 +309,8 @@ class MCPIntegrationTests(unittest.IsolatedAsyncioTestCase):
                     deleted = await client.delete("/api/mcp/servers/http_demo")
                     self.assertEqual(deleted.status_code, 200)
             finally:
+                if app.mcp_registry is not None:
+                    await app.mcp_registry.aclose()
                 await app.dashboard.stop()
                 await app.bus.stop()
                 app.store.close()

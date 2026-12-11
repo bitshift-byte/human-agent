@@ -45,22 +45,28 @@ function NeuronCardNode({ data }: NodeProps<Node<NeuronNodeData>>) {
 
   const typeLabel =
     neuron.neuron_type === "concept"
-      ? "概念"
+      ? "主题概念"
       : neuron.neuron_type === "habit"
-      ? "偏好"
+      ? "长期偏好"
       : neuron.neuron_type === "organ"
-      ? "专员"
-      : "同伴";
+      ? "手脚专员"
+      : "协作同伴";
+
+  const surfaceTone = isSelected
+    ? "border-2 border-[var(--accent-primary)] bg-[var(--bg-sidebar)] shadow-[var(--shadow-dock)]"
+    : isLit
+    ? "border-2 border-[var(--accent-primary-container)] bg-[var(--bg-surface)] ring-2 ring-[var(--accent-primary)]/15"
+    : neuron.neuron_type === "habit"
+    ? "border border-[var(--accent-primary-container)]/75 bg-[var(--bg-surface-variant)]/55 hover:border-[var(--accent-primary)]"
+    : neuron.neuron_type === "organ"
+    ? "border border-[var(--status-ok)]/55 bg-[var(--bg-surface)] hover:border-[var(--status-ok)]"
+    : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--border-strong)]";
 
   return (
     <div
       className={cn(
-        "w-[216px] rounded-xl border bg-[var(--bg-surface)] px-3 py-2.5 text-left transition-all duration-200",
-        isLit
-          ? "border-[var(--accent-neural)] ring-2 ring-[var(--accent-neural)]/20"
-          : isSelected
-          ? "border-[var(--fg-primary)] ring-1 ring-[var(--fg-primary)]/25"
-          : "border-[var(--border-subtle)] hover:border-[var(--border-strong)]",
+        "w-[216px] rounded-xl px-3.5 py-2.5 text-left transition-all duration-150",
+        surfaceTone,
         isDimmed ? "opacity-25" : isExpiredOnly ? "opacity-55" : "opacity-100"
       )}
     >
@@ -70,22 +76,34 @@ function NeuronCardNode({ data }: NodeProps<Node<NeuronNodeData>>) {
         className="!h-2 !w-2 !border-none !bg-[var(--border-strong)]"
       />
 
-      <div className="flex items-center justify-between gap-1.5 text-[11px] text-[var(--fg-muted)]">
-        <span className="inline-flex items-center gap-1 font-medium">
+      <div className="flex items-center justify-between gap-1.5 text-[11px]">
+        <span
+          className={cn(
+            "inline-flex items-center gap-1 font-medium",
+            neuron.neuron_type === "organ"
+              ? "text-[var(--status-ok)]"
+              : neuron.neuron_type === "habit"
+              ? "text-[var(--accent-on-primary-container)] dark:text-[var(--accent-neural-ink)]"
+              : neuron.neuron_type === "concept"
+              ? "text-[var(--accent-tertiary)]"
+              : "text-[var(--fg-secondary)]"
+          )}
+        >
           {neuron.neuron_type === "organ" ? (
-            <Cpu className="h-3 w-3 text-[var(--status-ok)]" />
+            <Cpu className="h-3 w-3" />
           ) : neuron.neuron_type === "habit" ? (
-            <Sparkles className="h-3 w-3 text-[var(--accent-neural)]" />
+            <Sparkles className="h-3 w-3" />
           ) : neuron.neuron_type === "peer" ? (
-            <Users className="h-3 w-3 text-[var(--fg-secondary)]" />
+            <Users className="h-3 w-3" />
           ) : (
-            <Brain className="h-3 w-3 text-[var(--fg-secondary)]" />
+            <Brain className="h-3 w-3" />
           )}
           <span>{typeLabel}</span>
+          {isSelected && <span className="text-[var(--accent-primary)]">· 已选中</span>}
         </span>
-        <span className="font-mono">
+        <span className="font-mono tabular-nums text-[var(--fg-muted)]">
           {isLit ? (
-            <span className="font-semibold text-[var(--accent-neural)]">
+            <span className="font-semibold text-[var(--accent-primary)]">
               ⚡ {pct}%
             </span>
           ) : (
@@ -94,7 +112,7 @@ function NeuronCardNode({ data }: NodeProps<Node<NeuronNodeData>>) {
         </span>
       </div>
 
-      <div className="mt-1 truncate text-xs font-semibold text-[var(--fg-primary)]">
+      <div className="mt-1 truncate text-[13px] font-semibold text-[var(--fg-primary)]">
         {neuron.title}
       </div>
 
@@ -140,15 +158,15 @@ function SynapseCustomEdge({
     status === "expired"
       ? "var(--fg-muted)"
       : status === "trial" || isTraversed
-      ? "var(--accent-neural)"
-      : "var(--border-strong)";
+      ? "var(--status-warn)"
+      : "var(--status-ok)";
 
   const strokeWidth =
     status === "expired"
       ? 1.2
       : isTraversed
       ? 2.5
-      : Math.max(1.4, weight * 2.4);
+      : Math.max(1.6, weight * 2.6);
 
   return (
     <>
@@ -165,9 +183,9 @@ function SynapseCustomEdge({
             status === "expired"
               ? "2 4"
               : status === "trial"
-              ? "6 5"
+              ? "5 4"
               : undefined,
-          opacity: isDimmed ? 0.16 : status === "expired" ? 0.35 : 0.9,
+          opacity: isDimmed ? 0.16 : status === "expired" ? 0.35 : 0.88,
         }}
       />
       {!isDimmed && syn && (
@@ -179,17 +197,17 @@ function SynapseCustomEdge({
               pointerEvents: "none",
             }}
             className={cn(
-              "rounded border px-1.5 py-0.5 font-mono text-[10px] leading-none",
+              "rounded-full px-2 py-0.5 font-mono text-[10px] font-medium leading-none tabular-nums",
               status === "trial"
-                ? "border-[var(--accent-neural)]/45 bg-[var(--accent-neural-soft)] text-[var(--accent-neural)]"
+                ? "bg-[var(--status-warn-soft)] text-[var(--status-warn-ink)]"
                 : status === "expired"
-                ? "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-muted)] line-through opacity-75"
-                : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)]"
+                ? "border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-muted)] line-through opacity-75"
+                : "bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)]"
             )}
           >
             {status === "trial"
-              ? `试用 · ${weight.toFixed(2)}`
-              : weight.toFixed(2)}
+              ? `试用 ${weight.toFixed(2)}`
+              : `正式 ${weight.toFixed(2)}`}
           </div>
         </EdgeLabelRenderer>
       )}
@@ -344,7 +362,7 @@ export function SynapticCanvas({
   }, [layouted, setNodes, setEdges]);
 
   return (
-    <div className="h-[calc(100vh-280px)] min-h-[460px] w-full overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-app)]">
+    <div className="relative h-[calc(100vh-320px)] min-h-[480px] w-full overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
       <ReactFlow
         nodes={nodes}
         edges={edges}
@@ -362,12 +380,15 @@ export function SynapticCanvas({
       >
         <Background
           variant={BackgroundVariant.Dots}
-          gap={20}
+          gap={22}
           size={1}
           color="var(--border-strong)"
         />
         <Controls showInteractive={false} />
       </ReactFlow>
+      <div className="pointer-events-none absolute bottom-3 right-3.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/90 px-2.5 py-1 font-mono text-[11px] text-[var(--fg-muted)]">
+        点击节点查看详情
+      </div>
     </div>
   );
 }

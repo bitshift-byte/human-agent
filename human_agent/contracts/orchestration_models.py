@@ -38,7 +38,10 @@ class HandoffPacket:
 
 def scope_contains(scope: str, path: str) -> bool:
     parent, child = PurePosixPath(scope), PurePosixPath(path)
-    return not parent.is_absolute() and ".." not in parent.parts and child.is_relative_to(parent)
+    return (
+        not parent.is_absolute() and not child.is_absolute() and ".." not in parent.parts and ".." not in child.parts
+        and child.is_relative_to(parent)
+    )
 
 
 @dataclass(slots=True)

@@ -5,10 +5,12 @@ import { ArrowDown, ArrowRight, ChevronUp, Loader2, Network, Sparkles } from "lu
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { TurnItem } from "@/components/chat/TurnItem";
 import { Composer } from "@/components/chat/Composer";
+import { ProactiveWorkspace } from "@/components/chat/ProactiveWorkspace";
 import { RightInspector } from "@/components/chat/RightInspector";
 import { ProprioceptionModal } from "@/components/collab/ProprioceptionModal";
 import { Button } from "@/components/ui/primitives";
-import type { DesktopApprovalLink } from "@/lib/desktop";
+import { BrandLogo } from "@/components/ui/BrandLogo";
+import { focusApprovalCard, type DesktopApprovalLink } from "@/lib/desktop";
 
 const STARTER_PROMPTS = [
   {
@@ -38,14 +40,6 @@ function subscribeDesktopInspector(onChange: () => void) {
 
 function getDesktopInspector() {
   return window.matchMedia(DESKTOP_INSPECTOR_QUERY).matches;
-}
-
-function focusApprovalCard(approvalId: string): boolean {
-  const card = document.getElementById(`task-approval-${approvalId}`);
-  if (!card) return false;
-  card.scrollIntoView({ block: "center" });
-  card.focus({ preventScroll: true });
-  return true;
 }
 
 function getInspectorToggle() {
@@ -188,14 +182,21 @@ export function ChatWorkspace({
   return (
     <div className="relative flex flex-1 min-h-0 overflow-hidden">
       <PanelGroup direction="horizontal" className="flex-1 min-h-0">
-        <Panel id="chat" order={1} defaultSize={desktopInspectorOpen ? 72 : 100} minSize={50}>
+        <Panel id="chat" order={1} defaultSize={desktopInspectorOpen ? 70 : 100} minSize={48}>
           <div className="relative flex h-full flex-col justify-between min-w-0">
+            {sessionReady && !missingSession && (
+              <ProactiveWorkspace key={activeSessionId ?? "workspace"} sessionId={activeSessionId}
+                focusApprovalId={approvalTarget && (!approvalTarget.sessionId || approvalTarget.sessionId === activeSessionId)
+                  ? approvalTarget.approvalId : undefined}
+                onApprovalFocused={onApprovalFocused}
+              />
+            )}
             <div
               ref={scrollerRef}
               onScroll={handleScroll}
-              className="flex-1 overflow-y-auto px-4 py-6 sm:px-8"
+              className="flex-1 overflow-y-auto px-5 py-6 sm:px-8"
             >
-              <div className="mx-auto max-w-2xl">
+              <div className="mx-auto max-w-3xl">
                 {storageError && (
                   <div className="mb-4 rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--status-danger)]">
                     {storageError}
@@ -207,21 +208,22 @@ export function ChatWorkspace({
                     找不到这段对话，请从左侧选择历史记录或开启新对话。
                   </div>
                 ) : !sessionReady && turns.length === 0 ? (
-                  <div className="flex items-center justify-center gap-2 py-20 text-xs text-[var(--fg-muted)]">
-                    <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-neural)]" />
+                  <div className="flex items-center justify-center gap-2.5 py-20 text-xs text-[var(--fg-muted)]">
+                    <BrandLogo state="thinking" size={24} />
                     <span>正在读取对话记录...</span>
                   </div>
                 ) : turns.length === 0 ? (
                   <div className="py-12 sm:py-16 space-y-7">
-                    <div className="space-y-2">
-                      <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs text-[var(--fg-secondary)]">
-                        <Sparkles className="h-3.5 w-3.5 text-[var(--accent-neural)]" />
+                    <div className="space-y-3">
+                      <BrandLogo state="idle" size={40} label="Human Agent" />
+                      <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1 text-xs font-medium text-[var(--fg-secondary)]">
+                        <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                         <span>随时对话 · 专员后台并行处理</span>
                       </div>
-                      <h1 className="text-xl font-semibold tracking-tight text-[var(--fg-primary)] sm:text-2xl">
+                      <h2 className="font-serif text-[28px] sm:text-[32px] font-medium tracking-[-0.02em] leading-tight text-[var(--fg-primary)]">
                         今天想处理什么任务？
-                      </h1>
-                      <p className="text-sm leading-relaxed text-[var(--fg-secondary)]">
+                      </h2>
+                      <p className="text-[14px] leading-relaxed text-[var(--fg-secondary)]">
                         直接交代需求或让我记住你的习惯。查资料、改代码、跑测试会交给后台专员处理，期间你可以随时插话聊别的。
                       </p>
                     </div>
@@ -232,17 +234,17 @@ export function ChatWorkspace({
                           key={item.title}
                           type="button"
                           onClick={() => void sendMessage(item.prompt)}
-                          className="group flex items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3 text-left transition hover:border-[var(--border-strong)] hover:bg-[var(--bg-hover)] cursor-pointer"
+                          className="group flex items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 text-left shadow-[var(--shadow-card)] transition-colors duration-150 hover:border-[var(--accent-primary)]/60 hover:bg-[var(--bg-sidebar)] cursor-pointer"
                         >
                           <div className="space-y-0.5 min-w-0">
-                            <div className="text-sm font-medium text-[var(--fg-primary)]">
+                            <div className="text-sm font-semibold text-[var(--fg-primary)]">
                               {item.title}
                             </div>
-                            <div className="truncate text-xs text-[var(--fg-muted)]">
+                            <div className="truncate text-xs text-[var(--fg-secondary)]">
                               {item.hint}
                             </div>
                           </div>
-                          <ArrowRight className="h-4 w-4 shrink-0 text-[var(--fg-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--fg-primary)]" />
+                          <ArrowRight className="h-4 w-4 shrink-0 text-[var(--fg-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--accent-primary)]" />
                         </button>
                       ))}
                     </div>
@@ -252,7 +254,7 @@ export function ChatWorkspace({
                         <button
                           type="button"
                           onClick={() => setActivePage("neurons")}
-                          className="inline-flex items-center gap-1.5 text-xs text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+                          className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
                         >
                           <Network className="h-3.5 w-3.5" />
                           <span>查看已积累的 {neuronsCount} 条记忆与专员网络 →</span>
@@ -297,13 +299,13 @@ export function ChatWorkspace({
             </div>
 
             {showJumpBottom && (
-              <div className="pointer-events-none absolute bottom-[136px] left-0 right-0 flex justify-center z-20">
+              <div className="pointer-events-none absolute bottom-[144px] left-0 right-0 flex justify-center z-20">
                 <button
                   type="button"
                   onClick={() => scrollToBottom(true)}
-                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-3 py-1.5 text-xs font-medium text-[var(--fg-primary)] shadow-md backdrop-blur transition hover:bg-[var(--bg-hover)] cursor-pointer"
+                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] shadow-[var(--shadow-dock)] backdrop-blur transition hover:bg-[var(--bg-sidebar)] cursor-pointer"
                 >
-                  <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-neural)]" />
+                  <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                   <span>回到最新</span>
                 </button>
               </div>
@@ -315,13 +317,13 @@ export function ChatWorkspace({
 
         {desktopInspectorOpen && (
           <>
-            <PanelResizeHandle aria-label="调整运行详情宽度" className="w-px bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent-neural)] focus-visible:bg-[var(--accent-neural)]" />
+            <PanelResizeHandle aria-label="调整运行详情宽度" className="w-px bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent-primary)] focus-visible:bg-[var(--accent-primary)]" />
             <Panel
               id="inspector"
               order={2}
-              defaultSize={28}
-              minSize={22}
-              maxSize={42}
+              defaultSize={30}
+              minSize={24}
+              maxSize={46}
             >
               <RightInspector onClose={closeInspector} onJumpToApproval={handleApprovalJump} />
             </Panel>

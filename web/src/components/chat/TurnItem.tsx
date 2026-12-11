@@ -2,6 +2,8 @@ import { useState } from "react";
 import {
   AlertTriangle,
   ArrowRight,
+  BookmarkCheck,
+  BookmarkPlus,
   Check,
   Copy,
   FileDiff,
@@ -25,6 +27,7 @@ import type {
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { cn, formatShortTime } from "@/lib/utils";
 import { MarkdownView } from "@/components/ui/MarkdownView";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { Badge, Button } from "@/components/ui/primitives";
 
 const TASK_STATUS_LABELS: Record<string, string> = {
@@ -41,15 +44,20 @@ const TASK_STATUS_LABELS: Record<string, string> = {
 function MarkdownReplyBlock({
   text,
   isStreaming = false,
+  isReplying = false,
   isDanger = false,
   createdAt,
 }: {
   text: string;
   isStreaming?: boolean;
+  isReplying?: boolean;
   isDanger?: boolean;
   createdAt?: string;
 }) {
   const [copied, setCopied] = useState(false);
+  const [pinnedToMemory, setPinnedToMemory] = useState(false);
+  const workingState = useNeuralStore((s) => s.latestDesktop?.memory_context?.working_state ?? s.memoryContext?.working_state);
+  const updateWorkingState = useNeuralStore((s) => s.updateWorkingState);
 
   const copyAll = async () => {
     try {
@@ -59,6 +67,21 @@ function MarkdownReplyBlock({
     } catch {
       // Ignore clipboard error
     }
+  };
+
+  const pinToMemory = async () => {
+    if (!workingState || pinnedToMemory) return;
+    const summary = text
+      .replace(/```[\s\S]*?```/g, " ")
+      .replace(/[#>*`_\-\[\]]+/g, " ")
+      .replace(/\s+/g, " ")
+      .trim()
+      .slice(0, 100);
+    if (!summary) return;
+    await updateWorkingState(workingState.topic_id, {
+      decisions: [...workingState.decisions, { text: summary }],
+    });
+    setPinnedToMemory(true);
   };
 
   return (
@@ -72,27 +95,53 @@ function MarkdownReplyBlock({
     >
       <MarkdownView text={text} variant="chat" streaming={isStreaming} />
 
-      {!isStreaming && (
-        <div className="mt-1 flex items-center gap-2.5 text-[11px] text-[var(--fg-muted)]">
-          {createdAt && <span className="font-mono">{formatShortTime(createdAt)}</span>}
+      {isReplying ? (
+        <div className="mt-2 inline-flex items-center gap-2 text-xs text-[var(--fg-muted)]">
+          <BrandLogo state="replying" size={18} />
+          <span>正在回复…</span>
+        </div>
+      ) : (
+        <div className="mt-2 flex items-center gap-3 text-xs text-[var(--fg-muted)]">
+          {createdAt && <span className="font-mono text-[11px] tabular-nums">{formatShortTime(createdAt)}</span>}
           <button
             type="button"
             onClick={() => void copyAll()}
-            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 opacity-0 transition group-hover/reply:opacity-100 hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] focus:opacity-100 cursor-pointer"
+            className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] cursor-pointer"
             title="复制回复内容"
           >
             {copied ? (
               <>
-                <Check className="h-3 w-3 text-[var(--status-ok)]" />
+                <Check className="h-3.5 w-3.5 text-[var(--status-ok)]" />
                 <span>已复制</span>
               </>
             ) : (
               <>
-                <Copy className="h-3 w-3" />
+                <Copy className="h-3.5 w-3.5" />
                 <span>复制</span>
               </>
             )}
           </button>
+          {workingState && !isDanger && (
+            <button
+              type="button"
+              onClick={() => void pinToMemory()}
+              disabled={pinnedToMemory}
+              className="inline-flex items-center gap-1 rounded px-1.5 py-0.5 transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] disabled:opacity-75 cursor-pointer"
+              title="将此结论要点存入当前任务记忆卡"
+            >
+              {pinnedToMemory ? (
+                <>
+                  <BookmarkCheck className="h-3.5 w-3.5 text-[var(--status-ok)]" />
+                  <span>已存入任务记忆</span>
+                </>
+              ) : (
+                <>
+                  <BookmarkPlus className="h-3.5 w-3.5" />
+                  <span>存入任务记忆</span>
+                </>
+              )}
+            </button>
+          )}
         </div>
       )}
     </div>
@@ -125,10 +174,10 @@ function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
   return (
     <div
       className={cn(
-        "overflow-hidden rounded-xl border transition-colors",
+        "overflow-hidden rounded-xl border transition-colors duration-150",
         selected
-          ? "border-[var(--accent-neural)] bg-[var(--accent-neural-soft)]"
-          : "border-[var(--border-subtle)] bg-[var(--bg-surface)]"
+          ? "border-2 border-[var(--accent-primary)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] hover:border-[var(--accent-primary)]/60"
       )}
     >
       <button
@@ -136,16 +185,16 @@ function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
         aria-pressed={selected}
         data-specialist-task-id={task.task_id}
         onClick={() => openSpecialistTask(task.task_id)}
-        className="group flex w-full min-w-0 items-center gap-2.5 px-3 py-2.5 text-left text-xs transition-colors cursor-pointer hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent-neural)]"
+        className="group flex w-full min-w-0 items-center gap-2.5 px-3.5 py-2.5 text-left text-xs transition-colors cursor-pointer hover:bg-[var(--bg-sidebar)]/60 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
       >
         {icon}
-        <span className="min-w-0 truncate font-medium text-[var(--fg-primary)]">
+        <span className="min-w-0 truncate text-[13px] font-semibold text-[var(--fg-primary)]">
           {task.organ_status === "trial" ? "试用专员 · " : ""}{task.organ_name}
         </span>
         {Boolean(task.followup_timeline?.some((attempt) => attempt.round > 0)) && (
-          <span className="shrink-0 text-[11px] text-[var(--fg-secondary)]">已追派</span>
+          <span className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)]">已追派</span>
         )}
-        <span className="min-w-0 flex-1 truncate text-[var(--fg-secondary)]">{summary}</span>
+        <span className="min-w-0 flex-1 truncate text-[13px] text-[var(--fg-secondary)]">{summary}</span>
         {active && (
           <span
             role="button"
@@ -174,7 +223,7 @@ function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
                 }
               }
             }}
-            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-danger)] hover:opacity-90"
+            className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-danger-ink)] hover:opacity-90"
           >
             <Square className="h-2.5 w-2.5 fill-current" />
             <span>{stopping ? "停止中" : "停止"}</span>
@@ -195,14 +244,14 @@ function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
                 openBoard(task.task_id, false);
               }
             }}
-            className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-primary)] transition hover:border-[var(--accent-neural)] hover:text-[var(--accent-neural)]"
+            className="shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-primary)] transition hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)]"
           >
             协作看板
           </span>
         )}
-        <span className="flex shrink-0 items-center gap-1 font-medium text-[var(--accent-neural)]">
-          {active ? "查看实况" : "查看回放"}
-          <ArrowRight aria-hidden className="h-3 w-3" />
+        <span className="flex shrink-0 items-center gap-1 text-[13px] font-medium text-[var(--accent-primary)]">
+          {selected ? "已展开" : active ? "查看实况" : "查看回放"}
+          <ArrowRight aria-hidden className="h-3.5 w-3.5" />
         </span>
       </button>
       {recentFeed.length > 0 && (
@@ -314,7 +363,7 @@ function parseBaselineInstruction(raw: string): ParsedBaselineInfo | null {
   return { branch, directory, scope, samples };
 }
 
-function ApprovalGateCard({
+export function ApprovalGateCard({
   approval,
   onResolve,
   onViewPatch,
@@ -718,20 +767,20 @@ export function TurnItem({
       {/* User Prompt */}
       {turn.userText && (
         <div className="flex flex-col items-end gap-1.5">
-          <div className="max-w-[84%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-4 py-2.5 text-sm leading-relaxed text-[var(--fg-primary)]">
+          <div className="max-w-[82%] rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-container-high)] px-4.5 py-3 text-[14px] leading-relaxed text-[var(--fg-primary)]">
             <div className="whitespace-pre-wrap break-words">
               {turn.userText}
             </div>
           </div>
           {turn.attachments && turn.attachments.length > 0 && (
-            <div className="flex max-w-[84%] flex-wrap justify-end gap-1.5">
+            <div className="flex max-w-[82%] flex-wrap justify-end gap-1.5">
               {turn.attachments.map((att, idx) => (
                 <span
                   key={`${att.attachment_id || att.rel_path}-${idx}`}
                   title={att.rel_path}
-                  className="inline-flex items-center gap-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-0.5 text-[11px] text-[var(--fg-secondary)]"
+                  className="inline-flex items-center gap-1 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-0.5 text-[11px] text-[var(--fg-secondary)]"
                 >
-                  <Paperclip className="h-3 w-3 text-[var(--accent-neural)]" />
+                  <Paperclip className="h-3 w-3 text-[var(--accent-primary)]" />
                   <span className="max-w-[160px] truncate">{att.name}</span>
                 </span>
               ))}
@@ -742,32 +791,41 @@ export function TurnItem({
 
       {/* Agent Stream in Natural Chronological Order */}
       {hasAgentContent && (
-        <div className="space-y-3 pl-0.5">
-          {/* 1. Subtle Applied Habits Pill (only shown when habits actually matched, zero noise on normal chat) */}
+        <div className="space-y-3.5 pl-0.5">
+          {/* 1. Referenced Preferences Strip (Progressive Disclosure) */}
           {recalledHabits.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 text-xs text-[var(--fg-muted)]">
-              <Sparkles className="h-3 w-3 shrink-0 text-[var(--accent-neural)]" />
-              <span>已参考偏好：</span>
-              {recalledHabits.map((h) => (
-                <button
-                  key={h.neuron.neuron_id}
-                  type="button"
-                  onClick={() => selectNeuron(h.neuron.neuron_id, true)}
-                  title={h.neuron.core_summary}
-                  className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-1.5 py-0.5 text-[11px] text-[var(--fg-secondary)] hover:border-[var(--accent-neural)] hover:text-[var(--fg-primary)] transition cursor-pointer"
-                >
-                  {h.neuron.title}
-                </button>
-              ))}
+            <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3.5 py-2 text-xs">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <span className="inline-flex items-center gap-1 font-medium text-[var(--accent-primary)]">
+                  <Sparkles className="h-3.5 w-3.5 shrink-0" />
+                  <span>已参考 {recalledHabits.length} 条长期偏好</span>
+                </span>
+                {recalledHabits.map((h, idx) => (
+                  <button
+                    key={h.neuron.neuron_id}
+                    type="button"
+                    onClick={() => selectNeuron(h.neuron.neuron_id, true)}
+                    title={h.neuron.core_summary}
+                    className={cn(
+                      "rounded-full px-2.5 py-0.5 text-xs font-medium transition cursor-pointer",
+                      idx === 0
+                        ? "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)] hover:opacity-90"
+                        : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:border-[var(--accent-primary)] hover:text-[var(--fg-primary)]"
+                    )}
+                  >
+                    {h.neuron.title}
+                  </button>
+                ))}
+              </div>
               <button
                 type="button"
                 onClick={() => {
                   setRightPanelTab("memory");
                   openMemory(true);
                 }}
-                className="ml-1 text-[11px] text-[var(--fg-muted)] hover:text-[var(--fg-primary)] cursor-pointer"
+                className="font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
               >
-                详情 →
+                查看图谱 →
               </button>
             </div>
           )}
@@ -814,12 +872,13 @@ export function TurnItem({
             <MarkdownReplyBlock
               text={displayedText}
               isStreaming={isStreaming}
+              isReplying={isStreaming || Boolean(turn.pending && displayedText)}
               isDanger={turn.replyLamp === "red" && approvalList.length === 0}
               createdAt={turn.replyCreatedAt}
             />
           ) : turn.pending ? (
             <div className="inline-flex items-center gap-2.5 py-1.5 text-xs">
-              <span className="synaptic-dot-breathe inline-block h-1.5 w-1.5 rounded-full bg-[var(--accent-neural)]" />
+              <BrandLogo state="thinking" size={20} />
               <span className="text-shimmer font-medium tracking-tight">
                 {shimmerStatusText}
               </span>

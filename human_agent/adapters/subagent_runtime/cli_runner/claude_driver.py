@@ -12,12 +12,14 @@ from human_agent.core.spinal_guard import default_cli_rules
 from .driver import CliInvocation, ConfiguredDriver, StreamEvent, event_field, event_object, object_event
 
 _TOOL_KINDS = {"Read": "read", "Edit": "write", "Write": "write", "Bash": "command", "Grep": "search", "Glob": "search"}
+_TOOL_ACTIONS = {"Read": "read", "Glob": "list", "Grep": "search", "Bash": "shell", "Edit": "write", "Write": "write"}
 
 
 class ClaudeDriver(ConfiguredDriver):
     cli_name = "claude"
 
     def prepare(self, run: CliInvocation) -> dict[str, str]:
+        model_settings = run.settings or self.settings
         config = self.state_directory(run.state_dir, "claude")
         entrypoint = config / "ha_tool_guard.py"
         self.save_private_file(entrypoint, Path(__file__).with_name("hook.py").read_text(encoding="utf-8"))
@@ -33,23 +35,32 @@ class ClaudeDriver(ConfiguredDriver):
         return {
             "CLAUDE_CONFIG_DIR": str(config),
             "CLAUDE_CODE_TMPDIR": str(run.state_dir / "tmp"),
-            "ANTHROPIC_BASE_URL": self.settings.base_url.removesuffix("/v1"),
-            "ANTHROPIC_AUTH_TOKEN": self.settings.token,
+            "ANTHROPIC_BASE_URL": model_settings.base_url.removesuffix("/v1"),
+            "ANTHROPIC_AUTH_TOKEN": model_settings.token,
             "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC": "1",
             "HA_CLI_HOOK_LOG": str(run.state_dir / "hook_denials.jsonl"),
         }
 
     def build_command(self, run: CliInvocation) -> list[str]:
-        tools = "Read,Glob,Grep,Bash" if run.read_only else "Read,Glob,Grep,Bash,Edit,Write"
+        settings = run.settings or self.settings
+        tools = ",".join(
+            tool for tool, action in _TOOL_ACTIONS.items()
+            if action not in run.denied_actions and not (run.read_only and action == "write")
+        )
         command = [
-            str(self.settings.executable), "-p", "--output-format", "stream-json", "--verbose",
+            str(settings.executable), "-p", "--output-format", "stream-json", "--verbose",
             "--setting-sources", "user", "--strict-mcp-config", "--permission-mode", "dontAsk",
+            "--mcp-config", '{"mcpServers":{}}', "--disable-slash-commands", "--no-chrome",
             "--include-hook-events", "--include-partial-messages", "--tools", tools, "--allowedTools", tools,
-            "--model", self.settings.model,
+            "--model", settings.model,
         ]
+        if run.max_steps is not None:
+            command += ["--max-turns", str(run.max_steps)]
+        if run.reasoning_effort:
+            command += ["--effort", run.reasoning_effort]
         if run.session_id:
             command += ["--resume", run.session_id]
-        return [*command, "--", run.prompt]
+        return [*command, *run.extra_args, "--", *([] if run.prompt_on_stdin else [run.prompt])]
 
     def parse_stream_line(self, line: str) -> StreamEvent | list[StreamEvent] | None:
         event = object_event(line)
@@ -77,14 +88,14 @@ class ClaudeDriver(ConfiguredDriver):
             case "result", _:
                 failed = bool(event.get("is_error"))
                 return StreamEvent(text=None if failed else event_field(event, "result"), session_id=session,
-                                   finished=not failed, failed=failed)
+                                   finished=not failed, failed=failed, step_limit_reached=event.get("subtype") == "error_max_turns")
         return None
 
     @staticmethod
     def _partial_text(event: dict, session: str | None) -> StreamEvent | None:
         match event.get("type"):
             case "message_start":
-                return StreamEvent(session_id=session, text_reset=True)
+                return StreamEvent(session_id=session, text_reset=True, step=True)
             case "content_block_start":
                 content = event_object(event, "content_block")
                 if content.get("type") == "text":

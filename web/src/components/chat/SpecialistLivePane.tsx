@@ -174,24 +174,50 @@ function WorkTicket({ request, step }: { request: string; step?: TaskStep }) {
 
 function Timeline({ entries, structured }: { entries: TimelineEntry[]; structured: boolean }) {
   return (
-    <section className="min-w-0 space-y-2.5">
-      <h3 className="text-xs font-semibold text-[var(--fg-primary)]">{structured ? "工具步骤" : "执行记录"}</h3>
-      <ol className="space-y-0.5">
-        {entries.map(({ id, status, title, detail, ts }) => {
+    <section className="min-w-0 space-y-3">
+      <h3 className="text-xs font-semibold text-[var(--fg-primary)]">{structured ? "执行步骤时间线" : "执行记录"}</h3>
+      <ol className="space-y-0">
+        {entries.map(({ id, status, title, detail, ts }, index) => {
           const { label, Icon, color } = TIMELINE_STATUS[status];
           const time = formatShortTime(ts);
           return (
-            <li key={id} className="relative flex min-w-0 gap-2.5 pb-2.5 last:pb-0 after:absolute after:bottom-0 after:left-[7px] after:top-[19px] after:w-px after:bg-[var(--border-subtle)] last:after:hidden">
-              <Icon className={cn("relative z-10 mt-0.5 size-[15px] shrink-0", color)} aria-hidden="true" />
-              <div className="min-w-0 flex-1 [overflow-wrap:anywhere]">
+            <li key={id} className="relative flex min-w-0 gap-3 pb-3.5 last:pb-0">
+              <div className="flex flex-col items-center">
+                <span
+                  className={cn(
+                    "relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] tabular-nums",
+                    status === "running"
+                      ? "border-[var(--accent-primary-container)] bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
+                      : status === "done"
+                      ? "border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)]"
+                      : status === "error"
+                      ? "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)]"
+                      : "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-secondary)]"
+                  )}
+                >
+                  {status === "running" || status === "error" ? (
+                    <Icon className={cn("size-3.5", color)} aria-hidden="true" />
+                  ) : (
+                    <span>{index + 1}</span>
+                  )}
+                </span>
+                {index < entries.length - 1 && (
+                  <div className="my-1 w-px flex-1 bg-[var(--border-subtle)]" aria-hidden="true" />
+                )}
+              </div>
+              <div className="min-w-0 flex-1 space-y-1 pt-0.5 [overflow-wrap:anywhere]">
                 <div className="flex items-baseline justify-between gap-2">
-                  <p className="min-w-0 text-xs font-medium leading-relaxed text-[var(--fg-primary)]">
+                  <p className="min-w-0 text-xs font-semibold leading-relaxed text-[var(--fg-primary)]">
                     <span className="sr-only">{label}，</span>
                     {title}
                   </p>
-                  {time && <time dateTime={ts} className="shrink-0 font-mono text-[10px] text-[var(--fg-secondary)]">{time}</time>}
+                  {time && <time dateTime={ts} className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">{time}</time>}
                 </div>
-                {detail && detail !== title && <p className="whitespace-pre-wrap text-xs leading-relaxed text-[var(--fg-secondary)]">{detail}</p>}
+                {detail && detail !== title && (
+                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-[var(--fg-secondary)] whitespace-pre-wrap">
+                    {detail}
+                  </div>
+                )}
               </div>
             </li>
           );
@@ -385,16 +411,32 @@ function TaskLiveView({
     if (following) setHasNewOutput(false);
   };
 
+  const shortTaskId = task.task_id.length > 10 ? task.task_id.slice(0, 10) : task.task_id;
+  const roundCount = Math.max(1, task.followup_timeline?.length ?? 1);
+  const stepMetricCount = steps.length > 0 ? steps.length : entries.length;
+
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="shrink-0 space-y-2.5 border-b border-[var(--border-subtle)] px-3.5 py-3">
-        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-1.5">
-          <h2 className="flex min-w-0 items-center gap-1.5 text-sm font-semibold text-[var(--fg-primary)]">
-            <Cpu className="size-4 shrink-0 text-[var(--accent-neural)]" aria-hidden="true" />
-            <span className="min-w-0 [overflow-wrap:anywhere]">{task.organ_name || "专员"}</span>
-          </h2>
+      <div className="shrink-0 space-y-3 border-b border-[var(--border-subtle)] px-4 py-3.5">
+        <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-2">
+          <div className="flex min-w-0 items-center gap-2.5">
+            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]">
+              <Cpu className="size-4.5" aria-hidden="true" />
+            </span>
+            <div className="min-w-0">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <h2 className="min-w-0 text-[13px] font-semibold text-[var(--fg-primary)] [overflow-wrap:anywhere]">
+                  {task.organ_name || "专员"} · {task.status === "running" ? "执行实况" : "执行回放"}
+                </h2>
+                <Badge tone={status.tone} role="status">{status.label}</Badge>
+              </div>
+              <div className="mt-0.5 flex flex-wrap items-center gap-2 font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+                <span>工单 #{shortTaskId}</span>
+                {task.started_at && <span>· {formatShortTime(task.started_at)}</span>}
+              </div>
+            </div>
+          </div>
           <div className="flex shrink-0 items-center gap-1.5">
-            <Badge tone={status.tone} className="text-[var(--fg-primary)]" role="status">{status.label}</Badge>
             {task.status === "running" && Number.isFinite(started) && <ElapsedTime key={started} started={started} />}
             {(task.status === "running" || task.status === "held") && (
               <Button
@@ -418,6 +460,26 @@ function TaskLiveView({
                 <span>{cancelling ? "停止中" : "停止"}</span>
               </Button>
             )}
+          </div>
+        </div>
+
+        {/* Execution Summary Metrics Strip */}
+        <div className="grid grid-cols-4 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-[11px]">
+          <div className="flex flex-col">
+            <span className="text-[var(--fg-muted)]">当前状态</span>
+            <span className="font-medium text-[var(--fg-primary)]">{status.label}</span>
+          </div>
+          <div className="flex flex-col">
+            <span className="text-[var(--fg-muted)]">记录步数</span>
+            <span className="font-mono font-medium tabular-nums text-[var(--fg-primary)]">{stepMetricCount} 步</span>
+          </div>
+          <div className="flex flex-col">
+            <span className="text-[var(--fg-muted)]">产出文件</span>
+            <span className="font-mono font-medium tabular-nums text-[var(--status-ok)]">{displayedPaths.length} 份</span>
+          </div>
+          <div className="flex flex-col">
+            <span className="text-[var(--fg-muted)]">派单轮次</span>
+            <span className="font-mono font-medium tabular-nums text-[var(--fg-primary)]">{roundCount} 轮</span>
           </div>
         </div>
 

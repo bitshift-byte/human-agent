@@ -20,10 +20,10 @@ type SubView = "graph" | "directory";
 type TypeFilter = "all" | "habit" | "concept" | "organ" | "peer";
 
 const TYPE_LABELS: Record<string, string> = {
-  concept: "概念",
-  habit: "偏好",
-  organ: "专员",
-  peer: "同伴",
+  concept: "主题概念",
+  habit: "长期偏好",
+  organ: "手脚专员",
+  peer: "协作同伴",
 };
 
 export function NeuronsPage() {
@@ -88,53 +88,57 @@ export function NeuronsPage() {
   const activeSynCount = synapses.filter((s) => s.status === "active").length;
   const trialSynCount = synapses.filter((s) => s.status === "trial").length;
   const expiredSynCount = synapses.filter((s) => s.status === "expired").length;
+
+  const habitCount = neurons.filter((n) => n.neuron_type === "habit").length;
+  const conceptCount = neurons.filter((n) => n.neuron_type === "concept").length;
+  const organCount = neurons.filter((n) => n.neuron_type === "organ").length;
   const peerCount = neurons.filter((n) => n.neuron_type === "peer").length;
 
-  const filterItems: Array<{ id: TypeFilter; label: string }> = [
-    { id: "all", label: "全部" },
-    { id: "habit", label: "长期偏好" },
-    { id: "concept", label: "主题概念" },
-    { id: "organ", label: "手脚专员" },
-    ...(peerCount > 0 ? [{ id: "peer" as const, label: "协作同伴" }] : []),
+  const filterItems: Array<{ id: TypeFilter; label: string; count: number }> = [
+    { id: "all", label: "全部", count: neurons.length },
+    { id: "habit", label: "长期偏好", count: habitCount },
+    { id: "concept", label: "主题概念", count: conceptCount },
+    { id: "organ", label: "手脚专员", count: organCount },
+    ...(peerCount > 0 ? [{ id: "peer" as const, label: "协作同伴", count: peerCount }] : []),
   ];
 
   return (
-    <div className="flex-1 overflow-y-auto px-4 py-5 sm:px-7">
-      <div className="mx-auto max-w-6xl space-y-4">
+    <div className="flex-1 overflow-y-auto px-5 py-6 sm:px-8">
+      <div className="mx-auto max-w-[90rem] space-y-5">
         {/* Page Header */}
-        <div className="flex flex-wrap items-end justify-between gap-3">
+        <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1">
-            <h1 className="text-lg font-semibold tracking-tight text-[var(--fg-primary)]">
-              记忆与图谱
-            </h1>
-            <p className="text-xs text-[var(--fg-secondary)]">
-              查看系统记住的长期偏好、主题概念与专员关联权重；常用的经验会自动加固，失效的会在整理时清理。
+            <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+              神经突触与记忆图谱
+            </h2>
+            <p className="text-[14px] text-[var(--fg-secondary)]">
+              查看系统记住的长期偏好、主题概念与专员关联权重；常用经验会自动加固，失效连接在整理时清理。
             </p>
           </div>
 
-          <div className="flex flex-wrap items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2.5">
             <Button
               variant="secondary"
-              size="xs"
+              size="sm"
               disabled={isSleeping}
               onClick={() => void runSleepCycle()}
             >
               {isSleeping ? (
-                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+                <Loader2 className="h-4 w-4 animate-spin" />
               ) : (
-                <Moon className="h-3.5 w-3.5" />
+                <Moon className="h-4 w-4" />
               )}
               <span>{isSleeping ? "正在整理..." : "立即整理记忆"}</span>
             </Button>
 
-            <div className="flex items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-0.5 text-xs">
+            <div className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-1 text-xs">
               <button
                 type="button"
                 onClick={() => setSubView("graph")}
                 className={cn(
-                  "flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition cursor-pointer",
+                  "flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer",
                   subView === "graph"
-                    ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-2xs"
+                    ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-[var(--shadow-card)]"
                     : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                 )}
               >
@@ -145,9 +149,9 @@ export function NeuronsPage() {
                 type="button"
                 onClick={() => setSubView("directory")}
                 className={cn(
-                  "flex items-center gap-1.5 rounded-md px-2.5 py-1 font-medium transition cursor-pointer",
+                  "flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer",
                   subView === "directory"
-                    ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-2xs"
+                    ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-[var(--shadow-card)]"
                     : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                 )}
               >
@@ -160,123 +164,130 @@ export function NeuronsPage() {
 
         {/* Sleep Consolidation Report Banner */}
         {latestSleepReport && (
-          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent-neural)]/45 bg-[var(--accent-neural-soft)] px-4 py-3 text-xs">
+          <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--accent-primary-container)]/50 bg-[var(--accent-neural-soft)] px-4 py-3 text-xs">
             <div className="space-y-0.5">
-              <div className="font-semibold text-[var(--fg-primary)]">
+              <div className="font-semibold text-[var(--accent-neural-ink)]">
                 记忆整理已完成
               </div>
               <div className="text-[var(--fg-secondary)]">
                 {latestSleepReport.summary}（新增经验{" "}
-                <strong className="font-mono">
+                <strong className="font-mono tabular-nums">
                   {latestSleepReport.distilled_count}
                 </strong>{" "}
                 · 合并同类{" "}
-                <strong className="font-mono">
+                <strong className="font-mono tabular-nums">
                   {latestSleepReport.merged_count}
                 </strong>{" "}
                 · 衰减{" "}
-                <strong className="font-mono">
+                <strong className="font-mono tabular-nums">
                   {latestSleepReport.decayed_count}
                 </strong>{" "}
                 · 清理{" "}
-                <strong className="font-mono">
+                <strong className="font-mono tabular-nums">
                   {latestSleepReport.pruned_count}
                 </strong>
                 ）
               </div>
             </div>
-            <Button variant="ghost" size="icon" onClick={dismissSleepReport}>
+            <Button variant="ghost" size="icon" onClick={dismissSleepReport} aria-label="关闭整理报告">
               <X className="h-4 w-4" />
             </Button>
           </div>
         )}
 
-        {/* Metrics Strip */}
-        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4 text-xs">
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-            <div className="text-[var(--fg-muted)]">记忆与节点总数</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--fg-primary)]">
+        {/* 4 KPI Metric Cards */}
+        <section aria-label="图谱统计指标" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">记忆与节点总数</div>
+            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--fg-primary)]">
               {neurons.length}
             </div>
           </div>
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-            <div className="text-[var(--fg-muted)]">正式生效连接</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--status-ok)]">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">正式生效连接</div>
+            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--status-ok)]">
               {activeSynCount}
             </div>
           </div>
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-            <div className="text-[var(--fg-muted)]">观察试用中</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--accent-neural)]">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">观察试用中</div>
+            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--status-warn)]">
               {trialSynCount}
             </div>
           </div>
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3">
-            <div className="text-[var(--fg-muted)]">已停用历史连线</div>
-            <div className="mt-1 font-mono text-xl font-semibold text-[var(--fg-muted)]">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+            <div className="text-xs font-medium text-[var(--fg-secondary)]">已停用历史连线</div>
+            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--fg-muted)]">
               {expiredSynCount}
             </div>
           </div>
-        </div>
+        </section>
 
-        {/* Filter Bar */}
-        <div className="flex flex-wrap items-center justify-between gap-2.5 text-xs">
-          <div className="flex flex-wrap items-center gap-1.5">
-            <span className="mr-1 inline-flex items-center gap-1 text-[var(--fg-muted)]">
+        {/* Filter Chips & Edge Legend */}
+        <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex flex-wrap items-center gap-2">
+            <span className="mr-0.5 inline-flex items-center gap-1 text-[var(--fg-muted)]">
               <ListFilter className="h-3.5 w-3.5" />
-              <span>分类：</span>
+              <span>分类</span>
             </span>
-            {filterItems.map((f) => (
-              <button
-                key={f.id}
-                type="button"
-                onClick={() => setTypeFilter(f.id)}
-                className={cn(
-                  "rounded-lg border px-2.5 py-1 font-medium transition cursor-pointer",
-                  typeFilter === f.id
-                    ? "border-[var(--fg-primary)] bg-[var(--bg-surface)] text-[var(--fg-primary)]"
-                    : "border-[var(--border-subtle)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
-                )}
-              >
-                {f.label}
-              </button>
-            ))}
+            {filterItems.map((f) => {
+              const selected = typeFilter === f.id;
+              return (
+                <button
+                  key={f.id}
+                  type="button"
+                  aria-pressed={selected}
+                  onClick={() => setTypeFilter(f.id)}
+                  className={cn(
+                    "inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 font-medium transition-colors duration-150 tabular-nums cursor-pointer",
+                    selected
+                      ? "bg-[var(--accent-inverse)] text-[var(--accent-inverse-fg)] shadow-[var(--shadow-card)]"
+                      : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-primary)] hover:bg-[var(--bg-sidebar)]"
+                  )}
+                >
+                  <span>{f.label}</span>
+                  <span className={cn("font-mono text-[11px]", selected ? "opacity-80" : "text-[var(--fg-muted)]")}>
+                    ({f.count})
+                  </span>
+                </button>
+              );
+            })}
           </div>
 
           {subView === "graph" ? (
-            <div className="flex flex-wrap items-center gap-3 text-[11px] text-[var(--fg-muted)]">
+            <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--fg-secondary)]">
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-0.5 w-3.5 bg-[var(--border-strong)]" />
+                <span className="inline-block w-4 border-t-2 border-[var(--status-ok)]" />
                 <span>正式连接</span>
               </span>
               <span className="inline-flex items-center gap-1.5">
-                <span className="inline-block h-0.5 w-3.5 border-t-2 border-dashed border-[var(--accent-neural)]" />
+                <span className="inline-block w-4 border-t-2 border-dashed border-[var(--status-warn)]" />
                 <span>试用期</span>
               </span>
               {expiredSynCount > 0 && (
                 <button
                   type="button"
                   onClick={() => setShowExpired((v) => !v)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+                  className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1 text-xs font-medium text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
                 >
                   {showExpired ? (
-                    <Eye className="h-3 w-3" />
+                    <Eye className="h-3.5 w-3.5" />
                   ) : (
-                    <EyeOff className="h-3 w-3" />
+                    <EyeOff className="h-3.5 w-3.5" />
                   )}
                   <span>{showExpired ? "显示已停用" : "隐藏已停用"}</span>
                 </button>
               )}
             </div>
           ) : (
-            <div className="relative w-full sm:w-64">
-              <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--fg-muted)]" />
+            <div className="relative w-full sm:w-72">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[var(--fg-muted)]" />
               <input
-                type="text"
+                type="search"
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索名称、关键词或内容..."
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-8 pr-3 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--border-strong)] focus:outline-none"
+                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-8.5 pr-3 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
               />
             </div>
           )}
@@ -306,17 +317,17 @@ export function NeuronsPage() {
             </div>
           </div>
         ) : (
-          <div className="overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
             <div className="overflow-x-auto">
               <table className="w-full border-collapse text-left text-xs">
                 <thead>
-                  <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[11px] font-medium text-[var(--fg-muted)]">
-                    <th className="px-4 py-2.5">名称</th>
-                    <th className="px-3 py-2.5">分类</th>
-                    <th className="px-3 py-2.5">触发关键词</th>
-                    <th className="px-3 py-2.5">内容摘要</th>
-                    <th className="px-3 py-2.5 text-right">命中次数</th>
-                    <th className="px-4 py-2.5 text-right">最近使用</th>
+                  <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-xs font-medium text-[var(--fg-secondary)]">
+                    <th className="px-4 py-3">名称</th>
+                    <th className="px-3 py-3">分类</th>
+                    <th className="px-3 py-3">触发关键词</th>
+                    <th className="px-3 py-3">内容摘要</th>
+                    <th className="px-3 py-3 text-right">命中次数</th>
+                    <th className="px-4 py-3 text-right">最近使用</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-[var(--border-subtle)]">
@@ -327,36 +338,38 @@ export function NeuronsPage() {
                         selectNeuron(n.neuron_id);
                         setSubView("graph");
                       }}
-                      className="cursor-pointer transition-colors hover:bg-[var(--bg-hover)]"
+                      className="cursor-pointer transition-colors hover:bg-[var(--bg-sidebar)]/75"
                     >
-                      <td className="px-4 py-2.5 font-medium text-[var(--fg-primary)]">
+                      <td className="px-4 py-3 font-semibold text-[var(--fg-primary)]">
                         {n.title}
                       </td>
-                      <td className="px-3 py-2.5">
+                      <td className="px-3 py-3">
                         <Badge
                           tone={
                             n.neuron_type === "habit"
                               ? "neural"
                               : n.neuron_type === "organ"
                               ? "ok"
+                              : n.neuron_type === "concept"
+                              ? "tertiary"
                               : "neutral"
                           }
                         >
                           {TYPE_LABELS[n.neuron_type] ?? n.neuron_type}
                         </Badge>
                       </td>
-                      <td className="max-w-[220px] px-3 py-2.5 text-[var(--fg-secondary)]">
-                        <div className="truncate">
+                      <td className="max-w-[220px] px-3 py-3 text-[var(--fg-secondary)]">
+                        <div className="truncate font-mono text-[11px]">
                           {n.trigger_cues.join("、") || "—"}
                         </div>
                       </td>
-                      <td className="max-w-md px-3 py-2.5 text-[var(--fg-secondary)]">
+                      <td className="max-w-md px-3 py-3 text-[var(--fg-secondary)]">
                         <div className="line-clamp-2">{n.core_summary}</div>
                       </td>
-                      <td className="px-3 py-2.5 text-right font-mono text-[var(--fg-primary)]">
+                      <td className="px-3 py-3 text-right font-mono tabular-nums text-[var(--fg-primary)]">
                         {n.activation_count}
                       </td>
-                      <td className="px-4 py-2.5 text-right text-[var(--fg-muted)]">
+                      <td className="px-4 py-3 text-right text-[var(--fg-muted)]">
                         {formatRelativeTime(n.last_activated_at)}
                       </td>
                     </tr>
@@ -365,9 +378,9 @@ export function NeuronsPage() {
                     <tr>
                       <td
                         colSpan={6}
-                        className="py-10 text-center text-[var(--fg-muted)]"
+                        className="py-12 text-center text-sm text-[var(--fg-muted)]"
                       >
-                        没有找到匹配的记录
+                        没有找到匹配的记忆节点，请尝试清空检索关键词或切换分类。
                       </td>
                     </tr>
                   )}

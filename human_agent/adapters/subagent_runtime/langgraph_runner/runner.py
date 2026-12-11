@@ -14,20 +14,25 @@ from uuid import UUID
 
 import httpx
 from langchain.agents import create_agent
-from langchain.agents.middleware import wrap_tool_call
+from langchain.agents.middleware import ModelCallLimitMiddleware, wrap_tool_call
+from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, ToolMessage
 from langchain_core.tools import ToolException, tool
 from langchain_openai import ChatOpenAI
+from langgraph.errors import GraphRecursionError
 
-from human_agent.adapters.mcp import build_mcp_tools
-from human_agent.adapters.skills import build_skill_tools
-from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools
+from human_agent.adapters.mcp import build_mcp_tools, mcp_target_allowed, mcp_tool_is_read_only
+from human_agent.adapters.memory_markdown import SpecialistMemory, fit_memory_context, render_ticket_context
+from human_agent.adapters.skills import build_skill_tools, preload_skill_markdown
+from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools, render_pinned_references
 from human_agent.adapters.subagent_runtime.command_sandbox import command_refusal
 from human_agent.contracts import (
-    SubAgentRunOutput, TaskContextPack, TaskTextFilter, display_command_summary, display_tool_path,
+    ModelProfileCredentials, OrganRuntimeConfig, SubAgentRunOutput, TaskContextPack, TaskTextFilter,
+    display_command_summary, display_tool_path, estimate_text_tokens,
     sanitize_deliverable_text, select_specialist_prose, visible_task_text,
 )
+from human_agent.core.dynamic_organs import effective_scope_paths
 
 from human_agent.ports import CommandSandboxPort, MCPRegistryPort, SkillRegistryPort
 
@@ -56,6 +61,8 @@ TOOL_LABELS = {
     "skill_search": "搜索外部技能",
     "skill_load": "加载技能手册",
     "skill_read_reference": "读取技能参考",
+    "organ_memory_recall": "检索专员记忆",
+    "save_organ_memory": "记录私有记忆",
 }
 TOOL_KINDS = {
     "list_workspace_dir": "search",
@@ -75,6 +82,8 @@ TOOL_KINDS = {
     "skill_search": "search",
     "skill_load": "read",
     "skill_read_reference": "read",
+    "organ_memory_recall": "read",
+    "save_organ_memory": "write",
 }
 _READ_ONLY = re.compile(
     r"(?:只读|只(?:能)?读取|不(?:要|允许)?(?:更改|改动|修改|改|写入|创建)(?:任何)?(?:项目)?文件)|"
@@ -120,6 +129,11 @@ class _TaskProgress(AsyncCallbackHandler):
         if self._required_sources:
             return self._required_sources <= self._confirmed_sources
         return bool(self._confirmed_sources)
+
+    def accept_loaded_skill_source(self, skill_id: str) -> None:
+        """Accept a verified Skill ID without substituting for a named file or URL."""
+        if not self._required_sources and skill_id == self._source_label.strip().strip("《》「」`"):
+            self._confirmed_sources.add(skill_id)
 
     async def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
         self.reset_draft()
@@ -266,6 +280,9 @@ class LangGraphSubAgentRuntime:
         command_sandbox: CommandSandboxPort | None = None,
         mcp_registry: MCPRegistryPort | None = None,
         skill_registry: SkillRegistryPort | None = None,
+        specialist_memory: SpecialistMemory | None = None,
+        resolve_model_profile: Callable[[str], ModelProfileCredentials] | None = None,
+        skill_roots: Collection[Path] = (),
     ) -> None:
         self._workspace = workspace_dir
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
@@ -282,6 +299,9 @@ class LangGraphSubAgentRuntime:
         self._command_sandbox = command_sandbox
         self._mcp_registry = mcp_registry
         self._skill_registry = skill_registry
+        self._specialist_memory = specialist_memory
+        self._resolve_model_profile = resolve_model_profile
+        self._skill_roots = tuple(skill_roots)
         self._logs_dir = logs_dir if logs_dir is not None else workspace_dir / "data" / "logs"
         self._logical_log_prefix = logical_log_prefix
         self._artifacts_dir = artifacts_dir
@@ -305,22 +325,41 @@ class LangGraphSubAgentRuntime:
         board_path: str | None = None,
         notes_path: str | None = None,
         allowed_tools: Collection[str] | None = None,
+        organ_config: OrganRuntimeConfig | None = None,
+        quiet: bool = False,
+        approved_command: str | None = None,
     ) -> SubAgentRunOutput:
-        self._logs_dir.mkdir(parents=True, exist_ok=True)
         trace_file = self._logs_dir / f"{task_id}_react_trace.json"
-        trace_path = (f"{self._logical_log_prefix}/{trace_file.name}" if self._logical_log_prefix
-                      else trace_file.relative_to(self._workspace).as_posix()
-                      if trace_file.is_relative_to(self._workspace) else None)
+        trace_path = None
+        if not quiet:
+            self._logs_dir.mkdir(parents=True, exist_ok=True)
+            trace_path = (f"{self._logical_log_prefix}/{trace_file.name}" if self._logical_log_prefix
+                          else trace_file.relative_to(self._workspace).as_posix()
+                          if trace_file.is_relative_to(self._workspace) else None)
 
-        if not self._api_key:
+        runtime_config = organ_config or OrganRuntimeConfig()
+        model_options, execution = runtime_config.model, runtime_config.execution
+        credentials = ModelProfileCredentials(self._api_key, self._base_url, self._model)
+        if self._resolve_model_profile is not None:
+            try:
+                credentials = self._resolve_model_profile(model_options.provider_profile or "primary")
+            except ValueError as exc:
+                notice = str(exc) if model_options.provider_profile else "当前处于离线模式，请在系统设置中连接模型。"
+                return SubAgentRunOutput(False, notice, exit_code=-1)
+        elif model_options.provider_profile is not None:
+            return SubAgentRunOutput(False, "模型档位不可用，请检查系统设置。", exit_code=-1)
+        if not credentials.api_key:
             return SubAgentRunOutput(False, "当前处于离线模式，连接模型后才能运行专员。")
+        model_name = model_options.model or credentials.model
+        if not model_name:
+            return SubAgentRunOutput(False, "模型档位未设置模型，请在系统设置或专员配置中填写。", exit_code=-1)
 
         def emit(text: str) -> None:
-            if self._on_progress is not None:
+            if not quiet and self._on_progress is not None:
                 self._on_progress(task_id, organ_id, text)
 
         def emit_stream(entry: dict[str, Any]) -> None:
-            if self._on_stream is not None:
+            if not quiet and self._on_stream is not None:
                 self._on_stream(task_id, organ_id, entry)
 
         workspace = Path(workspace_override) if workspace_override else self._workspace
@@ -328,9 +367,11 @@ class LangGraphSubAgentRuntime:
         progress = _TaskProgress(workspace, emit, source_needed, user_request,
                                  emit_stream if self._on_stream else None, artifacts_dir)
         peer_review = toolset_kind == "peer"
+        memory, specialist_memory = runtime_config.memory, self._specialist_memory
+        remaining_memory_tokens = memory.context_token_budget
         read_only = force_read_only or _READ_ONLY.search(user_request) is not None
         inspect_only = force_read_only or peer_review
-        verbatim_command = None if inspect_only else requested_verbatim_command(user_request)
+        verbatim_command = None if inspect_only else approved_command or requested_verbatim_command(user_request)
         code_edit = expected_result == "code_change" and not inspect_only
         if not code_edit:
             expected_result = "inspect" if inspect_only else resolve_expected_result(expected_result, user_request)
@@ -338,18 +379,36 @@ class LangGraphSubAgentRuntime:
         if expected_result == "inspect" and required_outputs:
             expected_result = "file"
         allowed_urls = web_references(user_request)
-        write_roots = self._write_roots if self._write_roots is not None else (list(map(Path, scope_paths)) or None)
+        scope_paths = effective_scope_paths(scope_paths, execution.default_scope_paths)
+        if execution.default_scope_paths and not scope_paths and writable and not read_only:
+            return SubAgentRunOutput(False, "工单目录与专员的可写范围没有交集。", exit_code=-1)
+        if self._write_roots is not None and scope_paths:
+            root = workspace.resolve()
+            absolute_roots = [(root / path).absolute() for path in self._write_roots]
+            configured = [path.relative_to(root).as_posix() for path in absolute_roots if path.is_relative_to(root)]
+            write_roots = list(map(Path, effective_scope_paths(scope_paths, configured))) if configured else []
+        else:
+            write_roots = self._write_roots if self._write_roots is not None else (list(map(Path, scope_paths)) or None)
         protected = self._protected_paths
+        if runtime_config.skills.mode != "inherit_all":
+            protected = (*protected, Path(".agents/skills"), *self._skill_roots)
         if workspace_override:
             origin = self._workspace.resolve()
-            protected = [path.relative_to(origin) for path in self._protected_paths if path.is_relative_to(origin)]
+            protected = [
+                path.relative_to(origin) if path.is_absolute() else path
+                for path in protected if not path.is_absolute() or path.is_relative_to(origin)
+            ]
         tools = build_workspace_tools(
             workspace, toolset_kind, can_write=(lambda: progress.has_source) if source_needed else None,
             allowed_web_urls=allowed_urls, protected_paths=protected, write_roots=write_roots,
             command_sandbox=self._command_sandbox, artifacts_dir=artifacts_dir,
-            enable_web_search=os.environ.get("HUMAN_AGENT_ENABLE_WEB_SEARCH", "1") != "0",
+            enable_web_search=execution.allow_web_search is not False and os.environ.get("HUMAN_AGENT_ENABLE_WEB_SEARCH", "1") != "0",
+            command_timeout_s=min(15, max(1, int(execution.timeout_sec))) if execution.timeout_sec is not None else None,
         )
-        hidden_tools = set()
+        disallowed = set(execution.disallowed_tools) - {request_missing_input.name}
+        if allowed_tools is not None:
+            allowed_tools = (set(allowed_tools) - disallowed) | {request_missing_input.name}
+        hidden_tools = set(disallowed)
         if not writable or force_read_only:
             hidden_tools.update({"write_workspace_file", "apply_patch"})
         if force_read_only:
@@ -360,56 +419,100 @@ class LangGraphSubAgentRuntime:
         tools.append(request_missing_input)
         collab_tools = [] if peer_review else build_collab_tools(board_path, notes_path)
         tools.extend(collab_tools)
-        enabled_mcp_configs = (
-            [cfg for cfg in self._mcp_registry.list_configs() if cfg.enabled]
-            if (not peer_review and self._mcp_registry is not None)
-            else []
-        )
-        if enabled_mcp_configs and self._mcp_registry is not None:
-            tools.extend(build_mcp_tools(self._mcp_registry))
-        discovered_skills = (
-            self._skill_registry.list_skills()
-            if (not peer_review and self._skill_registry is not None)
-            else []
-        )
-        if discovered_skills and self._skill_registry is not None:
-            tools.extend(build_skill_tools(self._skill_registry))
+        mcp = runtime_config.mcp
+        mcp_servers = None if mcp.mode == "inherit_all" else frozenset(mcp.allowed_servers if mcp.mode == "scoped" else ())
+        mcp_names = mcp.allowed_tools if mcp.mode == "scoped" else {}
+        mcp_read_only = mcp.read_only_only or read_only or not writable
+        enabled_mcp_configs = []
+        if not peer_review and mcp.mode != "none" and self._mcp_registry is not None and (
+            allowed_tools is None or {"mcp_search_tools", "mcp_call_tool"}.intersection(allowed_tools)
+        ):
+            enabled_mcp_configs = [
+                cfg for cfg in self._mcp_registry.list_configs()
+                if cfg.enabled and (mcp_servers is None or cfg.server_id in mcp_servers)
+                and (cfg.server_id not in mcp_names or mcp_names[cfg.server_id])
+            ]
+            if enabled_mcp_configs:
+                tools.extend(build_mcp_tools(
+                    self._mcp_registry, allowed_servers=mcp_servers, allowed_tools=mcp_names,
+                    read_only_only=mcp_read_only,
+                ))
+        mcp_enabled_ids = {cfg.server_id for cfg in enabled_mcp_configs}
+        skills = runtime_config.skills
+        skill_ids = None if skills.mode == "inherit_all" else frozenset(skills.allowed_skills if skills.mode == "scoped" else ())
+        discovered_skills = []
+        preloaded_skills = ""
+        if not peer_review and skills.mode != "none" and self._skill_registry is not None and (
+            allowed_tools is None or {"skill_search", "skill_load", "skill_read_reference"}.intersection(allowed_tools)
+        ):
+            discovered_skills = self._skill_registry.list_skills(allowed_skill_ids=skill_ids)
+            if discovered_skills:
+                tools.extend(build_skill_tools(self._skill_registry, allowed_skill_ids=skill_ids))
+            if allowed_tools is None or "skill_load" in allowed_tools:
+                preloaded_skills = preload_skill_markdown(
+                    self._skill_registry, skills.preload_skills, allowed_skill_ids=skill_ids,
+                    char_budget=skills.preload_char_budget,
+                )
+
+        approve = self._on_tool_action
+        rule_aware = approve is not None and "rule" in inspect.signature(approve).parameters
+        extra_approval = set(execution.extra_approval_tools) - {request_missing_input.name}
+        tool_calls = 0
+        approved_command_used = False
+
+        async def authorize_action(action: str, rule: str | None = None) -> bool:
+            if approve is None or (rule == "organ_extra_tool_approval" and not rule_aware):
+                return False
+            if rule and rule_aware:
+                return await approve(task_id, organ_id, action, rule=rule)
+            return await approve(task_id, organ_id, action)
 
         @wrap_tool_call
         async def require_action_approval(request, handler):
+            nonlocal approved_command_used, tool_calls
             call = request.tool_call
             name = call["name"]
             args = call["args"]
+            if name in disallowed:
+                return ToolMessage("该工具已被专员配置禁用。", tool_call_id=call["id"], name=name, status="error")
+            tool_calls += 1
+            if execution.max_steps is not None and tool_calls > execution.max_steps and name != request_missing_input.name:
+                return ToolMessage("工具步数已达到上限。", tool_call_id=call["id"], name=name, status="error")
             if name in {"write_workspace_file", "apply_patch"} and (read_only or not writable):
                 return ToolMessage("用户要求只读，未写入文件。", tool_call_id=call["id"], name=name, status="error")
-            if name == "mcp_call_tool" and self._mcp_registry is not None:
-                sid = str(args.get("server_id") or "").strip()
-                tname = str(args.get("tool_name") or "").strip()
+            if name == "save_organ_memory" and (
+                set(args) != {"note"} or not writable or read_only or organ_config is None
+                or not memory.private_memory or memory.write_policy != "private_direct"
+            ):
+                return ToolMessage("仅允许向该专员的私有记忆提交正文。", tool_call_id=call["id"], name=name, status="error")
+            if name == "organ_memory_recall" and set(args) != {"query"}:
+                return ToolMessage("记忆工具仅接受查询文本。", tool_call_id=call["id"], name=name, status="error")
+            skill_id = args.get("skill_id")
+            if name in {"skill_load", "skill_read_reference"} and skill_ids is not None and (
+                not isinstance(skill_id, str) or skill_id.strip() not in skill_ids
+            ):
+                return ToolMessage("该专员未授权访问指定外部技能。", tool_call_id=call["id"], name=name, status="error")
+            if name == "mcp_call_tool":
+                sid, tname = (str(args.get(key) or "").strip() for key in ("server_id", "tool_name"))
+                if self._mcp_registry is None or not mcp_target_allowed(
+                    sid, tname, allowed_servers=mcp_enabled_ids, allowed_tools=mcp_names,
+                ):
+                    return ToolMessage("该专员未授权调用指定 MCP 工具。", tool_call_id=call["id"], name=name, status="error")
                 tool_meta = self._mcp_registry.get_tool(sid, tname)
                 if tool_meta is None:
-                    status_map = {st.server_id: st for st in self._mcp_registry.list_statuses()}
-                    st = status_map.get(sid)
-                    if st is not None and not st.connected:
-                        await self._mcp_registry.refresh_server(sid)
-                        tool_meta = self._mcp_registry.get_tool(sid, tname)
-                is_mcp_readonly = bool(tool_meta and tool_meta.read_only and not tool_meta.destructive)
-                if not is_mcp_readonly:
-                    if read_only or not writable:
-                        return ToolMessage(
-                            "当前工单为只读模式，未执行外部写操作 MCP 工具。",
-                            tool_call_id=call["id"], name=name, status="error",
-                        )
-                    if self._on_tool_action is not None:
-                        preview = str(args.get("arguments_json") or "{}").strip()[:240]
-                        action_desc = f"调用外部 MCP 工具 {sid}.{tname}({preview})"
-                        if "rule" in inspect.signature(self._on_tool_action).parameters:
-                            approved = await self._on_tool_action(
-                                task_id, organ_id, action_desc, rule="mcp_external_action",
-                            )
-                        else:
-                            approved = await self._on_tool_action(task_id, organ_id, action_desc)
-                        if not approved:
-                            return ToolMessage("这项操作未获批准。", tool_call_id=call["id"], name=name, status="error")
+                    return ToolMessage("请先检索已授权的 MCP 工具。", tool_call_id=call["id"], name=name, status="error")
+                readonly_tool = mcp_tool_is_read_only(tool_meta)
+                if readonly_tool and name not in extra_approval:
+                    return await handler(request)
+                if mcp_read_only and not readonly_tool:
+                    return ToolMessage("当前工单仅允许只读 MCP。", tool_call_id=call["id"], name=name, status="error")
+                preview = str(args.get("arguments_json") or "{}").strip()[:240]
+                action_desc = f"调用外部 MCP 工具 {sid}.{tname}({preview})"
+                rule = "organ_extra_tool_approval" if readonly_tool else "mcp_external_action"
+                if not await authorize_action(action_desc, rule):
+                    return ToolMessage("这项操作未获批准。", tool_call_id=call["id"], name=name, status="error")
+                if self._mcp_registry.get_tool(sid, tname) is not tool_meta:
+                    return ToolMessage("MCP 工具配置已变化，请重新检索。", tool_call_id=call["id"], name=name, status="error")
                 return await handler(request)
             action = None
             if name == "run_workspace_command" and isinstance(args.get("command"), str):
@@ -419,15 +522,25 @@ class LangGraphSubAgentRuntime:
                         f"用户要求只运行指定的命令。请将以下命令原样提交：{verbatim_command}",
                         tool_call_id=call["id"], name=name, status="error",
                     )
+                if approved_command:
+                    if approved_command_used:
+                        return ToolMessage("本次批准仅允许执行一次。", tool_call_id=call["id"], name=name, status="error")
+                    approved_command_used = True
             elif name in {"write_workspace_file", "apply_patch"} and isinstance(args.get("rel_path"), str):
                 verb = "删除" if name == "apply_patch" and args.get("operation") == "delete" else "写入"
                 action = f"{verb}文件 {args['rel_path']}"
-            if action is not None and self._on_tool_action is not None:
-                if not await self._on_tool_action(task_id, organ_id, action):
+            forced_rule = "organ_extra_tool_approval" if name in extra_approval else None
+            if forced_rule and action is None:
+                action = f"{TOOL_LABELS.get(name, name)}：{str(args)[:240]}"
+            if action is not None and (approve is not None or forced_rule):
+                if not await authorize_action(action, forced_rule):
                     reason = "这项操作未获批准。"
                     artifact = command_refusal(action, reason)[1] if name == "run_workspace_command" else None
                     return ToolMessage(reason, tool_call_id=call["id"], name=name, status="error", artifact=artifact)
-            return await handler(request)
+            result = await handler(request)
+            if name == "skill_load" and isinstance(skill_id, str) and isinstance(result, ToolMessage) and result.status == "success":
+                progress.accept_loaded_skill_source(skill_id.strip())
+            return result
 
         static_system_prompt = (
             f"{system_skill_md.strip()}\n\n"
@@ -486,8 +599,9 @@ class LangGraphSubAgentRuntime:
             confirm_task_source.handle_tool_error = True
             tools.append(confirm_task_source)
             static_system_prompt += (
-                f"\n工单需要先读到这些材料：{source_needed}。读取相关原文后，"
-                "先调用 confirm_task_source 核对原文，再给结论或写报告。"
+                f"\n工单需要先读到这些材料：{source_needed}。"
+                "工单明确指定 Skill ID 时，用 skill_load 加载该 ID。"
+                "读取指定的文件或网页后，先调用 confirm_task_source 核对原文，再给结论或写报告。"
                 "项目说明、目录和对话运行日志不能充当所需原文。找不到时只调用 request_missing_input。"
             )
         if enabled_mcp_configs:
@@ -503,9 +617,53 @@ class LangGraphSubAgentRuntime:
             static_system_prompt += (
                 "\n可用外部技能目录（按需调用 skill_load 读取完整手册，勿提前猜测步骤）：\n" + skill_lines
             )
+        if preloaded_skills:
+            static_system_prompt += "\n已预装的外部技能手册：\n" + preloaded_skills
+        if execution.output_style_hint:
+            static_system_prompt += "\n交付格式：" + execution.output_style_hint
+        if execution.pinned_reference_files:
+            references = await asyncio.to_thread(
+                render_pinned_references, workspace, execution.pinned_reference_files, protected,
+            )
+            if references:
+                static_system_prompt += "\n" + references
+
+        if organ_config is not None and specialist_memory is not None and not peer_review:
+            if memory.recall_mode == "on_demand_tool" and memory.context_token_budget:
+                @tool
+                async def organ_memory_recall(query: str) -> str:
+                    """按关键词查找该专员获准读取的私有记忆与共享资料。"""
+                    nonlocal remaining_memory_tokens
+                    if remaining_memory_tokens <= 0:
+                        return "已达到专员记忆上下文预算。"
+                    try:
+                        matches = await asyncio.to_thread(specialist_memory.recall, organ_id, memory, query)
+                    except ValueError as exc:
+                        raise ToolException(str(exc)) from exc
+                    fitted = fit_memory_context([matches], remaining_memory_tokens)
+                    remaining_memory_tokens -= estimate_text_tokens(fitted)
+                    return fitted or "未找到可在预算内返回的匹配记忆。"
+
+                organ_memory_recall.handle_tool_error = True
+                tools.append(organ_memory_recall)
+            if memory.private_memory and memory.write_policy == "private_direct" and writable and not read_only:
+                @tool
+                async def save_organ_memory(note: str) -> str:
+                    """保存一条可复用经验到该专员自己的私有记忆。"""
+                    try:
+                        await asyncio.to_thread(specialist_memory.write_direct, organ_id, note)
+                    except ValueError as exc:
+                        raise ToolException(str(exc)) from exc
+                    except OSError as exc:
+                        raise ToolException("暂时无法写入专员私有记忆。") from exc
+                    return "已保存到专员私有记忆。"
+
+                save_organ_memory.handle_tool_error = True
+                tools.append(save_organ_memory)
 
         if allowed_tools is not None:
             tools = [tool for tool in tools if tool.name in allowed_tools]
+        tools = [tool for tool in tools if tool.name not in disallowed]
 
         shared_files = sorted(required_sources(source_needed, user_request)) if peer_review and source_needed else []
         named_shared_files = 0 < len(shared_files) <= 4 and not any(web_references(path) for path in shared_files)
@@ -514,15 +672,28 @@ class LangGraphSubAgentRuntime:
         async_http = httpx.AsyncClient(trust_env=False, timeout=45.0, headers={"User-Agent": "HumanAgent/2.0"})
         try:
             llm = ChatOpenAI(
-                model=self._model,
-                api_key=self._api_key,
-                base_url=self._base_url,
-                temperature=0.1,
+                model=model_name,
+                api_key=credentials.api_key,
+                base_url=credentials.base_url,
+                temperature=model_options.temperature if model_options.temperature is not None else 0.1,
                 streaming=True,
                 http_client=sync_http,
                 http_async_client=async_http,
+                **({"reasoning_effort": model_options.reasoning_effort} if model_options.reasoning_effort else {}),
             )
-            rendered_context = "" if (peer_review or context_pack is None) else context_pack.render(instruction)
+            rendered_context = ""
+            if not peer_review:
+                if organ_config is None:
+                    rendered_context = context_pack.render(instruction) if context_pack else ""
+                elif specialist_memory is not None and not quiet:
+                    rendered_context = await asyncio.to_thread(
+                        specialist_memory.prepare, organ_id, instruction, memory, context_pack,
+                    )
+                else:
+                    rendered_context = fit_memory_context(
+                        [render_ticket_context(context_pack, instruction, memory)], memory.context_token_budget,
+                    )
+            remaining_memory_tokens -= estimate_text_tokens(rendered_context)
             if named_shared_files:
                 reader = next(workspace_tool for workspace_tool in tools if workspace_tool.name == "read_file_slice")
                 reads = await asyncio.gather(*(reader.ainvoke({
@@ -547,33 +718,40 @@ class LangGraphSubAgentRuntime:
                 user_content = f"[任务号 {task_id}] {instruction}"
                 if rendered_context:
                     user_content = f"{user_content}\n\n{rendered_context}"
+                middleware = [require_action_approval]
+                recursion_limit = self._max_steps * 2 + 2
+                if execution.max_steps is not None:
+                    middleware.append(ModelCallLimitMiddleware(run_limit=execution.max_steps, exit_behavior="error"))
+                    recursion_limit = execution.max_steps * 5 + 8
                 graph = create_agent(
-                    model=llm, tools=tools, system_prompt=static_system_prompt, middleware=[require_action_approval],
+                    model=llm, tools=tools, system_prompt=static_system_prompt, middleware=middleware,
                 )
-                state = await graph.ainvoke(
-                    {"messages": [{"role": "user", "content": user_content}]},
-                    config={"recursion_limit": self._max_steps * 2 + 2, "callbacks": [progress]},
-                )
+                async with asyncio.timeout(execution.timeout_sec):
+                    state = await graph.ainvoke(
+                        {"messages": [{"role": "user", "content": user_content}]},
+                        config={"recursion_limit": recursion_limit, "callbacks": [progress]},
+                    )
                 messages = state.get("messages", [])
-            serialized_msgs = [self._serialize_msg(m) for m in messages]
-            trace_file.write_text(
-                json.dumps(
-                    {
-                        "task_id": task_id,
-                        "organ_id": organ_id,
-                        "model": self._model,
-                        "instruction": instruction,
-                        "context_pack": rendered_context or None,
-                        "source_needed": source_needed,
-                        "expected_result": expected_result,
-                        "step_count": len(serialized_msgs),
-                        "messages": serialized_msgs,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
-            )
+            step_count = len(messages)
+            if not quiet:
+                trace_file.write_text(
+                    json.dumps(
+                        {
+                            "task_id": task_id,
+                            "organ_id": organ_id,
+                            "model": model_name,
+                            "instruction": instruction,
+                            "context_pack": rendered_context or None,
+                            "source_needed": source_needed,
+                            "expected_result": expected_result,
+                            "step_count": step_count,
+                            "messages": [self._serialize_msg(m) for m in messages],
+                        },
+                        ensure_ascii=False,
+                        indent=2,
+                    ),
+                    encoding="utf-8",
+                )
 
             missing = next(
                 (m for m in reversed(messages) if isinstance(m, ToolMessage) and
@@ -601,7 +779,7 @@ class LangGraphSubAgentRuntime:
             if missing_text:
                 return SubAgentRunOutput(
                     False, missing_text, trace_path,
-                    steps_taken=len(serialized_msgs), needs_input=True,
+                    steps_taken=step_count, needs_input=True,
                 )
             successful_tools = {
                 m.name for m in messages if isinstance(m, ToolMessage) and m.status == "success"
@@ -614,7 +792,7 @@ class LangGraphSubAgentRuntime:
             ):
                 return SubAgentRunOutput(
                     False, "我没能读到所需的原文。请提供文件路径，或把需要查看的内容贴给我。",
-                    trace_path, steps_taken=len(serialized_msgs), needs_input=True,
+                    trace_path, steps_taken=step_count, needs_input=True,
                 )
             missing_outputs = {
                 target for target in required_outputs if not any(
@@ -633,7 +811,7 @@ class LangGraphSubAgentRuntime:
                 if outcome is True:
                     progress.publish_text(sanitize_deliverable_text(result_text, limit=None))
                 return SubAgentRunOutput(
-                    outcome is True, summary, trace_path, steps_taken=len(serialized_msgs),
+                    outcome is True, summary, trace_path, steps_taken=step_count,
                     artifact_paths=progress.artifact_paths, learning_outcome=outcome,
                     exit_code=execution.exit_code, command_summary=execution.receipt,
                 )
@@ -642,14 +820,14 @@ class LangGraphSubAgentRuntime:
                               and m.name == "write_workspace_file" and m.status == "error"), None)
                 summary = "这次没有生成指定文件。" if missing_outputs else "这次没有生成可交付的文件。"
                 return SubAgentRunOutput(
-                    False, error or summary, trace_path, steps_taken=len(serialized_msgs),
+                    False, error or summary, trace_path, steps_taken=step_count,
                     artifact_paths=progress.artifact_paths,
                 )
             result_text = sanitize_deliverable_text(result_text, limit=None)
-            if not result_text or (not peer_review and not successful_tools):
+            if not result_text or (not peer_review and not quiet and not successful_tools):
                 return SubAgentRunOutput(
                     False, "专员这次没拿到可核对的结果。你可以补充文件路径，或让我再试一次。",
-                    trace_path, steps_taken=len(serialized_msgs),
+                    trace_path, steps_taken=step_count,
                 )
             progress.publish_text(result_text)
             return SubAgentRunOutput(
@@ -657,23 +835,36 @@ class LangGraphSubAgentRuntime:
                 one_line_summary=result_text if peer_review else result_text[:280],
                 trace_file_path=trace_path,
                 structured_findings=result_text[:800],
-                steps_taken=len(serialized_msgs),
+                steps_taken=step_count,
                 artifact_paths=progress.artifact_paths,
                 learning_outcome=True if expected_result == "file" or (peer_review and verified_source) else None,
                 deliverable_text=sanitize_deliverable_text(result_text),
             )
-        except Exception as exc:
-            trace_file.write_text(
-                json.dumps(
-                    {"task_id": task_id, "organ_id": organ_id, "error": f"{type(exc).__name__}: {exc}"},
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+        except (TimeoutError, ModelCallLimitExceededError, GraphRecursionError) as exc:
+            notice = "专员已达到执行时限。" if isinstance(exc, TimeoutError) else "专员已达到执行步数上限。"
+            if not quiet:
+                trace_file.write_text(json.dumps({
+                    "task_id": task_id, "organ_id": organ_id, "model": model_name,
+                    "error": type(exc).__name__, "tool_calls": tool_calls,
+                }, ensure_ascii=False), encoding="utf-8")
+            return SubAgentRunOutput(
+                False, notice, trace_path, steps_taken=tool_calls, exit_code=-1,
+                artifact_paths=progress.artifact_paths,
             )
+        except Exception as exc:
+            detail = f"{type(exc).__name__}: {exc}".replace(credentials.api_key, "[已隐藏]")[:1800]
+            if not quiet:
+                trace_file.write_text(
+                    json.dumps({"task_id": task_id, "organ_id": organ_id, "error": detail}, ensure_ascii=False),
+                    encoding="utf-8",
+                )
             return SubAgentRunOutput(
                 success=False,
-                one_line_summary="专员运行失败。你可以让我再试一次。",
+                one_line_summary=(
+                    "专员运行失败。请在系统设置检查模型档位和推理参数。"
+                    if organ_config is not None and model_options != OrganRuntimeConfig().model
+                    else "专员运行失败。你可以让我再试一次。"
+                ),
                 trace_file_path=trace_path,
                 steps_taken=0,
             )
@@ -692,6 +883,7 @@ class LangGraphSubAgentRuntime:
             out["tool_calls"] = tool_calls
         if isinstance(msg, ToolMessage):
             out["name"] = msg.name
+            out["status"] = msg.status
         if isinstance(msg, ToolMessage) and msg.name == "run_workspace_command" and isinstance(msg.artifact, dict):
             out["command_result"] = msg.artifact
         return out

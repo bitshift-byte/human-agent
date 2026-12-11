@@ -3,12 +3,20 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
+from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import Any
 
+import httpx
+from openai import OpenAI
+
+from human_agent.adapters.skills import parse_skill_frontmatter
 from human_agent.contracts import (
+    MAX_SKILL_CHARS,
     AgentSkillMetadata,
     SkillDraftProposal,
     SkillDraftStatus,
@@ -22,7 +30,41 @@ from human_agent.core.skill_evolution import (
 )
 from human_agent.ports import SkillDraftStore, SkillRegistryPort
 
+_LOG = logging.getLogger(__name__)
 _SAFE_DIR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_TRACE_DIGEST_LIMIT = 3500
+_DISTILL_SYSTEM_PROMPT = (
+    "你是 Human Agent 的程序性技能提炼器。请把给定的真实执行轨迹精炼为一份可直接复用的 "
+    "agentskills.io 标准 SKILL.md 文档。\n"
+    "要求：\n"
+    "1. 若原草案是新技能（new_skill），必须包含有效 YAML frontmatter（至少含 name、description、"
+    "可选 allowed-tools），随后输出具体的适用边界、可执行步骤、已验证关键参数/命令及防坑提示；"
+    "禁止输出空洞套话，仅保留轨迹里有证据支撑的细节。\n"
+    "2. 若原草案是防坑补丁（refine_patch），直接输出一个以 `## ` 开头的 Markdown 防错章节。\n"
+    "3. 只输出最终 Markdown 内容本身，不要额外寒暄。"
+)
+
+
+def _build_trace_digest(raw_trace: dict[str, Any]) -> str:
+    lines: list[str] = [
+        f"task_id={raw_trace.get('task_id', '')}, organ={raw_trace.get('organ_id', '')}, steps={raw_trace.get('step_count', 0)}",
+        f"instruction={str(raw_trace.get('instruction', ''))[:600]}",
+    ]
+    for msg in raw_trace.get("messages") or []:
+        if not isinstance(msg, dict):
+            continue
+        mtype = msg.get("type")
+        if mtype == "ai":
+            for tc in msg.get("tool_calls") or []:
+                if isinstance(tc, dict):
+                    lines.append(f"CALL {tc.get('name')}: {json.dumps(tc.get('args', {}), ensure_ascii=False)[:220]}")
+            if msg.get("content"):
+                lines.append(f"AI: {str(msg.get('content'))[:300]}")
+        elif mtype == "tool":
+            cmd = msg.get("command_result")
+            cmd_info = f" cmd_exit={cmd.get('exit_code')}" if isinstance(cmd, dict) and "exit_code" in cmd else ""
+            lines.append(f"TOOL({msg.get('name', '')}{cmd_info}): {str(msg.get('content', ''))[:260]}")
+    return "\n".join(lines)[:_TRACE_DIGEST_LIMIT]
 
 
 def _atomic_write_text(path: Path, text: str) -> None:
@@ -48,12 +90,85 @@ class TrajectorySkillDistiller:
         workspace_dir: Path,
         skill_registry: SkillRegistryPort | None = None,
         max_traces_per_run: int = 50,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+        semantic_refiner: Callable[[SkillDraftProposal, dict[str, Any]], str | None] | None = None,
     ) -> None:
         self._logs_dir = Path(logs_dir)
         self._draft_store = draft_store
         self._workspace_dir = Path(workspace_dir)
         self._skill_registry = skill_registry
         self._max_traces = max(1, min(max_traces_per_run, 200))
+        self._api_key = (api_key or "").strip()
+        self._base_url = (base_url or "https://api.openai.com/v1").rstrip("/")
+        self._model = (model or "gpt-4o-mini").strip()
+        self._semantic_refiner = semantic_refiner
+
+    def _llm_refine(self, draft: SkillDraftProposal, raw_trace: dict[str, Any]) -> str | None:
+        if not self._api_key:
+            return None
+        user_msg = (
+            f"草案类型：{draft.kind}\n"
+            f"当前骨架：\n{draft.skill_markdown}\n\n"
+            f"参考轨迹摘要：\n{_build_trace_digest(raw_trace)}"
+        )
+        with httpx.Client(trust_env=False, timeout=25.0, headers={"User-Agent": "HumanAgent/2.0"}) as http_cli:
+            client = OpenAI(api_key=self._api_key, base_url=self._base_url, http_client=http_cli)
+            resp = client.chat.completions.create(
+                model=self._model,
+                messages=[
+                    {"role": "system", "content": _DISTILL_SYSTEM_PROMPT},
+                    {"role": "user", "content": user_msg},
+                ],
+                temperature=0.1,
+                max_tokens=1600,
+            )
+            content = str(resp.choices[0].message.content or "")
+        cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
+        cleaned = re.sub(r"^```(?:markdown|md)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+        return cleaned or None
+
+    def _apply_semantic_refinement(
+        self, draft: SkillDraftProposal, raw_traces: dict[str, dict[str, Any]],
+    ) -> SkillDraftProposal:
+        if not draft.source_traces:
+            return draft
+        raw_trace = raw_traces.get(draft.source_traces[0])
+        if raw_trace is None:
+            return draft
+        refiner = self._semantic_refiner or (self._llm_refine if self._api_key else None)
+        if refiner is None:
+            return draft
+        try:
+            refined = refiner(draft, raw_trace)
+        except Exception as exc:
+            _LOG.warning("Semantic refinement failed for %s; keeping deterministic draft: %s", draft.draft_id, exc)
+            return draft
+        if not isinstance(refined, str):
+            return draft
+        candidate = refined.strip()
+        if not candidate or len(candidate) > MAX_SKILL_CHARS:
+            return draft
+
+        if draft.kind == "new_skill":
+            fm, body = parse_skill_frontmatter(candidate)
+            name = str(fm.get("name") or "").strip()
+            desc = str(fm.get("description") or "").strip()
+            if not name or not desc or len(body) < 40:
+                return draft
+            draft.skill_markdown = candidate + "\n"
+            draft.name = name[:64]
+            draft.description = desc[:240]
+            draft.evidence_summary = f"{draft.evidence_summary}（已通过 LLM 语义精炼）"
+            return draft
+
+        if not candidate.startswith("## ") or len(candidate) < 30:
+            return draft
+        draft.skill_markdown = candidate + "\n"
+        draft.diff_preview = "\n".join(f"+ {line}" for line in candidate.splitlines())
+        draft.evidence_summary = f"{draft.evidence_summary}（已通过 LLM 语义精炼）"
+        return draft
 
     def run(self) -> list[SkillDraftProposal]:
         if not self._logs_dir.is_dir():
@@ -61,6 +176,7 @@ class TrajectorySkillDistiller:
 
         trace_files = sorted(self._logs_dir.glob("*_react_trace.json"))
         evidences: list[TraceEvidence] = []
+        raw_traces: dict[str, dict[str, Any]] = {}
         processed_outcomes: list[tuple[str, str]] = []
 
         for path in trace_files:
@@ -75,9 +191,10 @@ class TrajectorySkillDistiller:
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 processed_outcomes.append((path.name, "invalid"))
                 continue
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or str(raw.get("organ_id", "")).startswith("dyn_"):
                 processed_outcomes.append((path.name, "invalid"))
                 continue
+            raw_traces[path.name] = raw
             ev = extract_trace_evidence(raw, path.name)
             evidences.append(ev)
             processed_outcomes.append((path.name, "succeeded" if ev.succeeded else "failed"))
@@ -91,13 +208,16 @@ class TrajectorySkillDistiller:
         known_fps = self._draft_store.list_known_fingerprints()
         proposals = evaluate_skill_candidates(evidences, existing_skills, known_fps)
 
+        refined_proposals: list[SkillDraftProposal] = []
         for draft in proposals:
-            self._draft_store.upsert_draft(draft)
+            refined = self._apply_semantic_refinement(draft, raw_traces)
+            self._draft_store.upsert_draft(refined)
+            refined_proposals.append(refined)
 
         for trace_name, outcome in processed_outcomes:
             self._draft_store.mark_trace_processed(trace_name, outcome=outcome)
 
-        return proposals
+        return refined_proposals
 
     def list_drafts(self, *, status: SkillDraftStatus | None = None) -> list[SkillDraftProposal]:
         return self._draft_store.list_drafts(status=status)

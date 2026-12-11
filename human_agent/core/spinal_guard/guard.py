@@ -15,7 +15,9 @@ class SpinalGuard:
 
     def check_or_hold(self, ticket: OrganTicket, *, rule: str | None = None) -> SafetyVerdict:
         verdict = self._policy.inspect(ticket)
-        if rule == "merge_worktree_changes":
+        if rule == "proactive_action" or (ticket.proactive and not ticket.read_only):
+            verdict = SafetyVerdict(False, "这是主动提出的操作。批准后才会执行。", "proactive_action")
+        elif rule == "merge_worktree_changes":
             verdict = SafetyVerdict(False, "批准后会把已验收的改动合并到工单的目标分支。", rule)
         elif rule == "init_git_baseline":
             verdict = SafetyVerdict(
@@ -27,6 +29,8 @@ class SpinalGuard:
             verdict = SafetyVerdict(False, "批准后将创建试用专员并派发当前工单。", rule)
         elif rule == "mcp_external_action":
             verdict = SafetyVerdict(False, "批准后会调用已配置的外部 MCP 工具执行操作。", rule)
+        elif rule == "organ_extra_tool_approval":
+            verdict = SafetyVerdict(False, "这个专员的配置要求在使用该工具前进行人工审批。", rule)
         elif verdict.allowed and ticket.peer_capability is not None:
             verdict = SafetyVerdict(False, "批准后会把下方工单发送给共享空间里的同伴。", "peer_consultation")
         if not verdict.allowed:
@@ -35,6 +39,9 @@ class SpinalGuard:
 
     def pop_held_ticket(self, task_id: str) -> tuple[OrganTicket, SafetyVerdict] | None:
         return self._held_tickets.pop(task_id, None)
+
+    def get_held_ticket(self, task_id: str) -> tuple[OrganTicket, SafetyVerdict] | None:
+        return self._held_tickets.get(task_id)
 
     def list_held(self) -> list[dict[str, str]]:
         return [
@@ -46,6 +53,8 @@ class SpinalGuard:
                 "reason": verdict.reason,
                 "matched_rule": verdict.matched_rule,
                 **({"session_id": ticket.session_id} if ticket.session_id else {}),
+                **({"proactive_observation_id": ticket.proactive_observation_id}
+                   if ticket.proactive_observation_id else {}),
             }
             for tid, (ticket, verdict) in self._held_tickets.items()
         ]

@@ -32,7 +32,9 @@ import type {
   WorkspaceTurn,
 } from "@/types/neural";
 
-type ActivePage = "chat" | "neurons" | "organs";
+type ActivePage = "chat" | "neurons" | "settings";
+export type SettingsTab = "api" | "agents" | "skills" | "mcp" | "schedules" | "memory" | "im";
+const SETTINGS_TABS: readonly SettingsTab[] = ["api", "agents", "skills", "mcp", "schedules", "memory", "im"];
 type ThemeMode = "light" | "dark";
 type RightPanelTab = "specialist" | "board" | "memory";
 type TaskDrafts = Record<string, Record<string, string>>;
@@ -44,33 +46,54 @@ function readInitialRoute(): {
   sessionId: string | null;
   page: ActivePage;
   node: string | null;
+  settingsTab: SettingsTab;
 } {
   if (typeof window === "undefined") {
-    return { sessionId: null, page: "chat", node: null };
+    return { sessionId: null, page: "chat", node: null, settingsTab: "api" };
   }
   const query = new URLSearchParams(window.location.search);
   const approvalLink = readDesktopApprovalLink();
   const rawSession = approvalLink?.sessionId ?? query.get("session");
   const view = query.get("view");
-  const page = !approvalLink && (view === "neurons" || view === "organs") ? view : "chat";
+  const rawTab = query.get("tab");
+  let page: ActivePage = "chat";
+  let settingsTab: SettingsTab = "api";
+  if (!approvalLink) {
+    if (view === "neurons") {
+      page = "neurons";
+    } else if (view === "organs") {
+      page = "settings";
+      settingsTab = "agents";
+    } else if (view === "settings") {
+      page = "settings";
+      if (rawTab && (SETTINGS_TABS as readonly string[]).includes(rawTab)) {
+        settingsTab = rawTab as SettingsTab;
+      }
+    }
+  }
   return {
     sessionId:
       rawSession && VALID_SESSION_ID.test(rawSession) ? rawSession : null,
     page,
     node: query.get("node"),
+    settingsTab,
   };
 }
 
 function syncRouteUrl(
   sessionId: string | null,
   page: ActivePage,
-  node: string | null
+  node: string | null,
+  settingsTab?: SettingsTab
 ) {
   if (typeof window === "undefined") return;
   const query = new URLSearchParams();
   if (sessionId) query.set("session", sessionId);
   if (page !== "chat") query.set("view", page);
   if (page === "neurons" && node) query.set("node", node);
+  if (page === "settings" && settingsTab && settingsTab !== "api") {
+    query.set("tab", settingsTab);
+  }
   const qs = query.toString();
   const nextUrl = window.location.pathname + (qs ? `?${qs}` : "");
   if (nextUrl !== window.location.pathname + window.location.search) {
@@ -320,6 +343,7 @@ interface NeuralStoreState {
   deferredYellow: string[];
   isSleeping: boolean;
   latestSleepReport: SleepReport | null;
+  proactiveRevision: number;
   errorBanner: string | null;
 
   // Core Brain & Body Data
@@ -357,6 +381,7 @@ interface NeuralStoreState {
 
   // UI Shell State
   activePage: ActivePage;
+  settingsTab: SettingsTab;
   selectedNeuronId: string | null;
   leftSidebarOpen: boolean;
   rightInspectorOpen: boolean;
@@ -406,6 +431,8 @@ interface NeuralStoreState {
 
   // Navigation & UI Actions
   setActivePage: (page: ActivePage) => void;
+  setSettingsTab: (tab: SettingsTab) => void;
+  openSettingsTab: (tab: SettingsTab) => void;
   selectNeuron: (neuronId: string | null, jumpToAtlas?: boolean) => void;
   setLeftSidebarOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
   setRightInspectorOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
@@ -446,8 +473,12 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
 
     const isCurrent = () => workspaceEventSource === es;
 
+    es.addEventListener("proactive", () => {
+      if (isCurrent()) set((state) => ({ proactiveRevision: state.proactiveRevision + 1 }));
+    });
     es.addEventListener("snapshot", (msg) => {
       if (!isCurrent()) return;
+      set((state) => ({ proactiveRevision: state.proactiveRevision + 1 }));
       try {
         const snap = JSON.parse((msg as MessageEvent).data) as WorkspaceSnapshot;
         if (
@@ -741,6 +772,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     latestSleepReport: null,
     errorBanner: null,
 
+    proactiveRevision: 0,
     neurons: [],
     synapses: [],
     registeredOrgans: [],
@@ -764,6 +796,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     creatingSession: false,
 
     activePage: initialRoute.page,
+    settingsTab: initialRoute.settingsTab,
     selectedNeuronId: initialRoute.node,
     leftSidebarOpen: getInitialLeftSidebarOpen(),
     rightInspectorOpen: getInitialRightInspectorOpen(),
@@ -1424,11 +1457,34 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     clearError: () => set({ errorBanner: null }),
 
     setActivePage: (page) => {
-      syncRouteUrl(get().activeSessionId, page, page === "neurons" ? get().selectedNeuronId : null);
+      syncRouteUrl(
+        get().activeSessionId,
+        page,
+        page === "neurons" ? get().selectedNeuronId : null,
+        page === "settings" ? get().settingsTab : undefined
+      );
       const closeMobileDrawer =
         typeof window !== "undefined" && window.innerWidth < 1024;
       set((state) => ({
         activePage: page,
+        leftSidebarOpen: closeMobileDrawer ? false : state.leftSidebarOpen,
+      }));
+    },
+
+    setSettingsTab: (tab) => {
+      if (get().activePage === "settings") {
+        syncRouteUrl(get().activeSessionId, "settings", null, tab);
+      }
+      set({ settingsTab: tab });
+    },
+
+    openSettingsTab: (tab) => {
+      syncRouteUrl(get().activeSessionId, "settings", null, tab);
+      const closeMobileDrawer =
+        typeof window !== "undefined" && window.innerWidth < 1024;
+      set((state) => ({
+        activePage: "settings",
+        settingsTab: tab,
         leftSidebarOpen: closeMobileDrawer ? false : state.leftSidebarOpen,
       }));
     },

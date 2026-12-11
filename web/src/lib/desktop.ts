@@ -18,6 +18,14 @@ export function isDesktopRuntime(): boolean {
   return Boolean(window.__HUMAN_AGENT_DESKTOP__?.token);
 }
 
+export function focusApprovalCard(approvalId: string): boolean {
+  const card = document.getElementById(`task-approval-${approvalId}`);
+  if (!card) return false;
+  card.scrollIntoView({ block: "center" });
+  card.focus({ preventScroll: true });
+  return true;
+}
+
 export async function invokeDesktop<Command extends keyof DesktopCommands>(
   command: Command,
   args?: Record<string, unknown>,

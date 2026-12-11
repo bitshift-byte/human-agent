@@ -7,9 +7,16 @@ import shlex
 from pathlib import PurePosixPath
 
 _FILES = r"pdf|docx?|xlsx?|md|txt|csv|json|ya?ml|log|py|sh|js|ts|go|rs|java|toml"
-_FILE = re.compile(rf"(?<![\w:/])([\w./~-]+\.(?:{_FILES}))(?![\w.])", re.I)
+_KNOWN_PATH = rf"[\w./~-]+\.(?:{_FILES})"
+_QUALIFIED_PATH = r"[\w.~-]*/(?:[\w.-]+/)*[\w.-]+\.[a-z][a-z0-9_-]*"
+_FILE = re.compile(rf"(?<![\w:/])({_KNOWN_PATH})(?![\w.])", re.I)
+_SOURCE_FILE = re.compile(rf"(?<![\w:/])({_QUALIFIED_PATH}|{_KNOWN_PATH})(?![\w.])", re.I)
+_QUOTED_SOURCE_FILE = re.compile(r"[\w. /~-]+\.[a-z][a-z0-9_-]*", re.I)
 _QUOTED = re.compile(r"[《「『`\"“]([^\n》」』`\"”]+)[》」』`\"”]")
 _OUTPUT = re.compile(r"(?:写入|保存(?:到|为)?|输出到|存到|write to|save (?:as|to))[：: \t]*([^。；，,\n]+)", re.I)
+_SOURCE_AFTER_OUTPUT = re.compile(
+    r"(?:然后|之后|后再?|并|再)(?:参考|核对|读取|查阅)|\b(?:after\s+(?:reading|checking)|based\s+on|using)\s+", re.I,
+)
 _SOURCE_SUFFIX = re.compile(r"(?:原文|原始文件|全文|文件内容|文档|文件|材料|相关条款)+$")
 _FILE_PREFIX = re.compile(r"^(?:请|先|再|阅读|读取|查找|打开|查看|核对|分析|执行|运行|位于|中的|的)+")
 _URL = re.compile(r"https?://[^\s<>\"'（）()【】《》]+")
@@ -22,15 +29,17 @@ _SCRIPT_RUNNER = re.compile(r"(?:python(?:3(?:\.\d+)?)?|bash|sh|zsh|node|tsx|rub
 _VERBATIM_COMMAND = re.compile(r"(?:只(?:能)?(?:运行|执行)|原样(?:运行|执行)|run (?:only|exactly)|execute (?:only|exactly))", re.I)
 
 
-def file_references(text: str) -> set[str]:
+def file_references(text: str, *, include_explicit_paths: bool = False) -> set[str]:
     candidates: set[str] = set()
     for quoted in _QUOTED.findall(text):
         name = quoted.strip()
-        if (re.fullmatch(rf"[^\n]+\.(?:{_FILES})", name, re.I) and not name.startswith("http")
+        explicit = include_explicit_paths and _QUOTED_SOURCE_FILE.fullmatch(name)
+        if ((explicit or re.fullmatch(rf"[^\n]+\.(?:{_FILES})", name, re.I)) and not name.startswith("http")
                 and not re.match(r"(?:python\S*|pytest|node|bash|sh)\s", name)):
             candidates.add(name)
             text = text.replace(quoted, "")
-    candidates.update(_FILE_PREFIX.sub("", name) for name in _FILE.findall(_URL.sub("", text)))
+    pattern = _SOURCE_FILE if include_explicit_paths else _FILE
+    candidates.update(_FILE_PREFIX.sub("", name) for name in pattern.findall(_URL.sub("", text)))
     return candidates
 
 
@@ -98,9 +107,17 @@ def matches_command(command: str, user_request: str) -> bool:
     return bool(runner) and all(any(path_is(arg, path) for arg in actual[1:]) for path in references)
 
 
+def _source_clause_after_output(match: re.Match[str]) -> str:
+    phrase = match[1]
+    unquoted = _QUOTED.sub(lambda quoted: " " * len(quoted[0]), phrase)
+    source = _SOURCE_AFTER_OUTPUT.search(unquoted)
+    return phrase[source.start():] if source else ""
+
+
 def required_sources(label: str, request: str) -> set[str]:
-    explicit = file_references(_OUTPUT.sub("", request)) | web_references(request)
-    return explicit or file_references(label) | web_references(label)
+    input_request = _OUTPUT.sub(_source_clause_after_output, request)
+    explicit = file_references(input_request, include_explicit_paths=True) | web_references(request)
+    return explicit or file_references(label, include_explicit_paths=True) | web_references(label)
 
 
 def source_matches(source: str, target: str) -> bool:

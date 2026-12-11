@@ -7,7 +7,7 @@ import os
 import re
 import shutil
 import subprocess
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from functools import lru_cache
 from pathlib import Path
 from typing import Protocol
@@ -21,17 +21,18 @@ class CliSettings:
     executable: str | None
     model: str
     base_url: str
-    token: str
+    token: str = field(repr=False)
 
     @property
     def gateway_port(self) -> int:
-        url = urlsplit(self.base_url)
-        if (
-            url.scheme not in {"http", "https"} or url.hostname != "127.0.0.1" or not url.port
-            or url.username is not None or url.password is not None or url.query or url.fragment
-        ):
-            raise ValueError("请配置带端口的本机模型网关地址，例如 http://127.0.0.1:3425/v1。")
-        return url.port
+        try:
+            url = urlsplit(self.base_url)
+            if (url.scheme in {"http", "https"} and url.hostname == "127.0.0.1" and url.port
+                    and url.username is None and url.password is None and not url.query and not url.fragment):
+                return url.port
+        except ValueError:
+            pass
+        raise ValueError("请配置带端口的本机模型网关地址，例如 http://127.0.0.1:3425/v1。")
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,6 +45,16 @@ class CliInvocation:
     board_path: Path | None = None
     service_port: int | None = None
     notes_path: Path | None = None
+    settings: CliSettings | None = None
+    max_steps: int | None = None
+    reasoning_effort: str | None = None
+    temperature: float | None = None
+    extra_args: tuple[str, ...] = ()
+    denied_actions: frozenset[str] = frozenset()
+    scope_paths: tuple[str, ...] = ()
+    protected_paths: tuple[Path, ...] = ()
+    prompt_on_stdin: bool = False
+    prompt_file: Path | None = None
 
 
 @dataclass(slots=True)
@@ -60,6 +71,8 @@ class StreamEvent:
     tool_error: bool = False
     text_delta: str = ""
     text_reset: bool = False
+    step: bool = False
+    step_limit_reached: bool = False
 
 
 class CliDriver(Protocol):
@@ -85,7 +98,8 @@ def _installed_candidates(name: str) -> list[Path]:
     home = Path.home()
     match name:
         case "codex":
-            return [Path("/Applications/ChatGPT.app/Contents/Resources/codex-cli/bin/codex")]
+            return [Path(f"/Applications/{name}.app/Contents/Resources/codex-cli/bin/codex")
+                    for name in ("ChatGPT", "Codex")]
         case "claude":
             managed = home / "Library/Application Support/orca/agent-runtimes/claude"
             local = home / ".local/share/claude/versions"
@@ -157,6 +171,7 @@ def event_object(value: dict, key: str) -> dict:
 
 class ConfiguredDriver:
     cli_name: str
+    prompt_transport = "stdin"
 
     def __init__(self, settings: CliSettings | None = None) -> None:
         self.settings = settings if settings is not None else cli_settings(self.cli_name)
@@ -180,16 +195,21 @@ class ConfiguredDriver:
         with os.fdopen(fd, "w", encoding="utf-8") as target:
             target.write(content)
 
-    def is_available(self) -> tuple[bool, str]:
+    def can_launch(self) -> bool:
+        executable = self.settings.executable
+        return bool(executable and Path(executable).is_file() and os.access(executable, os.X_OK))
+
+    def is_available(self, settings: CliSettings | None = None) -> tuple[bool, str]:
+        settings = settings or self.settings
         name = self.cli_name
         prefix = f"HUMAN_AGENT_{name.upper()}_"
-        if not self.settings.executable or not Path(self.settings.executable).is_file():
+        if not self.can_launch():
             version = {"opencode": " 2.x", "claude": " 2.1.295 或更新版本"}.get(name, "")
             return False, f"{name}{version} 无法启动。请安装可用的 CLI，或设置 {prefix}BIN 为可执行文件的绝对路径。"
-        if not self.settings.model or not self.settings.token:
+        if not settings.model or not settings.token:
             return False, f"请为 {name} 配置模型和网关凭证（{prefix}MODEL / {prefix}API_KEY）。"
         try:
-            self.settings.gateway_port
+            settings.gateway_port
         except ValueError:
             return False, f"{name} 缺少隔离运行所需的本机模型网关。请设置 {prefix}BASE_URL。"
-        return True, _version(self.settings.executable)
+        return True, _version(str(settings.executable))

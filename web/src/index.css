@@ -8,8 +8,8 @@
     "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", Menlo, Monaco,
     Consolas, "PingFang SC", monospace;
-  --font-serif: "New York", "Iowan Old Style", "Songti SC", "STSong", "Noto Serif SC",
-    Georgia, serif;
+  --font-serif: "Newsreader Variable", "Newsreader", "Songti SC", "STSong",
+    "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
 
   --color-background: var(--bg-app);
   --color-foreground: var(--fg-primary);
@@ -22,53 +22,99 @@
 }
 
 :root {
-  --bg-app: oklch(0.985 0.003 85);
-  --bg-sidebar: oklch(0.966 0.004 85);
-  --bg-surface: oklch(1 0 0);
-  --bg-elevated: oklch(0.952 0.005 85);
-  --bg-hover: oklch(0.94 0.006 85);
+  --bg-app: #F9FAF0;
+  --bg-sidebar: #F3F4EA;
+  --bg-surface: #FFFFFF;
+  --bg-elevated: #EDEFE5;
+  --bg-container-high: #E8E9DF;
+  --bg-hover: #E8E9DF;
+  --bg-surface-variant: #F5DECE;
+  --bg-recessed: #F3F4EA;
 
-  --fg-primary: oklch(0.19 0.01 260);
-  --fg-secondary: oklch(0.44 0.012 260);
-  --fg-muted: oklch(0.58 0.01 260);
+  --fg-primary: #1A1C16;
+  --fg-secondary: #534438;
+  --fg-muted: #7A6B5D;
 
-  --border-subtle: oklch(0.91 0.005 85);
-  --border-strong: oklch(0.84 0.008 85);
+  --border-subtle: rgba(216, 195, 179, 0.72);
+  --border-strong: #C2AA96;
 
-  --accent-neural: oklch(0.66 0.155 68);
-  --accent-neural-soft: oklch(0.95 0.04 75);
-  --accent-primary: oklch(0.23 0.012 260);
-  --accent-primary-fg: oklch(0.99 0 0);
+  --accent-primary: #8D4F05;
+  --accent-primary-fg: #FFFFFF;
+  --accent-primary-container: #F3A257;
+  --accent-on-primary-container: #6B3900;
+  --accent-neural: #8D4F05;
+  --accent-neural-soft: #FFDCC6;
+  --accent-neural-ink: #301400;
+  --accent-inverse: #2F312B;
+  --accent-inverse-fg: #F0F2E7;
+  --accent-tertiary: #00687B;
+  --accent-tertiary-soft: rgba(87, 193, 220, 0.18);
 
-  --status-ok: oklch(0.58 0.15 152);
-  --status-warn: oklch(0.66 0.155 68);
-  --status-danger: oklch(0.57 0.2 26);
-  --status-danger-soft: oklch(0.96 0.025 25);
+  --status-ok: #426900;
+  --status-success: #426900;
+  --status-ok-soft: #E5F5C8;
+  --status-ok-ink: #112000;
+  --status-warn: #944A00;
+  --status-warn-soft: #FFDCC6;
+  --status-warn-ink: #301400;
+  --status-danger: #BA1A1A;
+  --status-danger-soft: #FFDAD5;
+  --status-danger-ink: #930009;
+
+  --shadow-dock: 0 8px 24px -4px rgba(26, 28, 22, 0.06);
+  --shadow-card: 0 1px 2px rgba(26, 28, 22, 0.04);
+
+  --logo-petal-amber: #D9822B;
+  --logo-petal-ink: #2F312B;
+  --logo-core-teal: #00687B;
 }
 
 .dark {
-  --bg-app: oklch(0.145 0.006 265);
-  --bg-sidebar: oklch(0.125 0.006 265);
-  --bg-surface: oklch(0.175 0.007 265);
-  --bg-elevated: oklch(0.205 0.008 265);
-  --bg-hover: oklch(0.225 0.009 265);
+  --bg-app: #12140F;
+  --bg-sidebar: #1A1C16;
+  --bg-surface: #1E201A;
+  --bg-elevated: #282B24;
+  --bg-container-high: #33362F;
+  --bg-hover: #282B24;
+  --bg-surface-variant: #3D3127;
+  --bg-recessed: #0C0F0A;
 
-  --fg-primary: oklch(0.94 0.004 260);
-  --fg-secondary: oklch(0.71 0.008 260);
-  --fg-muted: oklch(0.53 0.01 260);
+  --fg-primary: #E2E3D9;
+  --fg-secondary: #D8C3B3;
+  --fg-muted: #A08D7F;
 
-  --border-subtle: oklch(0.235 0.008 265);
-  --border-strong: oklch(0.305 0.01 265);
+  --border-subtle: rgba(83, 68, 56, 0.78);
+  --border-strong: #7D6A5B;
 
-  --accent-neural: oklch(0.76 0.145 74);
-  --accent-neural-soft: oklch(0.24 0.038 74);
-  --accent-primary: oklch(0.93 0.004 260);
-  --accent-primary-fg: oklch(0.14 0.006 265);
+  --accent-primary: #FFC492;
+  --accent-primary-fg: #4C2700;
+  --accent-primary-container: #F3A257;
+  --accent-on-primary-container: #6B3900;
+  --accent-neural: #FFC492;
+  --accent-neural-soft: #5A2C00;
+  --accent-neural-ink: #FFDCC6;
+  --accent-inverse: #E2E3D9;
+  --accent-inverse-fg: #2F312B;
+  --accent-tertiary: #76DDF9;
+  --accent-tertiary-soft: rgba(87, 193, 220, 0.16);
 
-  --status-ok: oklch(0.69 0.15 154);
-  --status-warn: oklch(0.76 0.145 74);
-  --status-danger: oklch(0.65 0.19 25);
-  --status-danger-soft: oklch(0.22 0.045 25);
+  --status-ok: #A7D567;
+  --status-success: #A7D567;
+  --status-ok-soft: #263E00;
+  --status-ok-ink: #C2F280;
+  --status-warn: #FFB784;
+  --status-warn-soft: #542900;
+  --status-warn-ink: #FFDCC6;
+  --status-danger: #FFB4AB;
+  --status-danger-soft: #5C0B0E;
+  --status-danger-ink: #FFDAD5;
+
+  --shadow-dock: 0 10px 28px -4px rgba(0, 0, 0, 0.38);
+  --shadow-card: 0 1px 2px rgba(0, 0, 0, 0.25);
+
+  --logo-petal-amber: #F3A257;
+  --logo-petal-ink: #E2E3D9;
+  --logo-core-teal: #57C1DC;
 }
 
 @layer base {
@@ -95,13 +141,25 @@
   code,
   pre,
   kbd,
+  .font-mono,
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  code,
+  pre,
+  kbd,
   .font-mono {
     font-family: var(--font-mono);
-    font-variant-numeric: tabular-nums;
+  }
+
+  .font-serif {
+    font-family: var(--font-serif);
+    font-optical-sizing: auto;
   }
 }
 
-/* Custom subtle scrollbars */
+/* Subtle warm scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -116,28 +174,31 @@
   border-radius: 9999px;
 }
 
-/* React Flow minimalist overrides */
+/* React Flow editorial overrides */
 .react-flow__attribution {
   display: none !important;
 }
 
 .react-flow__controls {
-  box-shadow: none !important;
+  box-shadow: var(--shadow-card) !important;
   border: 1px solid var(--border-subtle) !important;
-  border-radius: 0.625rem !important;
+  border-radius: 0.75rem !important;
   overflow: hidden;
-  background: var(--bg-surface) !important;
+  background: var(--bg-sidebar) !important;
+  padding: 2px !important;
+  gap: 2px !important;
 }
 
 .react-flow__controls-button {
-  background: var(--bg-surface) !important;
-  border-bottom: 1px solid var(--border-subtle) !important;
+  background: transparent !important;
+  border: none !important;
+  border-radius: 0.5rem !important;
   fill: var(--fg-secondary) !important;
   color: var(--fg-secondary) !important;
 }
 
 .react-flow__controls-button:hover {
-  background: var(--bg-hover) !important;
+  background: var(--bg-surface) !important;
   fill: var(--fg-primary) !important;
 }
 
@@ -148,11 +209,11 @@
 }
 
 .synapse-animated-dash {
-  stroke-dasharray: 6 6;
-  animation: synapseDash 1.1s linear infinite;
+  stroke-dasharray: 6 5;
+  animation: synapseDash 1.2s linear infinite;
 }
 
-/* Text Shimmer + Breathing Synaptic Dot (Claude Code / Codex style) */
+/* Text Shimmer + Breathing Synaptic Dot */
 @keyframes textShimmer {
   0% {
     background-position: 120% 0;
@@ -172,7 +233,7 @@
   50% {
     transform: scale(1.12);
     opacity: 1;
-    box-shadow: 0 0 8px 1px color-mix(in oklch, var(--accent-neural) 45%, transparent);
+    box-shadow: 0 0 8px 1px color-mix(in srgb, var(--accent-primary) 42%, transparent);
   }
 }
 
@@ -198,12 +259,17 @@
 
 /* Unified Markdown typography helpers */
 .md-prose {
-  letter-spacing: 0.006em;
+  letter-spacing: 0.005em;
 }
 
 .md-prose-serif {
   font-family: var(--font-serif);
-  letter-spacing: 0.015em;
+  font-optical-sizing: auto;
+  letter-spacing: 0.01em;
+}
+
+.md-prose-serif table {
+  font-family: var(--font-sans);
 }
 
 .md-prose > :first-child {
@@ -234,4 +300,72 @@
   border: 1px solid var(--border-strong);
   border-bottom-width: 2px;
   border-radius: 0.375rem;
+}
+
+/* Brand Rosette Dynamic Logo Animations */
+@keyframes haSlowTurn {
+  from { transform: rotate(0deg); }
+  to { transform: rotate(360deg); }
+}
+
+@keyframes haPetalWave {
+  0%, 100% { stroke-width: 10px; opacity: 0.45; }
+  50% { stroke-width: 12.5px; opacity: 1; }
+}
+
+@keyframes haPetalReply {
+  0%, 100% { stroke-width: 10.5px; opacity: 0.75; }
+  45% { stroke-width: 13px; opacity: 1; }
+}
+
+@keyframes haCoreBreathe {
+  0%, 100% { transform: scale(1); }
+  50% { transform: scale(1.2); }
+}
+
+.ha-logo-mark .ha-rosette-spin {
+  transform-box: view-box;
+  transform-origin: 60px 60px;
+}
+
+.ha-logo-mark .ha-core-node {
+  transform-box: fill-box;
+  transform-origin: center;
+}
+
+.ha-logo-mark[data-logo-state="thinking"] .ha-rosette-spin {
+  animation: haSlowTurn 10s linear infinite;
+}
+
+.ha-logo-mark[data-logo-state="thinking"] .p1 { animation: haPetalWave 1.5s ease-in-out infinite 0s; }
+.ha-logo-mark[data-logo-state="thinking"] .p2 { animation: haPetalWave 1.5s ease-in-out infinite 0.25s; }
+.ha-logo-mark[data-logo-state="thinking"] .p3 { animation: haPetalWave 1.5s ease-in-out infinite 0.5s; }
+.ha-logo-mark[data-logo-state="thinking"] .p4 { animation: haPetalWave 1.5s ease-in-out infinite 0.75s; }
+.ha-logo-mark[data-logo-state="thinking"] .p5 { animation: haPetalWave 1.5s ease-in-out infinite 1s; }
+.ha-logo-mark[data-logo-state="thinking"] .p6 { animation: haPetalWave 1.5s ease-in-out infinite 1.25s; }
+
+.ha-logo-mark[data-logo-state="replying"] .ha-rosette-spin {
+  animation: haSlowTurn 4.5s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
+}
+
+.ha-logo-mark[data-logo-state="replying"] .ha-core-node {
+  animation: haCoreBreathe 1s ease-in-out infinite;
+}
+
+.ha-logo-mark[data-logo-state="replying"] .p1,
+.ha-logo-mark[data-logo-state="replying"] .p3,
+.ha-logo-mark[data-logo-state="replying"] .p5 {
+  animation: haPetalReply 1s ease-in-out infinite 0s;
+}
+
+.ha-logo-mark[data-logo-state="replying"] .p2,
+.ha-logo-mark[data-logo-state="replying"] .p4,
+.ha-logo-mark[data-logo-state="replying"] .p6 {
+  animation: haPetalReply 1s ease-in-out infinite 0.5s;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .ha-logo-mark * {
+    animation: none !important;
+  }
 }

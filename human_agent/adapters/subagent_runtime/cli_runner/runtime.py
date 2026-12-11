@@ -13,30 +13,45 @@ import stat
 import time
 from collections.abc import Awaitable, Callable, Collection
 from contextlib import asynccontextmanager, nullcontext, suppress
-from dataclasses import replace
+from dataclasses import asdict, dataclass, replace
+from hashlib import sha256
 from pathlib import Path
 from typing import TextIO
 
+from human_agent.adapters.memory_markdown import SpecialistMemory, fit_memory_context, render_ticket_context
+from human_agent.adapters.skills import preload_skill_markdown
 from human_agent.contracts import (
-    OrganTicket, SubAgentRunOutput, TaskContextPack, TaskTextFilter, WorktreeSpec,
+    ModelProfileCredentials, OrganRuntimeConfig, OrganTicket, SubAgentRunOutput, TaskContextPack, TaskTextFilter, WorktreeSpec,
     display_command_summary, display_tool_path, sanitize_deliverable_text, select_specialist_prose, visible_task_text,
 )
-from human_agent.ports import WorktreeError, WorktreeManagerPort
+from human_agent.core.dynamic_organs import CliExecutionPolicy, validate_cli_runtime_config
+from human_agent.ports import SkillRegistryPort, WorktreeError, WorktreeManagerPort
 
+from ..builtin_tools import render_pinned_references
 from ..worktree_artifacts import save_worktree_patch
 from ..command_sandbox import CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command
-from .driver import SESSION_ID, CliDriver, CliInvocation, StreamEvent
-from .sandbox import NativeCliSandbox
+from .driver import SESSION_ID, CliDriver, CliInvocation, CliSettings, ConfiguredDriver, StreamEvent
+from .sandbox import NativeCliSandbox, checkout_protected_paths, normalize_scope_paths
 
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,96}")
+_SESSION_DIRECTORY = re.compile(r"session-[0-9a-f]{24}")
 _MAX_LOG_BYTES = 24 * 1024 * 1024
 _MAX_DRAFT_CHARS = 32_000
 _MERGE = "merge_worktree_changes"
 _INIT_BASELINE = "init_git_baseline"
+_EXTRA_VERIFY = "organ_extra_tool_approval"
+_ISOLATION_UNAVAILABLE = "本机 CLI 隔离不可用。请在支持 macOS sandbox-exec 的环境运行。"
 _TOOL_TITLES = {
     "action": "使用工具", "command": "执行命令", "read": "读取文件", "search": "搜索内容",
     "web": "读取网页", "write": "更新文件",
 }
+
+
+@dataclass(frozen=True, slots=True)
+class _RunPolicy:
+    settings: CliSettings
+    execution: CliExecutionPolicy
+    timeout: float
 
 
 def _clean_line(text: str, limit: int = 280) -> str:
@@ -55,6 +70,38 @@ def _note_stamp(path: Path | None) -> tuple[int, int, int, int] | None:
             if stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size > 0:
                 return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
     return None
+
+
+def _resume_directory(root: Path, fingerprint: str, session_id: str | None) -> Path | None:
+    if not session_id:
+        return None
+    try:
+        fd = os.open(root / "resume.json", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as stream:
+            info = os.fstat(stream.fileno())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return None
+            receipt = json.loads(stream.read(2048))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(receipt, dict) or (receipt.get("fingerprint"), receipt.get("session_id")) != (fingerprint, session_id):
+        return None
+    name = receipt.get("state")
+    if not isinstance(name, str) or not _SESSION_DIRECTORY.fullmatch(name):
+        return None
+    state = root / name
+    return state if state.is_dir() and not state.is_symlink() else None
+
+
+def _session_fingerprint(
+    ticket: OrganTicket, settings: CliSettings, skill: str, seed: Collection[str], read_only: bool,
+) -> str:
+    assert ticket.organ_config is not None
+    metadata = [
+        ticket.organ_id, ticket.session_id, settings.base_url, settings.model, read_only,
+        ticket.scope_paths, ticket.collab_board_path, ticket.notes_path, asdict(ticket.organ_config), skill, list(seed),
+    ]
+    return sha256(json.dumps(metadata, ensure_ascii=False, sort_keys=True).encode()).hexdigest()
 
 
 def _display_detail(event: StreamEvent, cwd: Path) -> str:
@@ -108,6 +155,9 @@ class CliSubAgentRuntime:
         verify: Callable[[WorkspaceFiles, str], tuple[str, CommandArtifact]] = execute_workspace_command,
         protected_paths: Collection[Path] = (),
         timeout: float = 600,
+        resolve_model_profile: Callable[[str], ModelProfileCredentials] | None = None,
+        specialist_memory: SpecialistMemory | None = None,
+        skill_registry: SkillRegistryPort | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.logs_dir = logs_dir.resolve()
@@ -121,12 +171,54 @@ class CliSubAgentRuntime:
         self.verify = verify
         self.protected_paths = tuple(protected_paths)
         self.timeout = timeout
+        self.resolve_model_profile = resolve_model_profile
+        self.specialist_memory = specialist_memory
+        self.skill_registry = skill_registry
         self._running: set[str] = set()
 
     def availability(self) -> tuple[bool, str]:
         if not self.sandbox.is_available():
-            return False, "本机 CLI 隔离不可用。请在支持 macOS sandbox-exec 的环境运行。"
+            return False, _ISOLATION_UNAVAILABLE
         return self.driver.is_available()
+
+    def can_configure(self) -> bool:
+        if isinstance(self.driver, ConfiguredDriver):
+            return self.sandbox.is_available() and self.driver.can_launch()
+        return self.availability()[0]
+
+    def configured_availability(self, config: OrganRuntimeConfig) -> tuple[bool, str]:
+        if not self.sandbox.is_available():
+            return False, _ISOLATION_UNAVAILABLE
+        try:
+            return self._settings_availability(self._policy(config).settings)
+        except ValueError as exc:
+            return False, str(exc)
+
+    def _settings_availability(self, settings: CliSettings) -> tuple[bool, str]:
+        if isinstance(self.driver, ConfiguredDriver):
+            return self.driver.is_available(settings)
+        return self.driver.is_available()
+
+    def _policy(self, config: OrganRuntimeConfig | None) -> _RunPolicy:
+        settings = self.driver.settings
+        if config is None:
+            return _RunPolicy(settings, CliExecutionPolicy(), self.timeout)
+        execution = validate_cli_runtime_config(self.driver.cli_name, config)
+        if config.model.provider_profile:
+            if not self.resolve_model_profile:
+                raise ValueError("请在系统设置中为专员配置可用的模型档位。")
+            try:
+                profile = self.resolve_model_profile(config.model.provider_profile)
+            except (KeyError, OSError, ValueError):
+                raise ValueError("无法读取该专员的模型档位，请检查系统模型设置。") from None
+            settings = replace(settings, model=profile.model, base_url=profile.base_url.rstrip("/"), token=profile.api_key)
+            settings.gateway_port
+        if model := config.execution.cli_model or config.model.model:
+            settings = replace(settings, model=model)
+        timeout = config.execution.timeout_sec
+        if config.skills.mode != "none" and config.skills.preload_skills and self.skill_registry is None:
+            raise ValueError("未配置专员技能库，无法预装指定技能。")
+        return _RunPolicy(settings, execution, self.timeout if timeout is None else timeout)
 
     def _progress(self, ticket: OrganTicket, text: str) -> None:
         if self.on_progress:
@@ -142,20 +234,20 @@ class CliSubAgentRuntime:
         expected_result: str = "inspect", user_request: str = "",
         workspace_override: str | None = None, force_read_only: bool = False,
         context_pack: TaskContextPack | None = None,
+        organ_config: OrganRuntimeConfig | None = None,
     ) -> SubAgentRunOutput:
         ticket = OrganTicket(
             task_id, organ_id, instruction, expected_result=expected_result,
             user_request=user_request, source_needed=source_needed, read_only=force_read_only,
-            context_pack=context_pack,
+            context_pack=context_pack, organ_config=organ_config,
         )
         return await self.run_ticket(ticket, system_skill_md)
 
     async def run_ticket(self, ticket: OrganTicket, system_skill_md: str = "") -> SubAgentRunOutput:
         start = time.monotonic()
         result = SubAgentRunOutput(False, "", exit_code=-1)
-        available, reason = self.availability()
-        if not available:
-            result.one_line_summary = reason
+        if not self.sandbox.is_available():
+            result.one_line_summary = _ISOLATION_UNAVAILABLE
             return result
         key = ticket.worktree_key or ticket.task_id
         if not _KEY.fullmatch(ticket.task_id) or not _KEY.fullmatch(key) or key in self._running:
@@ -166,7 +258,17 @@ class CliSubAgentRuntime:
             return result
         self._running.add(key)
         try:
-            await self._run(ticket, system_skill_md, key, result)
+            policy = self._policy(ticket.organ_config)
+            if ticket.verify_command and policy.execution.verify_denied:
+                result.one_line_summary = "本专员没有执行验收命令的权限。"
+                result.verification_passed = False
+                return result
+            available, reason = self._settings_availability(policy.settings)
+            if not available:
+                result.one_line_summary = reason
+                return result
+            ticket = replace(ticket, scope_paths=list(normalize_scope_paths(ticket.scope_paths)))
+            await self._run(ticket, system_skill_md, key, policy, result)
         except (OSError, ValueError, WorktreeError, WorkspaceBoundaryError) as exc:
             result.one_line_summary = f"{self.driver.cli_name}执行未完成。{_clean_line(str(exc))}"
         finally:
@@ -174,9 +276,10 @@ class CliSubAgentRuntime:
             result.duration_ms = int((time.monotonic() - start) * 1000)
         return result
 
-    async def _run(self, ticket: OrganTicket, skill: str, key: str, result: SubAgentRunOutput) -> None:
-        read_only = ticket.read_only or ticket.expected_result not in ("code_change", "file", "engineering")
+    async def _run(self, ticket: OrganTicket, skill: str, key: str, policy: _RunPolicy, result: SubAgentRunOutput) -> None:
         spec = ticket.worktree
+        read_only = (ticket.read_only or (spec is not None and spec.read_only)
+                     or ticket.expected_result not in ("code_change", "file", "engineering"))
         if spec is None:
             has_baseline = await asyncio.to_thread(self.worktrees.has_baseline)
             if not has_baseline and not read_only:
@@ -206,15 +309,14 @@ class CliSubAgentRuntime:
         state.mkdir(mode=0o700, parents=True, exist_ok=True)
         if not state.resolve().is_relative_to(self.logs_dir):
             raise ValueError("任务会话目录无效。")
-        (state / "hook_denials.jsonl").unlink(missing_ok=True)
         log_path = self.logs_dir / f"{ticket.task_id}_cli.jsonl"
         snapshot = nullcontext(Path(spec.worktree_path)) if spec else WorkspaceFiles(
-            self.workspace, self.protected_paths,
+            self.workspace, checkout_protected_paths(self.workspace, self.workspace, self.protected_paths),
         ).snapshot()
         try:
             with snapshot as cwd, _open_log(log_path) as log:
                 result.trace_file_path = str(log_path)
-                await self._run_in_checkout(ticket, skill, spec, cwd, state, log, result, read_only)
+                await self._run_in_checkout(ticket, skill, spec, cwd, state, log, result, read_only, policy)
         finally:
             if (spec and spec.read_only and not ticket.defer_merge_approval
                     and not (ticket.root_task_id or result.needs_input)):
@@ -222,15 +324,57 @@ class CliSubAgentRuntime:
 
     async def _run_in_checkout(
         self, ticket: OrganTicket, skill: str, spec: WorktreeSpec | None, cwd: Path,
-        state: Path, log: TextIO, result: SubAgentRunOutput, read_only: bool,
+        state: Path, log: TextIO, result: SubAgentRunOutput, read_only: bool, policy: _RunPolicy,
     ) -> None:
+        cwd = cwd.resolve()
+        protected = checkout_protected_paths(self.workspace, cwd, self.protected_paths)
+        config = ticket.organ_config
+        resume_root = state
+        fingerprint = None
+        prompt_context = None
+        if config is not None:
+            seed = await asyncio.to_thread(
+                self._configured_prompt_context, replace(ticket, context_pack=None), cwd, protected,
+            )
+            fingerprint = _session_fingerprint(ticket, policy.settings, skill, seed, read_only)
+            resumed = _resume_directory(resume_root, fingerprint, ticket.cli_session_id)
+            if resumed is None:
+                state = ConfiguredDriver.state_directory(resume_root, f"session-{secrets.token_hex(12)}")
+                ticket = replace(ticket, cli_session_id=None, previous_attempt_summary="")
+            else:
+                state = resumed
+            prompt_context = seed
+            if ticket.context_pack is not None and not ticket.cli_session_id:
+                prompt_context = await asyncio.to_thread(self._configured_prompt_context, ticket, cwd, protected)
+        (state / "hook_denials.jsonl").unlink(missing_ok=True)
+        prompt_transport = getattr(self.driver, "prompt_transport", None) if config is not None else None
+        prompt_file = state / "request.txt" if prompt_transport == "file" else None
         invocation = CliInvocation(
-            cwd, state, self._prompt(ticket, skill, read_only), read_only, ticket.cli_session_id,
+            cwd, state, self._prompt(ticket, skill, read_only, prompt_context=prompt_context), read_only, ticket.cli_session_id,
             Path(ticket.collab_board_path).resolve() if ticket.collab_board_path else None,
             notes_path=Path(ticket.notes_path) if ticket.notes_path else None,
+            settings=policy.settings, max_steps=config.execution.max_steps if config else None,
+            reasoning_effort=config.model.reasoning_effort if config else None,
+            temperature=config.model.temperature if config else None,
+            extra_args=policy.execution.extra_args, denied_actions=policy.execution.denied_actions,
+            scope_paths=tuple(ticket.scope_paths), protected_paths=protected,
+            prompt_on_stdin=prompt_transport == "stdin", prompt_file=prompt_file,
         )
-        async with self._launch(invocation, log) as (command, env):
-            finished, cli_failed, text = await self._stream(command, env, cwd, ticket, log, result)
+        try:
+            if prompt_file is not None:
+                ConfiguredDriver.save_private_file(prompt_file, invocation.prompt)
+            async with asyncio.timeout(policy.timeout):
+                async with self._launch(invocation, log) as (command, env):
+                    finished, cli_failed, text = await self._stream(
+                        command, env, cwd, ticket, log, result, invocation.max_steps,
+                        stdin_text=invocation.prompt if invocation.prompt_on_stdin else None,
+                    )
+        except TimeoutError:
+            result.one_line_summary = "CLI 执行超时，已终止。可减少工单范围后重试。"
+            return
+        finally:
+            if prompt_file is not None:
+                prompt_file.unlink(missing_ok=True)
         if (state / "hook_denials.jsonl").exists():
             self._progress(ticket, "已拦截高危工具操作")
             result.spinal_violation = True
@@ -240,6 +384,10 @@ class CliSubAgentRuntime:
             if not result.one_line_summary:
                 result.one_line_summary = f"{self.driver.cli_name}未完成本次工单。请检查模型网关、CLI 凭证和运行日志。"
             return
+        if fingerprint is not None and result.cli_session_id:
+            ConfiguredDriver.save_settings(resume_root / "resume.json", {
+                "fingerprint": fingerprint, "session_id": result.cli_session_id, "state": state.name,
+            })
         if question := re.search(r"(?:^|\n)HA_NEEDS_INPUT:\s*([^\n]+)", text):
             result.needs_input = True
             result.one_line_summary = _clean_line(question.group(1)) or "请提供完成任务所需的材料。"
@@ -251,9 +399,11 @@ class CliSubAgentRuntime:
         else:
             diff_summary = ""
         if ticket.verify_command:
-            if self.on_tool_action and not await self.on_tool_action(
-                ticket.task_id, ticket.organ_id, ticket.verify_command,
-            ):
+            gate = {"rule": _EXTRA_VERIFY} if policy.execution.verify_requires_approval else {}
+            approved = not policy.execution.verify_requires_approval
+            if self.on_tool_action:
+                approved = await self.on_tool_action(ticket.task_id, ticket.organ_id, ticket.verify_command, **gate)
+            if not approved:
                 result.approval_denied = True
                 result.verification_passed = False
                 result.one_line_summary = "验收命令未获批准，任务改动已保留。"
@@ -297,7 +447,8 @@ class CliSubAgentRuntime:
     def _verify_snapshot(self, cwd: Path, commit: str | None, command: str) -> tuple[str, CommandArtifact]:
         snapshot = self.worktrees.snapshot_commit(commit) if commit else nullcontext(cwd)
         with snapshot as verified:
-            return self.verify(WorkspaceFiles(verified), command)
+            protected = checkout_protected_paths(self.workspace, verified, self.protected_paths)
+            return self.verify(WorkspaceFiles(verified, protected), command)
 
     async def _complete_write(
         self, ticket: OrganTicket, spec: WorktreeSpec, diff_summary: str, result: SubAgentRunOutput,
@@ -348,17 +499,18 @@ class CliSubAgentRuntime:
 
     @asynccontextmanager
     async def _launch(self, invocation: CliInvocation, log: TextIO):
+        settings = invocation.settings or self.driver.settings
         env = self.driver.prepare(invocation)
         build_service = getattr(self.driver, "build_service", None)
         if build_service is None:
-            yield self.sandbox.build_launch(self.driver.build_command(invocation), invocation, self.driver.settings, env)
+            yield self.sandbox.build_launch(self.driver.build_command(invocation), invocation, settings, env)
             return
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as reservation:
             reservation.bind(("127.0.0.1", 0))
             port = reservation.getsockname()[1]
         invocation = replace(invocation, service_port=port)
         env["OPENCODE_SERVER_PASSWORD"] = secrets.token_urlsafe(24)
-        command, service_env = self.sandbox.build_launch(build_service(port), invocation, self.driver.settings, env)
+        command, service_env = self.sandbox.build_launch(build_service(port), invocation, settings, env)
         service = await asyncio.create_subprocess_exec(
             *command, cwd=invocation.cwd, env=service_env, stdin=asyncio.subprocess.DEVNULL,
             stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT, start_new_session=True,
@@ -366,23 +518,24 @@ class CliSubAgentRuntime:
         assert service.stdout is not None
         reader = None
         try:
-            async with asyncio.timeout(min(self.timeout, 20)):
-                while line := await service.stdout.readline():
-                    decoded = line.decode("utf-8", "replace").rstrip()
-                    self._log(log, "service", decoded)
-                    if decoded == f"server listening on http://127.0.0.1:{port}":
-                        break
-                else:
-                    raise ValueError("OpenCode 隔离服务无法启动。请检查运行日志。")
+            try:
+                async with asyncio.timeout(20):
+                    while line := await service.stdout.readline():
+                        decoded = line.decode("utf-8", "replace").rstrip()
+                        self._log(log, "service", decoded)
+                        if decoded == f"server listening on http://127.0.0.1:{port}":
+                            break
+                    else:
+                        raise ValueError("OpenCode 隔离服务无法启动。请检查运行日志。")
+            except TimeoutError as exc:
+                raise ValueError("OpenCode 隔离服务启动超时。") from exc
 
             async def read_service() -> None:
                 while line := await service.stdout.readline():
                     self._log(log, "service", line.decode("utf-8", "replace").rstrip())
 
             reader = asyncio.create_task(read_service())
-            yield self.sandbox.build_launch(self.driver.build_command(invocation), invocation, self.driver.settings, env)
-        except TimeoutError as exc:
-            raise ValueError("OpenCode 隔离服务启动超时。") from exc
+            yield self.sandbox.build_launch(self.driver.build_command(invocation), invocation, settings, env)
         finally:
             if reader is not None:
                 reader.cancel()
@@ -391,16 +544,21 @@ class CliSubAgentRuntime:
 
     async def _stream(
         self, args: list[str], env: dict[str, str], cwd: Path,
-        ticket: OrganTicket, log: TextIO, result: SubAgentRunOutput,
+        ticket: OrganTicket, log: TextIO, result: SubAgentRunOutput, max_steps: int | None,
+        *, stdin_text: str | None = None,
     ) -> tuple[bool, bool, str]:
         notes = Path(ticket.notes_path) if ticket.notes_path else None
         observed_note = _note_stamp(notes)
         proc = await asyncio.create_subprocess_exec(
-            *args, cwd=cwd, env=env, stdin=asyncio.subprocess.DEVNULL, stdout=asyncio.subprocess.PIPE,
+            *args, cwd=cwd, env=env,
+            stdin=asyncio.subprocess.PIPE if stdin_text is not None else asyncio.subprocess.DEVNULL,
+            stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.PIPE, start_new_session=True, limit=2 * 1024 * 1024,
         )
         finished, failed, output_size = False, False, 0
         active_tools: dict[tuple[bool, str], dict[str, str]] = {}
+        seen_tool_ids: set[str] = set()
+        tool_calls = model_steps = 0
         tool_seq = 0
         text_filter = TaskTextFilter()
         draft_length = 0
@@ -455,8 +613,27 @@ class CliSubAgentRuntime:
             progress = f"正在{title}" if status == "running" else f"{title}{'失败' if status == 'error' else '完成'}"
             self._progress(ticket, progress + (f" · {current['detail']}" if current["detail"] else ""))
 
+        def check_budget(event: StreamEvent) -> None:
+            nonlocal model_steps, tool_calls
+            if event.step_limit_reached:
+                raise ValueError("CLI 执行达到配置的步数上限，已终止。")
+            if max_steps is None:
+                return
+            if event.step:
+                model_steps += 1
+            if event.tool:
+                if event.tool_id is not None:
+                    tool_calls += event.tool_id not in seen_tool_ids
+                    seen_tool_ids.add(event.tool_id)
+                else:
+                    kind = event.tool if event.tool in _TOOL_TITLES else "action"
+                    tool_calls += (False, kind) not in active_tools
+            if max(tool_calls, model_steps) > max_steps:
+                raise ValueError("CLI 执行超过配置的步数上限，已终止。")
+
         def handle(event: StreamEvent) -> None:
             nonlocal finished, failed, draft_length, completed_text
+            check_budget(event)
             finished |= event.finished
             failed |= event.failed
             if event.session_id and SESSION_ID.fullmatch(event.session_id):
@@ -502,12 +679,24 @@ class CliSubAgentRuntime:
         assert proc.stdout is not None and proc.stderr is not None
         self._progress(ticket, f"已启动 {self.driver.cli_name} 隔离进程")
         readers = [asyncio.create_task(drain(proc.stdout, "stdout")), asyncio.create_task(drain(proc.stderr, "stderr"))]
+        async def write_prompt() -> None:
+            assert proc.stdin is not None and stdin_text is not None
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                await proc.stdin.drain()
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+            finally:
+                proc.stdin.close()
+
+        if stdin_text is not None:
+            readers.append(asyncio.create_task(write_prompt()))
         try:
-            async with asyncio.timeout(self.timeout):
-                await asyncio.gather(*readers)
-                await proc.wait()
-        except TimeoutError:
-            result.one_line_summary = "CLI 执行超时，已终止。可减少工单范围后重试。"
+            await asyncio.gather(*readers)
+            await proc.wait()
+        except asyncio.CancelledError:
+            reset_draft()
+            raise
         except ValueError as exc:
             result.one_line_summary = _clean_line(str(exc))
         finally:
@@ -532,8 +721,36 @@ class CliSubAgentRuntime:
         log.write(json.dumps({"stream": stream, "line": line}, ensure_ascii=False) + "\n")
         log.flush()
 
+    def _configured_prompt_context(
+        self, ticket: OrganTicket, cwd: Path, protected_paths: Collection[Path],
+    ) -> list[str]:
+        config = ticket.organ_config
+        assert config is not None
+        context_pack = None if ticket.cli_session_id else ticket.context_pack
+        if self.specialist_memory:
+            memory = self.specialist_memory.prepare(ticket.organ_id, ticket.instruction, config.memory, context_pack)
+        else:
+            memory = fit_memory_context(
+                [render_ticket_context(context_pack, ticket.instruction, config.memory)], config.memory.context_token_budget,
+            )
+        sections = [memory]
+        binding = config.skills
+        if self.skill_registry and binding.mode != "none" and binding.preload_skills:
+            sections.append(preload_skill_markdown(
+                self.skill_registry, binding.preload_skills,
+                allowed_skill_ids=binding.allowed_skills if binding.mode == "scoped" else None,
+                char_budget=binding.preload_char_budget,
+            ))
+        policy = config.execution
+        sections.append(render_pinned_references(cwd, policy.pinned_reference_files, protected_paths))
+        if policy.output_style_hint:
+            sections.append(f"输出格式要求\n{policy.output_style_hint[:4096]}")
+        return sections
+
     @staticmethod
-    def _prompt(ticket: OrganTicket, skill: str, read_only: bool) -> str:
+    def _prompt(
+        ticket: OrganTicket, skill: str, read_only: bool, *, prompt_context: Collection[str] | None = None,
+    ) -> str:
         sections = [
             "在当前目录的隔离工作树内完成工单。使用工具实际执行。Git 提交和合并由调度器处理，请直接编辑文件后结束。",
             "禁止推送、切换分支、修改 Git 设置或向外部发送资料。",
@@ -543,10 +760,10 @@ class CliSubAgentRuntime:
         ]
         if ticket.cli_session_id and ticket.previous_attempt_summary:
             sections.append(f"上次执行回执\n{ticket.previous_attempt_summary}")
-        if ticket.context_pack is not None and not ticket.cli_session_id:
-            rendered = ticket.context_pack.render(ticket.instruction)
-            if rendered:
-                sections.append(rendered)
+        if prompt_context is not None:
+            sections.extend(prompt_context)
+        elif ticket.context_pack is not None and not ticket.cli_session_id:
+            sections.append(ticket.context_pack.render(ticket.instruction))
         if ticket.source_needed:
             sections.append(f"需要核对的资料\n{ticket.source_needed}")
         if ticket.scope_paths:

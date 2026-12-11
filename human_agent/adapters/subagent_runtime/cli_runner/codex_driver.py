@@ -12,12 +12,13 @@ class CodexDriver(ConfiguredDriver):
 
     def prepare(self, run: CliInvocation) -> dict[str, str]:
         home = self.state_directory(run.state_dir, "codex")
-        return {"HA_MODEL_TOKEN": self.settings.token, "CODEX_HOME": str(home)}
+        return {"HA_MODEL_TOKEN": (run.settings or self.settings).token, "CODEX_HOME": str(home)}
 
     def build_command(self, run: CliInvocation) -> list[str]:
+        settings = run.settings or self.settings
         # The outer NativeCliSandbox enforces the worktree policy. The installed Codex
         # workspace-write helper fails to apply its nested profile under this policy.
-        command = [str(self.settings.executable), "exec"]
+        command = [str(settings.executable), "exec"]
         if run.session_id:
             command += ["resume"]
         else:
@@ -25,13 +26,21 @@ class CodexDriver(ConfiguredDriver):
         command += [
             "--json", "--ignore-user-config", "--ignore-rules", "--skip-git-repo-check",
             "-c", 'sandbox_mode="danger-full-access"', "-c", 'approval_policy="never"', "-c", 'web_search="disabled"',
+            "-c", 'mcp_servers={}', "-c", "features.apps=false", "-c", "features.plugins=false",
+            "-c", "features.multi_agent=false", "-c", "features.multi_agent_v2=false",
+            "-c", 'shell_environment_policy.exclude=["HA_MODEL_TOKEN"]',
             "-c", 'model_provider="human_agent"',
-            "-c", f"model_providers.human_agent.base_url={json.dumps(self.settings.base_url)}",
+            "-c", f"model_providers.human_agent.base_url={json.dumps(settings.base_url)}",
             "-c", 'model_providers.human_agent.name="Human Agent"',
             "-c", 'model_providers.human_agent.env_key="HA_MODEL_TOKEN"',
-            "-m", self.settings.model,
+            "-m", settings.model,
         ]
-        return [*command, "--", *([run.session_id] if run.session_id else []), run.prompt]
+        if run.reasoning_effort:
+            command += ["-c", f"model_reasoning_effort={json.dumps(run.reasoning_effort)}"]
+        if "shell" in run.denied_actions:
+            command += ["-c", "features.shell_tool=false", "-c", "features.unified_exec=false"]
+        return [*command, *run.extra_args, "--", *([run.session_id] if run.session_id else []),
+                "-" if run.prompt_on_stdin else run.prompt]
 
     def parse_stream_line(self, line: str) -> StreamEvent | None:
         event = object_event(line)
@@ -64,9 +73,11 @@ class CodexDriver(ConfiguredDriver):
                         return StreamEvent(tool="write", detail=files, tool_id=tool_id, tool_done=done, tool_error=error)
                     case "agent_message" if done:
                         return StreamEvent("已收到任务摘要", text=event_field(item, "text"))
+                    case "reasoning" if done:
+                        return StreamEvent(step=True)
                     case "web_search":
                         return StreamEvent(tool="web", tool_id=tool_id, tool_done=done, tool_error=error)
-                    case "mcp_tool_call" | "collab_tool_call":
+                    case "mcp_tool_call" | "collab_tool_call" | "dynamic_tool_call" | "todo_list":
                         return StreamEvent(tool="action", tool_id=tool_id, tool_done=done, tool_error=error)
             case "turn.completed":
                 return StreamEvent(finished=True)

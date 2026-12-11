@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from typing import Any, Protocol
 
 from human_agent.contracts import AgentSkillDocument, AgentSkillMetadata
 
 
 class SkillRegistryPort(Protocol):
-    def list_skills(self) -> list[AgentSkillMetadata]: ...
+    def list_skills(self, *, allowed_skill_ids: Collection[str] | None = None) -> list[AgentSkillMetadata]: ...
 
-    def search_skills(self, query: str = "", *, limit: int = 8) -> list[AgentSkillMetadata]: ...
+    def search_skills(
+        self, query: str = "", *, limit: int = 8, allowed_skill_ids: Collection[str] | None = None,
+    ) -> list[AgentSkillMetadata]: ...
 
     def read_skill(self, skill_id: str) -> AgentSkillDocument | None: ...
 

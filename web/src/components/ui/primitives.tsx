@@ -5,26 +5,26 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[var(--border-strong)] disabled:pointer-events-none disabled:opacity-45 cursor-pointer select-none",
+  "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-colors duration-150 ease-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 disabled:pointer-events-none disabled:opacity-45 cursor-pointer select-none",
   {
     variants: {
       variant: {
         primary:
-          "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90",
+          "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90 shadow-[var(--shadow-card)]",
         secondary:
           "bg-[var(--bg-surface)] text-[var(--fg-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)]",
         ghost:
           "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-hover)]",
         danger:
-          "bg-[var(--status-danger)] text-white hover:opacity-92 shadow-2xs",
+          "bg-[var(--status-danger)] text-white dark:text-[#690004] hover:opacity-92 shadow-[var(--shadow-card)]",
         neural:
-          "bg-[var(--accent-neural-soft)] text-[var(--fg-primary)] border border-[var(--accent-neural)]/35 hover:border-[var(--accent-neural)]",
+          "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)] border border-[var(--accent-primary-container)]/50 hover:border-[var(--accent-primary)]",
       },
       size: {
-        xs: "h-7 px-2 text-xs",
-        sm: "h-8 px-2.5 text-xs",
-        md: "h-9 px-3.5 text-sm",
-        icon: "h-7 w-7 p-0",
+        xs: "h-7 px-2.5 text-xs",
+        sm: "h-8 px-3 text-xs",
+        md: "h-9 px-3.5 text-[13px]",
+        icon: "h-8 w-8 p-0",
       },
     },
     defaultVariants: {
@@ -55,18 +55,20 @@ export const Button = React.forwardRef<HTMLButtonElement, ButtonProps>(
 Button.displayName = "Button";
 
 const badgeVariants = cva(
-  "inline-flex items-center gap-1 rounded-md px-1.5 py-0.5 text-[11px] font-medium leading-none tracking-tight",
+  "inline-flex items-center gap-1 rounded-full px-2 py-0.5 text-[11px] font-medium leading-none tracking-tight tabular-nums",
   {
     variants: {
       tone: {
         neutral:
           "bg-[var(--bg-elevated)] text-[var(--fg-secondary)] border border-[var(--border-subtle)]",
         neural:
-          "bg-[var(--accent-neural-soft)] text-[var(--accent-neural)] border border-[var(--accent-neural)]/30",
-        ok: "bg-[var(--status-ok)]/12 text-[var(--status-ok)] border border-[var(--status-ok)]/25",
-        warn: "bg-[var(--status-warn)]/12 text-[var(--status-warn)] border border-[var(--status-warn)]/30",
+          "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)] border border-[var(--accent-primary-container)]/40",
+        tertiary:
+          "bg-[var(--accent-tertiary-soft)] text-[var(--accent-tertiary)] border border-[var(--accent-tertiary)]/25",
+        ok: "bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)] border border-[var(--status-ok)]/20",
+        warn: "bg-[var(--status-warn-soft)] text-[var(--status-warn-ink)] border border-[var(--status-warn)]/25",
         danger:
-          "bg-[var(--status-danger-soft)] text-[var(--status-danger)] border border-[var(--status-danger)]/30",
+          "bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)] border border-[var(--status-danger)]/25",
       },
     },
     defaultVariants: {
@@ -121,7 +123,7 @@ export function ActionTooltip({
       <TooltipPrimitive.Portal>
         <TooltipPrimitive.Content
           sideOffset={6}
-          className="z-50 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] shadow-md"
+          className="z-50 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] shadow-[var(--shadow-dock)]"
         >
           <span>{label}</span>
           {shortcut ? <Kbd>{shortcut}</Kbd> : null}

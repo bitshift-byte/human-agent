@@ -166,7 +166,7 @@ function CodeBlock({
   };
 
   return (
-    <div className="not-prose my-3 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] shadow-2xs">
+    <div className="not-prose my-3 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] font-sans shadow-2xs">
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-mono font-medium text-[var(--fg-secondary)]">
@@ -294,7 +294,7 @@ function CodeBlock({
 export function MarkdownView({
   text,
   variant = "chat",
-  fontStyle = "sans",
+  fontStyle,
   streaming = false,
   allowImages = true,
   enableHeadingIds = false,
@@ -310,6 +310,7 @@ export function MarkdownView({
 }) {
   const isCompact = variant === "compact";
   const isDocument = variant === "document";
+  const resolvedFontStyle = fontStyle ?? (isCompact ? "sans" : "serif");
 
   const components = useMemo<Components>(() => {
     const collapsibleCode = variant !== "document";
@@ -318,12 +319,12 @@ export function MarkdownView({
         <h1
           id={enableHeadingIds ? buildHeadingId(1, extractNodeText(children)) : undefined}
           className={cn(
-            "scroll-mt-6 border-b border-[var(--border-subtle)] font-semibold tracking-tight text-[var(--fg-primary)] first:mt-0",
+            "scroll-mt-6 border-b border-[var(--border-subtle)] text-[var(--fg-primary)] first:mt-0",
             isCompact
-              ? "mt-3.5 mb-2 pb-1 text-[15.5px] leading-snug"
+              ? "mt-3.5 mb-2 pb-1 text-[15.5px] font-semibold tracking-tight leading-snug"
               : isDocument
-              ? "mt-7 mb-3.5 pb-2 text-2xl leading-tight"
-              : "mt-4.5 mb-2.5 pb-1.5 text-[1.35rem] leading-snug"
+              ? "font-serif mt-7 mb-3.5 pb-2 text-[26px] font-medium tracking-[-0.015em] leading-tight"
+              : "font-serif mt-4.5 mb-2.5 pb-1.5 text-[1.45rem] font-medium tracking-[-0.015em] leading-snug"
           )}
         >
           {children}
@@ -333,12 +334,12 @@ export function MarkdownView({
         <h2
           id={enableHeadingIds ? buildHeadingId(2, extractNodeText(children)) : undefined}
           className={cn(
-            "scroll-mt-6 border-b border-[var(--border-subtle)]/70 font-semibold tracking-tight text-[var(--fg-primary)] first:mt-0",
+            "scroll-mt-6 border-b border-[var(--border-subtle)]/70 text-[var(--fg-primary)] first:mt-0",
             isCompact
-              ? "mt-3 mb-1.5 pb-1 text-[14px] leading-snug"
+              ? "mt-3 mb-1.5 pb-1 text-[14px] font-semibold tracking-tight leading-snug"
               : isDocument
-              ? "mt-6 mb-3 pb-1.5 text-xl leading-snug"
-              : "mt-4 mb-2 pb-1 text-[1.125rem] leading-snug"
+              ? "font-serif mt-6 mb-3 pb-1.5 text-[21px] font-medium tracking-[-0.015em] leading-snug"
+              : "font-serif mt-4 mb-2 pb-1 text-[1.2rem] font-medium tracking-[-0.015em] leading-snug"
           )}
         >
           {children}
@@ -348,12 +349,12 @@ export function MarkdownView({
         <h3
           id={enableHeadingIds ? buildHeadingId(3, extractNodeText(children)) : undefined}
           className={cn(
-            "scroll-mt-6 font-semibold text-[var(--fg-primary)] first:mt-0",
+            "scroll-mt-6 text-[var(--fg-primary)] first:mt-0",
             isCompact
-              ? "mt-2.5 mb-1 text-[13px] leading-snug"
+              ? "mt-2.5 mb-1 text-[13px] font-semibold leading-snug"
               : isDocument
-              ? "mt-5 mb-2 text-base leading-snug"
-              : "mt-3.5 mb-1.5 text-[0.985rem] leading-snug"
+              ? "font-serif mt-5 mb-2 text-[17.5px] font-medium tracking-[-0.01em] leading-snug"
+              : "font-serif mt-3.5 mb-1.5 text-[1.06rem] font-medium tracking-[-0.01em] leading-snug"
           )}
         >
           {children}
@@ -556,7 +557,7 @@ export function MarkdownView({
     <Streamdown
       className={cn(
         "md-prose min-w-0 text-[var(--fg-primary)] [overflow-wrap:anywhere] motion-reduce:[&_*]:animate-none",
-        fontStyle === "serif" && "md-prose-serif",
+        resolvedFontStyle === "serif" && "md-prose-serif",
         isCompact
           ? "text-[13px] leading-[1.68]"
           : isDocument

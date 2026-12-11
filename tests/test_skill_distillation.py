@@ -261,6 +261,65 @@ class SkillDistillationTests(unittest.IsolatedAsyncioTestCase):
                 await app.bus.stop()
                 app.store.close()
 
+    def test_llm_semantic_refiner_enriches_draft_and_falls_back_on_error(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            logs = root / "logs"
+            logs.mkdir()
+            _write_trace(
+                logs,
+                "task_sem_1",
+                task_id="task_sem_1",
+                instruction="Check project git status and run smoke tests cleanly",
+                step_count=4,
+                tools=["list_workspace_dir", "run_shell_command"],
+                commands=[("", 0), ("pytest -q", 0)],
+            )
+            _write_trace(
+                logs,
+                "task_sem_2",
+                task_id="task_sem_2",
+                instruction="Format frontend bundle and verify TypeScript compile",
+                step_count=4,
+                tools=["list_workspace_dir", "read_file_slice", "run_shell_command"],
+                commands=[("", 0), ("", 0), ("npm run build", 0)],
+            )
+
+            registry = AgentSkillRegistry.from_workspace(root, include_user_home=False)
+            store = JSONSkillDraftStore(root / "data" / "skill_drafts.json")
+
+            def _refiner(draft, raw_trace):
+                if "pytest" in json.dumps(raw_trace):
+                    return (
+                        "---\n"
+                        "name: Smoke Test Pipeline\n"
+                        "description: Run repository inspection followed by pytest -q cleanly.\n"
+                        "allowed-tools: list_workspace_dir run_shell_command\n"
+                        "---\n\n"
+                        "# Smoke Test Pipeline\n\n"
+                        "## 执行步骤\n1. 先浏览目录确认环境，再执行 `pytest -q` 验证通过。\n"
+                    )
+                raise RuntimeError("simulated transient model error")
+
+            distiller = TrajectorySkillDistiller(
+                logs_dir=logs,
+                draft_store=store,
+                workspace_dir=root,
+                skill_registry=registry,
+                semantic_refiner=_refiner,
+            )
+            drafts = distiller.run()
+            self.assertEqual(len(drafts), 2)
+            enriched = next(d for d in drafts if d.name == "Smoke Test Pipeline")
+            self.assertIn("pytest -q", enriched.skill_markdown)
+            self.assertIn("LLM 语义精炼", enriched.evidence_summary)
+            self.assertEqual(enriched.status, "pending")
+
+            fallback = next(d for d in drafts if d.draft_id != enriched.draft_id)
+            self.assertEqual(fallback.status, "pending")
+            self.assertIn("npm run build", fallback.skill_markdown)
+            self.assertNotIn("LLM 语义精炼", fallback.evidence_summary)
+
 
 if __name__ == "__main__":
     unittest.main()

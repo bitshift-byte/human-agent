@@ -1,6 +1,7 @@
 import { Suspense, lazy, useEffect, useState } from "react";
-import { AlertCircle, Loader2, X } from "lucide-react";
+import { AlertCircle, X } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { TooltipProvider } from "@/components/ui/primitives";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
@@ -15,8 +16,8 @@ const NeuronsPage = lazy(() =>
   }))
 );
 
-const OrgansPage = lazy(() =>
-  import("@/components/organs/OrgansPage").then((m) => ({ default: m.OrgansPage }))
+const SettingsPage = lazy(() =>
+  import("@/components/settings/SettingsPage").then((m) => ({ default: m.SettingsPage }))
 );
 
 function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => void }) {
@@ -27,6 +28,7 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
   const clearError = useNeuralStore((s) => s.clearError);
 
   const setActivePage = useNeuralStore((s) => s.setActivePage);
+  const openSettingsTab = useNeuralStore((s) => s.openSettingsTab);
   const setLeftSidebarOpen = useNeuralStore((s) => s.setLeftSidebarOpen);
   const setRightInspectorOpen = useNeuralStore((s) => s.setRightInspectorOpen);
   const setCommandPaletteOpen = useNeuralStore((s) => s.setCommandPaletteOpen);
@@ -74,7 +76,10 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
         setActivePage("neurons");
       } else if (key === "3") {
         e.preventDefault();
-        setActivePage("organs");
+        openSettingsTab("agents");
+      } else if (e.key === ",") {
+        e.preventDefault();
+        setActivePage("settings");
       } else if (key === "n" && e.shiftKey) {
         e.preventDefault();
         startNewSession();
@@ -83,6 +88,7 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    openSettingsTab,
     setActivePage,
     setCommandPaletteOpen,
     setLeftSidebarOpen,
@@ -134,13 +140,17 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
           ) : (
             <Suspense
               fallback={
-                <div className="flex flex-1 items-center justify-center gap-2 text-xs text-[var(--fg-muted)]">
-                  <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-neural)]" />
+                <div className="flex flex-1 items-center justify-center gap-2.5 text-xs text-[var(--fg-muted)]">
+                  <BrandLogo state="thinking" size={24} />
                   <span>正在加载…</span>
                 </div>
               }
             >
-              {activePage === "organs" ? <OrgansPage /> : <NeuronsPage />}
+              {activePage === "settings" ? (
+                <SettingsPage />
+              ) : (
+                <NeuronsPage />
+              )}
             </Suspense>
           )}
         </div>

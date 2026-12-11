@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from hashlib import sha256
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
@@ -10,11 +11,13 @@ from uuid import uuid4
 
 from human_agent.contracts import (
     MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES, DynamicOrganSpec, OrganCapabilityProfile, OrganLifecycleStatus,
-    OrganOrigin, OrganOutcome,
+    McpBindingConfig, OrganOrigin, OrganOutcome, OrganRuntimeConfig, SkillBindingConfig,
     SpecialistProposal, utc_now_iso,
 )
 from human_agent.ports import DynamicOrganStore
 
+from .cli_policy import validate_cli_runtime_config
+from .config import merge_runtime_config, require_secret_free
 from .plasticity import WRITE_RESULTS, OrganPlasticityEngine
 
 Profile = OrganCapabilityProfile
@@ -23,12 +26,13 @@ _READ = frozenset({"list_workspace_dir", "rg_search", "read_file_slice", "view_f
 _AUXILIARY = frozenset({"request_missing_input", "confirm_task_source"})
 _ECOSYSTEM_TOOLS = frozenset({
     "mcp_search_tools", "mcp_call_tool", "skill_search", "skill_load", "skill_read_reference",
+    "organ_memory_recall",
 })
 PROFILE_TOOLS = {
     Profile.RESEARCH_READONLY: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS | {"fetch_webpage_text", "web_search"},
     Profile.WORKSPACE_INSPECT: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS,
     Profile.ENGINEERING_SANDBOX: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS | {
-        "apply_patch", "write_workspace_file", "run_workspace_command",
+        "apply_patch", "write_workspace_file", "run_workspace_command", "save_organ_memory",
     },
     Profile.CLI_DELEGATE: frozenset(),
 }
@@ -42,11 +46,25 @@ _CODE_RESULTS = WRITE_RESULTS | {"command", "tests", "verify"}
 class SpawnRejected(ValueError):
     """A proposed trial failed a program gate."""
 
+
+class OrganMemoryConflict(ValueError):
+    """The private memory changed after the editor opened it."""
+
 _MANUAL_FIELDS = frozenset({
     "topic_key", "display_name", "capability_profile", "trigger_cues", "core_summary", "skill_markdown",
-    "pinned", "allowed_tools", "runtime_backend",
+    "pinned", "allowed_tools", "runtime_backend", "config",
 })
-_EDIT_FIELDS = frozenset({"display_name", "trigger_cues", "core_summary", "skill_markdown", "pinned"})
+_EDIT_FIELDS = frozenset({"display_name", "trigger_cues", "core_summary", "skill_markdown", "pinned", "config"})
+_YAML_FIELDS = {
+    "name": "display_name", "description": "core_summary", "topic_key": "topic_key", "trigger_cues": "trigger_cues",
+    "capability_profile": "capability_profile", "runtime_backend": "runtime_backend", "allowed_tools": "allowed_tools",
+    "pinned": "pinned",
+}
+_YAML_CONFIG_FIELDS = {
+    "schema_version": "schema_version", "skills": "skills", "mcp_servers": "mcp", "memory": "memory", "model": "model",
+    "execution": "execution", "extra": "extra",
+}
+_FIXED_FIELDS = frozenset({"topic_key", "capability_profile", "runtime_backend", "allowed_tools"})
 _CREATE_INTENT = re.compile(
     r"^(?:请|麻烦|帮我|能否|能不能|可否|可以|[，,\s])*"
     r"(?:创建|新建|建|添加|新增|生成|注册)[^。！？?\n]{0,80}专员"
@@ -83,6 +101,26 @@ def _flag(value: object) -> bool:
     return value
 
 
+def _editable_metadata(raw: Mapping) -> dict:
+    updates = {}
+    for key, label, limit in (("display_name", "名称", 64), ("core_summary", "一句话定位", 80)):
+        if key in raw:
+            updates[key] = _text(raw[key], label, limit)
+    if "trigger_cues" in raw:
+        updates["trigger_cues"] = _cues(raw["trigger_cues"])
+    if "pinned" in raw:
+        updates["pinned"] = _flag(raw["pinned"])
+    return updates
+
+
+def _allowed_tools(value: object, profile: Profile) -> list[str]:
+    if not isinstance(value, list) or any(
+        not isinstance(tool, str) or tool not in PROFILE_TOOLS[profile] for tool in value
+    ):
+        raise ValueError("工具须在能力模板的白名单内。")
+    return list(dict.fromkeys(value))
+
+
 def validate_proposal(raw: Mapping) -> SpecialistProposal:
     topic = _text(raw.get("topic_key"), "领域标识", 48).lower()
     topic = re.sub(r"[ -]+", "_", topic)
@@ -112,7 +150,9 @@ class DynamicOrganManager:
     def __init__(
         self, store: DynamicOrganStore, *, cli_backends: Collection[str] = (),
         on_change: Callable[[], None] | None = None, auto_spawn: str = "auto",
-        auto_spawn_cli: bool = False,
+        auto_spawn_cli: bool = False, provider_profiles: Collection[str] = (),
+        on_memory_write: Callable[[str, str], None] | None = None,
+        check_config_secrets: Callable[[Mapping], None] | None = None,
     ) -> None:
         if auto_spawn not in {"auto", "confirm", "off"}:
             raise ValueError("HUMAN_AGENT_AUTO_SPAWN_ORGAN 请选择 auto、confirm 或 off。")
@@ -121,6 +161,9 @@ class DynamicOrganManager:
         self.auto_spawn_cli = auto_spawn_cli
         self.plasticity = OrganPlasticityEngine()
         self._cli_backends = frozenset(cli_backends) & CLI_BACKENDS
+        self._provider_profiles = frozenset(provider_profiles)
+        self._on_memory_write = on_memory_write or store.write_memory_md
+        self._check_config_secrets = check_config_secrets
         self._on_change = on_change
 
     def get_spec(self, organ_id: str) -> DynamicOrganSpec | None:
@@ -128,6 +171,22 @@ class DynamicOrganManager:
 
     def read_skill(self, organ_id: str) -> str:
         return self.store.read_skill_md(self._require_spec(organ_id))
+
+    def export_skill(self, organ_id: str) -> str:
+        return self.store.export_skill_md(organ_id)
+
+    def read_memory(self, organ_id: str) -> str:
+        return self.store.read_memory_md(organ_id)
+
+    @staticmethod
+    def memory_revision(content: str) -> str:
+        return sha256(content.encode("utf-8")).hexdigest()
+
+    def write_memory(self, organ_id: str, content: str, *, expected_revision: str | None = None) -> None:
+        with self.store.transaction():
+            if expected_revision is not None and self.memory_revision(self.read_memory(organ_id)) != expected_revision:
+                raise OrganMemoryConflict("专员记忆已更新。请重新加载最新内容，再保存你的修改。")
+            self._on_memory_write(organ_id, content)
 
     def _require_spec(self, organ_id: str) -> DynamicOrganSpec:
         spec = self.get_spec(organ_id)
@@ -139,33 +198,94 @@ class DynamicOrganManager:
         if self._on_change is not None:
             self._on_change()
 
+    def tool_options(self) -> dict[str, list[str]]:
+        return {profile.value: sorted(tools) for profile, tools in PROFILE_TOOLS.items()}
+
+    @staticmethod
+    def _check_runtime_backend(profile: Profile, backend: str, config: OrganRuntimeConfig) -> None:
+        if profile == Profile.CLI_DELEGATE:
+            validate_cli_runtime_config(backend, config)
+        elif config.execution.cli_model is not None or config.execution.cli_extra_args:
+            raise ValueError("CLI 模型和附加参数适用于 CLI 委派能力模板。")
+
+    @property
+    def cli_backends(self) -> list[str]:
+        return sorted(self._cli_backends)
+
+    def _runtime_backend(self, value: object, profile: Profile) -> str:
+        if not isinstance(value, str) or (
+            (profile == Profile.CLI_DELEGATE and value not in self._cli_backends)
+            or (profile != Profile.CLI_DELEGATE
+                and value != ("builtin_code" if profile == Profile.ENGINEERING_SANDBOX else "langgraph"))
+        ):
+            raise ValueError("能力模板与可用执行器不匹配。")
+        return value
+
+    def _split_skill_input(self, markdown: object) -> tuple[str, dict | None, dict]:
+        if not isinstance(markdown, str):
+            raise ValueError("请提供专员操作手册 Markdown。")
+        header, body = self.store.parse_skill_md(markdown.strip())
+        body = _text(body, "操作手册", MAX_SKILL_CHARS)
+        if header is None:
+            return body, None, {}
+        require_secret_free(header)
+        if self._check_config_secrets:
+            self._check_config_secrets(header)
+        if header.keys() - (_YAML_FIELDS.keys() | _YAML_CONFIG_FIELDS.keys() | {"max_steps"}):
+            raise ValueError("操作手册 YAML 包含未知字段。")
+        metadata = {field: header[key] for key, field in _YAML_FIELDS.items() if key in header}
+        config = {field: header[key] for key, field in _YAML_CONFIG_FIELDS.items() if key in header}
+        for section, field in (("skills", "allowed_skills"), ("mcp", "allowed_servers")):
+            if isinstance(items := config.get(section), list):
+                config[section] = {"mode": "scoped", field: items}
+        if isinstance(model := config.get("model"), str):
+            config["model"] = {"model": model}
+        if "max_steps" in header:
+            execution = config.get("execution", {})
+            if not isinstance(execution, dict) or "max_steps" in execution:
+                raise ValueError("操作手册 YAML 的 max_steps 与 execution 冲突。")
+            config["execution"] = {**execution, "max_steps": header["max_steps"]}
+        return body, metadata, config
+
     def create_manual(self, raw: Mapping) -> DynamicOrganSpec:
         if raw.keys() - _MANUAL_FIELDS:
             raise ValueError("包含未知或不可编辑的专员字段。")
-        topic = raw.get("topic_key")
-        values = raw if topic is not None else {**raw, "topic_key": f"manual_{uuid4().hex[:12]}"}
+        require_secret_free({key: value for key, value in raw.items() if key not in {"config", "skill_markdown"}})
+        body, imported, yaml_config = self._split_skill_input(raw.get("skill_markdown"))
+        values = {**(imported or {}), **raw, "skill_markdown": body}
+        if values.get("topic_key") is None:
+            values["topic_key"] = f"manual_{uuid4().hex[:12]}"
         proposal = validate_proposal(values)
-        pinned = _flag(raw.get("pinned", True))
+        pinned = _flag(values.get("pinned", True))
         profile = proposal.capability_profile
-        backend = raw.get(
-            "runtime_backend", "builtin_code" if profile == Profile.ENGINEERING_SANDBOX else "langgraph",
+        default_backend = "builtin_code" if profile == Profile.ENGINEERING_SANDBOX else "langgraph"
+        backend = self._runtime_backend(values.get("runtime_backend", default_backend), profile)
+        allowed = _allowed_tools(values.get("allowed_tools", []), profile)
+        config = None
+        if imported is not None:
+            yaml_profile = validate_proposal({**values, **imported}).capability_profile
+            if "runtime_backend" in imported:
+                self._runtime_backend(imported["runtime_backend"], yaml_profile)
+            if "allowed_tools" in imported:
+                _allowed_tools(imported["allowed_tools"], yaml_profile)
+            if "pinned" in imported:
+                _flag(imported["pinned"])
+            config = merge_runtime_config(yaml_config, profile=yaml_profile, provider_profiles=self._provider_profiles)
+            self._check_runtime_backend(yaml_profile, imported.get("runtime_backend", backend), config)
+        config = merge_runtime_config(
+            raw.get("config", {}), current=config, profile=profile, provider_profiles=self._provider_profiles,
         )
-        if not isinstance(backend, str) or (
-            (profile == Profile.CLI_DELEGATE and backend not in self._cli_backends)
-            or (profile != Profile.CLI_DELEGATE
-                and backend != ("builtin_code" if profile == Profile.ENGINEERING_SANDBOX else "langgraph"))
-        ):
-            raise ValueError("能力模板与可用执行器不匹配。")
-        allowed = raw.get("allowed_tools", [])
-        if not isinstance(allowed, list) or any(
-            not isinstance(tool, str) or tool not in PROFILE_TOOLS[profile] for tool in allowed
-        ):
-            raise ValueError("工具须在能力模板的白名单内。")
+        self._check_runtime_backend(profile, backend, config)
+        if self._check_config_secrets:
+            self._check_config_secrets({
+                **{key: value for key, value in values.items() if key not in {"config", "skill_markdown"}},
+                "config": asdict(config),
+            })
         with self.store.transaction():
             self._check_capacity(trial=False)
             spec = self._create(
                 proposal, origin=OrganOrigin.MANUAL, status=Status.ACTIVE, weight=0.78, pinned=pinned,
-                backend=backend, tools=list(dict.fromkeys(allowed)),
+                backend=backend, tools=allowed, config=config, skill_frontmatter=imported is not None,
             )
         self.changed()
         return spec
@@ -222,9 +342,15 @@ class DynamicOrganManager:
             raise SpawnRejected("需要人工批准生成试用专员。")
         with self.store.transaction():
             proposal, backend = self.check_trial(proposal, expected_result=expected_result, read_only=read_only)
+            if self._check_config_secrets:
+                self._check_config_secrets({
+                    "display_name": proposal.display_name, "topic_key": proposal.topic_key,
+                    "trigger_cues": proposal.trigger_cues, "core_summary": proposal.core_summary,
+                })
             spec = self._create(
                 proposal, origin=OrganOrigin.BRAIN_GENERATED, status=Status.TRIAL, weight=0.62,
                 pinned=False, backend=backend, tools=[],
+                config=OrganRuntimeConfig(skills=SkillBindingConfig(mode="none"), mcp=McpBindingConfig(mode="none")),
             )
         self.changed()
         return spec
@@ -236,7 +362,7 @@ class DynamicOrganManager:
                 now = utc_now_iso()
                 self.store.upsert_spec(replace(spec, last_used_at=now))
 
-    def record_outcome(self, outcome: OrganOutcome) -> DynamicOrganSpec | None:
+    def record_outcome(self, outcome: OrganOutcome, *, memory_lesson: str | None = None) -> DynamicOrganSpec | None:
         with self.store.transaction():
             spec = self.get_spec(outcome.organ_id)
             if not spec or spec.status not in ROUTABLE_ORGAN_STATUSES:
@@ -248,7 +374,9 @@ class DynamicOrganManager:
                 spinal_violation=outcome.spinal_violation, at=outcome.observed_at,
             )
             credit = round(max(0.0, updated.weight - spec.weight), 4)
-            self.store.save_outcome(replace(outcome, credited_weight=credit))
+            memory = spec.config.memory
+            lesson = memory_lesson if memory.private_memory and memory.write_policy == "nightly_distill" else None
+            self.store.save_outcome(replace(outcome, credited_weight=credit), memory_lesson=lesson)
             self.store.upsert_spec(updated)
         self.changed()
         return updated
@@ -266,34 +394,48 @@ class DynamicOrganManager:
 
     def _create(
         self, proposal: SpecialistProposal, *, origin: OrganOrigin, status: Status, weight: float,
-        pinned: bool, backend: str, tools: list[str],
+        pinned: bool, backend: str, tools: list[str], config: OrganRuntimeConfig | None = None,
+        skill_frontmatter: bool = False,
     ) -> DynamicOrganSpec:
         organ_id = f"dyn_{proposal.topic_key[:40]}_{uuid4().hex[:12]}"
         spec = DynamicOrganSpec(
             organ_id, proposal.topic_key, proposal.display_name, origin, proposal.capability_profile,
             list(proposal.trigger_cues), proposal.core_summary, self.store.skill_path(organ_id),
             allowed_tools=tools, runtime_backend=backend, status=status, weight=weight, pinned=pinned,
+            config=config if config is not None else OrganRuntimeConfig(),
         )
         self.store.upsert_spec(
             spec, skill_markdown=proposal.skill_markdown, anchor_concept_id=proposal.anchor_concept_id,
+            skill_frontmatter=skill_frontmatter,
         )
         return spec
 
     def edit(self, organ_id: str, patch: Mapping) -> DynamicOrganSpec:
         if not patch or patch.keys() - _EDIT_FIELDS:
             raise ValueError("请提供可编辑的专员字段。")
-        updates = {**patch, "updated_at": utc_now_iso()}
-        skill = _text(updates.pop("skill_markdown"), "操作手册", MAX_SKILL_CHARS) if "skill_markdown" in patch else None
-        for key, label, limit in (("display_name", "名称", 64), ("core_summary", "一句话定位", 80)):
-            if key in updates:
-                updates[key] = _text(patch[key], label, limit)
-        if "trigger_cues" in updates:
-            updates["trigger_cues"] = _cues(patch["trigger_cues"])
-        if "pinned" in updates:
-            updates["pinned"] = _flag(patch["pinned"])
+        require_secret_free({key: value for key, value in patch.items() if key not in {"config", "skill_markdown"}})
+        skill, imported, yaml_config = self._split_skill_input(patch["skill_markdown"]) if "skill_markdown" in patch else (None, None, {})
+        updates = {**_editable_metadata(imported or {}), **_editable_metadata(patch), "updated_at": utc_now_iso()}
         with self.store.transaction():
-            spec = replace(self._require_spec(organ_id), **updates)
-            self.store.upsert_spec(spec, skill_markdown=skill)
+            current = self._require_spec(organ_id)
+            config = current.config
+            if imported is not None:
+                if any(imported[key] != getattr(current, key) for key in _FIXED_FIELDS & imported.keys()):
+                    raise ValueError("操作手册 YAML 不能更改领域标识、能力模板、执行器或内置工具范围。")
+                config = merge_runtime_config(
+                    yaml_config, current=config, profile=current.capability_profile, provider_profiles=self._provider_profiles,
+                )
+                self._check_runtime_backend(current.capability_profile, current.runtime_backend, config)
+            if "config" in patch:
+                config = merge_runtime_config(
+                    patch["config"], current=config, profile=current.capability_profile,
+                    provider_profiles=self._provider_profiles,
+                )
+            self._check_runtime_backend(current.capability_profile, current.runtime_backend, config)
+            if self._check_config_secrets:
+                self._check_config_secrets({**updates, "config": asdict(config)})
+            spec = replace(current, config=config, **updates)
+            self.store.upsert_spec(spec, skill_markdown=skill, skill_frontmatter=imported is not None)
         self.changed()
         return spec
 

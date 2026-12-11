@@ -16,16 +16,19 @@ from uuid import uuid4
 
 from human_agent.adapters.subagent_runtime.command_sandbox import is_reparse_point, open_directory
 from human_agent.contracts import (
-    DYNAMIC_ORGAN_EDGE_PREFIX, MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES, DynamicOrganSpec, Neuron, NeuronType,
-    OrganCapabilityProfile, OrganLifecycleStatus, OrganOrigin, OrganOutcome, Synapse, SynapseStatus,
+    DYNAMIC_ORGAN_EDGE_PREFIX, MAX_ORGAN_MEMORY_CHARS, MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES,
+    DynamicOrganSpec, Neuron, NeuronType,
+    OrganCapabilityProfile, OrganLifecycleStatus, OrganOrigin, OrganOutcome, OrganRuntimeConfig, Synapse, SynapseStatus,
 )
+
+from .skill_frontmatter import MAX_SKILL_DOCUMENT_CHARS, parse_document, render_document, skill_header, split_document
 
 if TYPE_CHECKING:
     from .store import SQLiteGraphStore
 
 logger = logging.getLogger(__name__)
 _ORGAN_ID = re.compile(r"dyn_[a-z0-9_]{1,96}")
-_JSON_COLUMNS = {"trigger_cues": "trigger_cues_json", "allowed_tools": "allowed_tools_json"}
+_JSON_COLUMNS = {"trigger_cues": "trigger_cues_json", "allowed_tools": "allowed_tools_json", "config": "config_json"}
 _COLUMNS = tuple(_JSON_COLUMNS.get(field.name, field.name) for field in fields(DynamicOrganSpec))
 _SAVE_SPEC = (
     f"INSERT INTO dynamic_organs ({', '.join(_COLUMNS)}) VALUES ({', '.join('?' for _ in _COLUMNS)}) "
@@ -34,22 +37,37 @@ _SAVE_SPEC = (
 
 
 class SQLiteDynamicOrganStore:
+    @staticmethod
+    def ensure_schema(connection) -> None:
+        columns = {row["name"] for row in connection.execute("PRAGMA table_info(dynamic_organs)")}
+        if "config_json" not in columns:
+            connection.execute("ALTER TABLE dynamic_organs ADD COLUMN config_json TEXT NOT NULL DEFAULT '{}'")
+        outcome_columns = {row["name"] for row in connection.execute("PRAGMA table_info(dynamic_organ_outcomes)")}
+        if "memory_lesson" not in outcome_columns:
+            connection.execute("ALTER TABLE dynamic_organ_outcomes ADD COLUMN memory_lesson TEXT")
+        if "memory_processed" not in outcome_columns:
+            connection.execute("ALTER TABLE dynamic_organ_outcomes ADD COLUMN memory_processed INTEGER NOT NULL DEFAULT 0")
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_dynamic_memory_pending ON dynamic_organ_outcomes(observed_at)
+            WHERE success = 1 AND memory_processed = 0 AND memory_lesson IS NOT NULL
+        """)
+
     def __init__(self, graph: SQLiteGraphStore, workspace: Path, *, desktop_root: Path | None = None) -> None:
         self._graph = graph
         self._conn = graph._conn
         self._lock = graph._lock
         self._root = (workspace if desktop_root is None else desktop_root).resolve()
         self._relative = Path(".human-agent/organs") if desktop_root is None else Path("organs")
-        self._skill_undo: list[tuple[Path, bytes | None, bytes]] | None = None
+        self._document_undo: list[tuple[Path, bytes | None, bytes]] | None = None
 
     @contextmanager
     def transaction(self) -> Iterator[None]:
         with self._lock:
-            if self._skill_undo is not None:
+            if self._document_undo is not None:
                 yield
                 return
             pending: list[tuple[Path, bytes | None, bytes]] = []
-            self._skill_undo = pending
+            self._document_undo = pending
             try:
                 with self._conn:
                     self._conn.execute("BEGIN IMMEDIATE")
@@ -58,18 +76,19 @@ class SQLiteDynamicOrganStore:
                 for path, previous, written in reversed(pending):
                     try:
                         if self._read_bytes(path) == written:
-                            self._replace_skill(path, previous)
+                            self._replace_document(path, previous)
                     except (OSError, ValueError):
-                        logger.exception("Could not restore specialist skill document %s", path)
+                        logger.exception("Could not restore specialist document %s", path)
                 raise
             finally:
-                self._skill_undo = None
+                self._document_undo = None
 
     @staticmethod
     def _decode(row) -> DynamicOrganSpec:
         data = dict(row)
         for key, column in _JSON_COLUMNS.items():
             data[key] = json.loads(data.pop(column))
+        data["config"] = OrganRuntimeConfig.from_dict(data["config"])
         data.update(
             origin=OrganOrigin(data["origin"]), capability_profile=OrganCapabilityProfile(data["capability_profile"]),
             status=OrganLifecycleStatus(data["status"]), pinned=bool(data["pinned"]),
@@ -96,40 +115,66 @@ class SQLiteDynamicOrganStore:
 
     def upsert_spec(
         self, spec: DynamicOrganSpec, *, skill_markdown: str | None = None, anchor_concept_id: str | None = None,
+        skill_frontmatter: bool = False,
     ) -> None:
         if spec.skill_doc_path != self.skill_path(spec.organ_id):
             raise ValueError("专员操作手册路径不合法。")
         with self.transaction():
+            previous = self.get_spec(spec.organ_id) if skill_markdown is None else None
             data = asdict(spec)
             for key, column in _JSON_COLUMNS.items():
                 data[column] = json.dumps(data.pop(key), ensure_ascii=False)
             self._conn.execute(_SAVE_SPEC, tuple(data[column] for column in _COLUMNS))
             self._sync_graph(spec, anchor_concept_id)
-            if skill_markdown is not None:
-                self.write_skill_md(spec.organ_id, skill_markdown)
+            if skill_markdown is not None or skill_frontmatter or (
+                previous is not None and skill_header(previous) != skill_header(spec)
+            ):
+                self._sync_skill_md(spec, skill_markdown, force_frontmatter=skill_frontmatter)
 
     def get_outcome(self, organ_id: str, root_task_id: str) -> OrganOutcome | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM dynamic_organ_outcomes WHERE organ_id = ? AND root_task_id = ?", (organ_id, root_task_id),
+                """SELECT root_task_id, organ_id, success, followup_round, spinal_violation, observed_at, credited_weight
+                   FROM dynamic_organ_outcomes WHERE organ_id = ? AND root_task_id = ?""", (organ_id, root_task_id),
             ).fetchone()
         if not row:
             return None
         return OrganOutcome(**{**dict(row), "success": bool(row["success"]), "spinal_violation": bool(row["spinal_violation"])})
 
-    def save_outcome(self, outcome: OrganOutcome) -> None:
+    def save_outcome(self, outcome: OrganOutcome, *, memory_lesson: str | None = None) -> None:
         with self.transaction():
             self._conn.execute(
                 """
                 INSERT INTO dynamic_organ_outcomes (
-                    root_task_id, organ_id, success, followup_round, spinal_violation, observed_at, credited_weight
-                ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                    root_task_id, organ_id, success, followup_round, spinal_violation, observed_at, credited_weight, memory_lesson
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(organ_id, root_task_id) DO UPDATE SET
-                    success = excluded.success, credited_weight = excluded.credited_weight
+                    success = excluded.success, credited_weight = excluded.credited_weight,
+                    memory_lesson = CASE WHEN excluded.success THEN
+                        COALESCE(excluded.memory_lesson, dynamic_organ_outcomes.memory_lesson) END
                 """,
                 (outcome.root_task_id, outcome.organ_id, outcome.success, outcome.followup_round,
-                 outcome.spinal_violation, outcome.observed_at, outcome.credited_weight),
+                 outcome.spinal_violation, outcome.observed_at, outcome.credited_weight,
+                 memory_lesson if outcome.success and not outcome.spinal_violation else None),
             )
+
+    def pending_memory_lessons(self, limit: int = 200) -> list[tuple[str, str, str]]:
+        with self._lock:
+            rows = self._conn.execute("""
+                SELECT organ_id, root_task_id, memory_lesson FROM dynamic_organ_outcomes
+                WHERE success = 1 AND memory_processed = 0 AND memory_lesson IS NOT NULL
+                ORDER BY observed_at, organ_id, root_task_id LIMIT ?
+            """, (limit,)).fetchall()
+        return [(row["organ_id"], row["root_task_id"], row["memory_lesson"]) for row in rows]
+
+    def mark_memory_lesson_processed(self, organ_id: str, root_task_id: str) -> bool:
+        with self.transaction():
+            cursor = self._conn.execute("""
+                UPDATE dynamic_organ_outcomes SET memory_processed = 1, memory_lesson = NULL
+                WHERE organ_id = ? AND root_task_id = ?
+                    AND success = 1 AND memory_processed = 0 AND memory_lesson IS NOT NULL
+            """, (organ_id, root_task_id))
+            return cursor.rowcount == 1
 
     def _sync_graph(self, spec: DynamicOrganSpec, anchor_concept_id: str | None) -> None:
         graph = self._graph
@@ -194,29 +239,83 @@ class SQLiteDynamicOrganStore:
     def skill_path(self, organ_id: str) -> str:
         return str(self._root / self._skill_relative(organ_id))
 
+    @staticmethod
+    def parse_skill_md(markdown: str) -> tuple[dict | None, str]:
+        return parse_document(markdown)
+
+    def export_skill_md(self, organ_id: str) -> str:
+        with self.transaction():
+            spec = self.get_spec(organ_id)
+            if spec is None:
+                raise KeyError(organ_id)
+            return render_document(spec, self.read_skill_md(spec))
+
     def read_skill_md(self, spec: DynamicOrganSpec) -> str:
         with self._lock:
             raw = self._read_bytes(self._skill_relative(spec.organ_id))
         if raw is None:
             raise FileNotFoundError("专员操作手册不存在。")
-        skill = raw.decode("utf-8")
-        if not skill.strip() or len(skill) > MAX_SKILL_CHARS:
-            raise ValueError("专员操作手册为空或超出长度上限。")
+        _, skill = split_document(raw.decode("utf-8"))
+        self._validate_skill_body(skill)
         return skill
 
     def write_skill_md(self, organ_id: str, content: str) -> str:
-        path = self._skill_relative(organ_id)
+        with self.transaction():
+            spec = self.get_spec(organ_id)
+            if spec is None:
+                raise KeyError(organ_id)
+            self._sync_skill_md(spec, content)
+        return self.skill_path(organ_id)
+
+    @staticmethod
+    def _validate_skill_body(content: str) -> None:
         if not content.strip() or len(content) > MAX_SKILL_CHARS or "\0" in content:
             raise ValueError(f"专员操作手册长度须在 1 至 {MAX_SKILL_CHARS} 字符之间。")
-        data = content.encode("utf-8")
+
+    def _sync_skill_md(
+        self, spec: DynamicOrganSpec, body: str | None, *, force_frontmatter: bool = False,
+    ) -> None:
+        path = self._skill_relative(spec.organ_id)
+        previous = self._read_bytes(path)
+        header, previous_body = split_document(previous.decode("utf-8")) if previous is not None else (None, "")
+        with_frontmatter = force_frontmatter or header is not None or spec.config != OrganRuntimeConfig()
+        if body is None and not with_frontmatter:
+            return
+        if body is None and previous is None:
+            raise FileNotFoundError("专员操作手册不存在。")
+        content = previous_body if body is None else body
+        self._validate_skill_body(content)
+        if with_frontmatter:
+            content = render_document(spec, content)
+        encoded = content.encode("utf-8")
+        if encoded != previous:
+            self._write_document(spec.organ_id, path, encoded)
+
+    def read_memory_md(self, organ_id: str) -> str:
+        path = self._skill_relative(organ_id).with_name("MEMORY.md")
+        with self._lock:
+            if self.get_spec(organ_id) is None:
+                raise KeyError(organ_id)
+            data = self._read_bytes(path)
+        content = data.decode("utf-8") if data is not None else ""
+        if len(content) > MAX_ORGAN_MEMORY_CHARS or "\0" in content:
+            raise ValueError("专员记忆文件内容无效或超出长度上限。")
+        return content
+
+    def write_memory_md(self, organ_id: str, content: str) -> None:
+        if not isinstance(content, str) or len(content) > MAX_ORGAN_MEMORY_CHARS or "\0" in content:
+            raise ValueError(f"专员记忆长度须在 0 至 {MAX_ORGAN_MEMORY_CHARS} 字符之间。")
+        path = self._skill_relative(organ_id).with_name("MEMORY.md")
+        self._write_document(organ_id, path, content.encode("utf-8"))
+
+    def _write_document(self, organ_id: str, path: Path, data: bytes) -> None:
         with self.transaction():
             if self.get_spec(organ_id) is None:
                 raise KeyError(organ_id)
             previous = self._read_bytes(path)
-            self._replace_skill(path, data)
-            assert self._skill_undo is not None
-            self._skill_undo.append((path, previous, data))
-        return self.skill_path(organ_id)
+            assert self._document_undo is not None
+            self._document_undo.append((path, previous, data))
+            self._replace_document(path, data)
 
     @staticmethod
     def _ordinary_file(info: os.stat_result) -> bool:
@@ -230,14 +329,15 @@ class SQLiteDynamicOrganStore:
                 with os.fdopen(directory.read(path.name), "rb") as stream:
                     if not self._ordinary_file(os.fstat(stream.fileno())):
                         raise ValueError("专员操作手册必须是无链接的常规文件。")
-                    data = stream.read(MAX_SKILL_CHARS * 4 + 1)
-                    if len(data) > MAX_SKILL_CHARS * 4:
-                        raise ValueError("专员操作手册超出长度上限。")
+                    limit = (MAX_ORGAN_MEMORY_CHARS if path.name == "MEMORY.md" else MAX_SKILL_DOCUMENT_CHARS) * 4
+                    data = stream.read(limit + 1)
+                    if len(data) > limit:
+                        raise ValueError("专员文档超出长度上限。")
                     return data
         except FileNotFoundError:
             return None
 
-    def _replace_skill(self, path: Path, data: bytes | None) -> None:
+    def _replace_document(self, path: Path, data: bytes | None) -> None:
         with open_directory(self._root, path.parent, create=data is not None) as directory:
             try:
                 if not self._ordinary_file(directory.info(path.name)):
@@ -247,7 +347,7 @@ class SQLiteDynamicOrganStore:
             if data is None:
                 directory.unlink(path.name)
                 return
-            temp = f".skill-{uuid4().hex}"
+            temp = f".organ-{uuid4().hex}"
             fd = directory.create(temp)
             try:
                 with os.fdopen(fd, "wb") as stream:

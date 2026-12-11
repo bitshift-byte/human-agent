@@ -42,12 +42,13 @@ class SpreadingActivator:
 
     def activate(
         self, store: GraphStore, cue_text: str, top_k: int = 3,
-        *, organ_specs: Mapping[str, DynamicOrganSpec] | None = None,
+        *, organ_specs: Mapping[str, DynamicOrganSpec] | None = None, local_only: bool = False,
     ) -> ActivationTrace:
         organ_specs = organ_specs or {}
         inactive = {organ_id for organ_id, spec in organ_specs.items() if spec.status not in ROUTABLE_ORGAN_STATUSES}
         t0 = time.perf_counter()
-        semantic_hits = store.search_dendrite_seeds(cue_text, limit=self._CANDIDATE_LIMIT)
+        search = getattr(store, "search_local_dendrite_seeds", None) if local_only else store.search_dendrite_seeds
+        semantic_hits = search(cue_text, limit=self._CANDIDATE_LIMIT) if search else {}
         neuron_map = {n.neuron_id: n for n in store.get_neurons(semantic_hits) if n.retired_at is None and n.neuron_id not in inactive}
 
         # Score exact cues only within the store's indexed candidate set.

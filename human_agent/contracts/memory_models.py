@@ -71,6 +71,7 @@ class MemoryEpisode:
     access_count: int = 0
     last_accessed_at: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
+    namespace: str = "global"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -89,6 +90,7 @@ class MemoryNode:
     last_accessed_at: str | None = None
     created_at: str = field(default_factory=utc_now_iso)
     updated_at: str = field(default_factory=utc_now_iso)
+    namespace: str = "global"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -108,6 +110,7 @@ class BiTemporalEdge:
     valid_until: str | None = None
     superseded_by: str | None = None
     recorded_at: str = field(default_factory=utc_now_iso)
+    namespace: str = "global"
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)

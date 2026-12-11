@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 from collections.abc import Callable, Mapping
+from dataclasses import asdict
 import hmac
 import json
 import logging
@@ -24,16 +25,20 @@ from uuid import uuid4
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.channels.scheduler import HeartbeatScheduler
 from human_agent.contracts import (
-    DEFAULT_SESSION_ID, ChatTurn, EventKind, IMChannelConfig, MCPServerConfig, NeuralEvent, SignalLamp,
-    UserScheduleSpec,
+    DEFAULT_SESSION_ID, ChatTurn, EventKind, FeedbackVerdict, IMChannelConfig, MCPServerConfig, NeuralEvent,
+    ObservationEvent, ObservationSourceKind, ProactiveMode, SignalLamp, UserScheduleSpec, utc_now_iso,
 )
 from human_agent.core.bus import NerveBus
+from human_agent.core.dynamic_organs import OrganMemoryConflict
+from human_agent.core.proactive import ProspectiveTracker
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.ports import (
     ConversationStore, CredentialStoreError, GraphStore, IMGatewayPort, MCPRegistryPort, MemoryMarkdownPort,
-    ProprioceptionStore, RuntimeSettingsPort, SkillEvolutionPort, SkillRegistryPort, UserSchedulePort,
+    ProactiveStore, ProprioceptionStore, RuntimeSettingsPort, SkillEvolutionPort, SkillRegistryPort, SystemSettingsPort,
+    UserSchedulePort,
 )
 
+from .proactive import workbench
 from .workspace import TURN_EVENT_KINDS, completion_feedback_preview, display_task, display_tool_step, project_turn
 
 
@@ -112,6 +117,7 @@ class DashboardServer:
         nightly_status: Callable[[], dict[str, Any]] | None = None,
         *,
         runtime_settings: RuntimeSettingsPort | None = None,
+        system_settings: SystemSettingsPort | None = None,
         auth_token: str | None = None,
         shutdown: Callable[[], None] | None = None,
         app_file_dirs: Mapping[str, Path] | None = None,
@@ -121,6 +127,9 @@ class DashboardServer:
         user_schedules: UserSchedulePort | None = None,
         memory_markdown: MemoryMarkdownPort | None = None,
         im_gateway: IMGatewayPort | None = None,
+        proactive_webhook: Callable[[dict[str, Any]], ObservationEvent] | None = None,
+        proactive_webhook_token: str = "",
+        proactive_store: ProactiveStore | None = None,
     ) -> None:
         self._bus = bus
         self._store = store
@@ -129,12 +138,16 @@ class DashboardServer:
         self._scheduler = scheduler
         self._nightly_status = nightly_status
         self._runtime_settings = runtime_settings
+        self._system_settings = system_settings
         self._mcp_registry = mcp_registry
         self._skill_registry = skill_registry
         self._skill_evolution = skill_evolution
         self._user_schedules = user_schedules
         self._memory_markdown = memory_markdown
         self._im_gateway = im_gateway
+        self._proactive_webhook = proactive_webhook
+        self._proactive_webhook_token = proactive_webhook_token.encode()
+        self._proactive_store = proactive_store
         self._auth_token = auth_token.encode() if auth_token else None
         self._shutdown = shutdown
         self._app_file_dirs = {name: path.resolve() for name, path in (app_file_dirs or {}).items()}
@@ -177,6 +190,11 @@ class DashboardServer:
             self._pending_approvals.discard(event.payload["task_id"])
         elif event.kind == EventKind.ORGAN_PROGRESS and event.payload["task"]["status"] == "cancelled":
             self._pending_approvals.discard(event.payload["task"]["task_id"])
+        if (
+            event.kind == EventKind.PROACTIVE_THOUGHT or event.payload.get("proactive_observation_id")
+            or (event.kind == EventKind.SLEEP_REPORT and self._proactive_store is not None)
+        ):
+            self._broadcast("proactive", {})
         serializable = self._sanitize_event(event)
         if event.payload.get("session_id") in (None, DEFAULT_SESSION_ID):
             if event.kind not in (EventKind.BRAIN_REPLY_DELTA, EventKind.ORGAN_STREAM):
@@ -205,6 +223,8 @@ class DashboardServer:
     def _project_workspace(self, event: NeuralEvent, serializable: dict[str, Any]) -> None:
         assert self._history is not None
         payload = event.payload
+        if payload.get("proactive_observation_id"):
+            return  # Proactive notices and approvals have their own durable journal.
         if event.kind == EventKind.BOARD_UPDATED:
             if self._proprioception is not None and (plan_id := payload.get("plan_id")):
                 snapshot = self._proprioception.get_board_snapshot(str(plan_id))
@@ -462,7 +482,7 @@ class DashboardServer:
                 await self._send_json(writer, 403, {"error": "请从同源页面使用看板"})
                 return
 
-            if self._auth_token is not None and (path == "/api" or path.startswith("/api/")):
+            if self._auth_token is not None and (path == "/api" or path.startswith("/api/")) and path != "/api/proactive/webhook":
                 token = headers.get("x-ha-desktop-token", "").encode()
                 if not hmac.compare_digest(token, self._auth_token):
                     await self._send_json(writer, 401, {"error": "桌面会话未授权，请重新打开应用。"})
@@ -485,6 +505,31 @@ class DashboardServer:
                     await self._send_json(writer, 400, {"error": "请提供 JSON 对象"})
                     return
 
+            if path == "/api/proactive/webhook":
+                if self._proactive_webhook is None or not self._proactive_webhook_token:
+                    await self._send_json(writer, 404, {"error": "观察 Webhook 尚未配置。"})
+                elif method != "POST":
+                    await self._send_json(writer, 405, {"error": "请用 POST 提交观察。"})
+                elif not hmac.compare_digest(
+                    headers.get("x-ha-observation-token", "").encode(), self._proactive_webhook_token,
+                ):
+                    await self._send_json(writer, 403, {"error": "观察 Webhook 凭据无效。"})
+                else:
+                    try:
+                        observation = self._proactive_webhook(data)
+                        self._scheduler.publish_observation(observation)
+                    except ValueError as exc:
+                        await self._send_json(writer, 400, {"error": str(exc)})
+                    except asyncio.QueueFull:
+                        await self._send_json(writer, 503, {"error": "观察队列繁忙，请稍后重试。"})
+                    else:
+                        await self._send_json(writer, 202, {"observation_id": observation.observation_id})
+                return
+
+            if path == "/api/proactive" or path.startswith("/api/proactive/"):
+                await self._proactive_request(writer, method, path, query, data)
+                return
+
             if self._runtime_settings is not None and path == "/api/settings/runtime":
                 try:
                     if method == "GET":
@@ -502,6 +547,37 @@ class DashboardServer:
                     await self._send_json(writer, 503, {"error": "无法保存本机应用设置。"})
                 else:
                     await self._send_json(writer, 200, fields)
+                return
+
+            if self._system_settings is not None and path == "/api/settings/system":
+                try:
+                    if method == "GET":
+                        fields = await asyncio.to_thread(self._system_settings.read_public)
+                    elif method == "POST":
+                        fields = await asyncio.to_thread(self._system_settings.save, data)
+                    else:
+                        await self._send_json(writer, 405, {"error": "不支持此设置请求。"})
+                        return
+                except ValueError as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
+                except CredentialStoreError as exc:
+                    await self._send_json(writer, 503, {"error": str(exc)})
+                except OSError:
+                    await self._send_json(writer, 503, {"error": "无法保存工作区系统设置。"})
+                else:
+                    await self._send_json(writer, 200, fields)
+                return
+
+            if self._system_settings is not None and path == "/api/settings/test-connection":
+                if method != "POST":
+                    await self._send_json(writer, 405, {"error": "不支持此测试请求。"})
+                    return
+                try:
+                    result = await self._system_settings.test_connection(data)
+                except ValueError as exc:
+                    await self._send_json(writer, 400, {"error": str(exc)})
+                else:
+                    await self._send_json(writer, 200, result)
                 return
 
             if self._auth_token is not None and method == "GET" and path == "/api/system/notifications":
@@ -651,6 +727,9 @@ class DashboardServer:
                     if not deleted:
                         await self._send_json(writer, 404, {"error": "找不到会话"})
                     else:
+                        if self._proactive_store is not None:
+                            self._proactive_store.close_session(session_id)
+                            self._brain.refresh_proactive_eligibility()
                         self._broadcast("session_deleted", {"session_id": session_id})
                         await self._send_json(writer, 200, {"ok": True, "session_id": session_id})
                     return
@@ -808,13 +887,13 @@ class DashboardServer:
                     await self._send_json(writer, 400, {"error": "请提供任务号和审批决定"})
                     return
                 holds = self._brain.get_status_snapshot()["held_approvals"]
-                if task_id in self._pending_approvals or not any(
-                    hold["task_id"] == task_id and (session_id is None or hold.get("session_id") == session_id)
-                    for hold in holds
-                ):
+                hold = next((item for item in holds if item["task_id"] == task_id
+                             and (session_id is None or item.get("session_id") == session_id)), None)
+                if task_id in self._pending_approvals or hold is None:
                     await self._send_json(writer, 409, {"error": "任务已处理或不在等待审批"})
                     return
-                self._pending_approvals.add(task_id)
+                if hold["matched_rule"] != "proactive_action":
+                    self._pending_approvals.add(task_id)
                 feedback = data.get("feedback")
                 grant_scope = data.get("grant_scope")
                 approval_payload: dict[str, Any] = {"task_id": task_id, "approved": approved}
@@ -888,22 +967,62 @@ class DashboardServer:
         try:
             if not parts and method == "GET":
                 result = {"organs": self._brain.list_managed_organs()}
+            elif parts == ["options"] and method == "GET":
+                providers = self._system_settings.read_public().get("providers", []) if self._system_settings else []
+                result = {
+                    "skills": [
+                        {"skill_id": item.skill_id, "name": item.name, "description": item.description}
+                        for item in self._skill_registry.list_skills()
+                    ] if self._skill_registry else [],
+                    "mcp_servers": [
+                        {
+                            "server_id": item.server_id, "display_name": item.display_name, "enabled": item.enabled,
+                            "tools": [
+                                {"name": tool.name, "description": tool.description, "read_only": tool.read_only}
+                                for tool in item.tools
+                            ],
+                        }
+                        for item in self._mcp_registry.list_statuses()
+                    ] if self._mcp_registry else [],
+                    "model_profiles": [
+                        {"id": p["provider_id"], "label": p["label"], "model": p["model"], "available": p["api_key_configured"]}
+                        for p in providers
+                    ],
+                    "profile_tools": manager.tool_options(), "cli_backends": manager.cli_backends,
+                }
             elif not parts and method == "POST":
                 status, result = 201, manager.create_manual(data).to_dict()
             elif len(parts) == 1 and method == "PATCH":
                 result = manager.edit(parts[0], data).to_dict()
             elif len(parts) == 2 and parts[1] == "skill" and method == "GET":
                 result = {"skill_markdown": manager.read_skill(parts[0])}
+            elif len(parts) == 2 and parts[1] == "skill-frontmatter" and method == "GET":
+                result = {"skill_markdown": await asyncio.to_thread(manager.export_skill, parts[0])}
+            elif len(parts) == 2 and parts[1] == "memory" and method in {"GET", "PUT"}:
+                if method == "PUT":
+                    content, revision = data.get("memory_markdown"), data.get("expected_revision")
+                    if set(data) - {"memory_markdown", "expected_revision"} or not isinstance(content, str):
+                        raise ValueError("请提供专员记忆 Markdown。")
+                    if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)):
+                        raise ValueError("记忆修订编号无效。")
+                    await asyncio.to_thread(manager.write_memory, parts[0], content, expected_revision=revision)
+                else:
+                    content = await asyncio.to_thread(manager.read_memory, parts[0])
+                result = {"memory_markdown": content, "revision": manager.memory_revision(content)}
             elif len(parts) == 2 and parts[1] == "lifecycle" and method == "POST":
                 if not isinstance(action := data.get("action"), str):
                     raise ValueError("请提供生命周期操作。")
                 result = manager.lifecycle(parts[0], action).to_dict()
-            elif not parts or len(parts) == 1 or (len(parts) == 2 and parts[1] in {"skill", "lifecycle"}):
+            elif not parts or len(parts) == 1 or (
+                len(parts) == 2 and parts[1] in {"skill", "skill-frontmatter", "memory", "lifecycle"}
+            ):
                 status, result = 405, {"error": "此专员接口不支持该请求方法。"}
             else:
                 status, result = 404, {"error": "专员接口不存在。"}
         except (KeyError, FileNotFoundError):
             status, result = 404, {"error": "找不到指定专员或操作手册。"}
+        except OrganMemoryConflict as exc:
+            status, result = 409, {"error": str(exc)}
         except ValueError as exc:
             status, result = 400, {"error": str(exc)}
         except OSError:
@@ -1180,6 +1299,70 @@ class DashboardServer:
             await self._send_json(writer, 405, {"error": "此 IM 网关接口不支持该请求方法。"})
         except ValueError as exc:
             await self._send_json(writer, 400, {"error": str(exc)})
+
+    async def _proactive_request(
+        self, writer: asyncio.StreamWriter, method: str, path: str, query: dict[str, list[str]], data: dict[str, Any],
+    ) -> None:
+        store = self._proactive_store
+        if store is None:
+            await self._send_json(writer, 404, {"error": "自主感知当前不可用。"})
+            return
+        session = query.get("session_id", [""])[0] or None
+        if session is not None and (not _identifier(session) or self._history is None or not self._history.get_session(session)):
+            await self._send_json(writer, 404, {"error": "找不到指定会话。"})
+            return
+        try:
+            if method == "GET" and path == "/api/proactive":
+                await self._send_json(writer, 200, workbench(
+                    store, self._brain, session, details=query.get("detail") != ["0"],
+                    zone=query.get("tz", ["Asia/Shanghai"])[0],
+                ))
+                return
+            if method == "POST" and path == "/api/proactive/mode":
+                self._brain.set_proactive_mode(ProactiveMode(data.get("mode")))
+                result = {"ok": True, "mode": store.mode()}
+            elif method == "POST" and path == "/api/proactive/feedback":
+                identifier = data.get("observation_id")
+                row = store.observation(identifier) if _identifier(identifier) else None
+                if row is None or row["session_id"] not in (None, session):
+                    await self._send_json(writer, 404, {"error": "找不到这条提醒。"})
+                    return
+                attention = store.apply_feedback(identifier, FeedbackVerdict(data.get("verdict")), time.time())
+                self._brain.refresh_proactive_eligibility()
+                result = {"ok": True, "attention": asdict(attention)}
+            elif method == "POST" and path == "/api/proactive/unmute":
+                source = data.get("source_id")
+                if not isinstance(source, str) or not source or len(source) > 120:
+                    raise ValueError("请提供有效的信号源。")
+                store.unmute(ObservationSourceKind(data.get("source_kind")), source)
+                result = {"ok": True}
+            elif method == "POST" and path == "/api/proactive/watchlist":
+                title, cues, condition = (data.get(key) for key in ("title", "trigger_cues", "condition_summary"))
+                hours = data.get("hours", ProspectiveTracker.DEFAULT_HOURS)
+                if (not isinstance(title, str) or not isinstance(condition, str) or not isinstance(cues, list)
+                        or not all(isinstance(cue, str) for cue in cues) or type(hours) is not int):
+                    raise ValueError("请填写挂心事项、触发线索和关注条件。")
+                item = ProspectiveTracker().create(
+                    title, cues, condition, session_id=None if data.get("workspace") is True else session, hours=hours,
+                )
+                if not store.add_intention(item, utc_now_iso()):
+                    await self._send_json(writer, 409, {"error": "挂心清单已达 30 条，请先移除一条。"})
+                    return
+                result = {"ok": True}
+            elif method == "DELETE" and path.startswith("/api/proactive/watchlist/"):
+                identifier = path.rsplit("/", 1)[-1]
+                if not any(item.intention_id == identifier for item in store.list_intentions(session)):
+                    await self._send_json(writer, 404, {"error": "找不到这条挂心事项。"})
+                    return
+                result = {"ok": store.delete_intention(identifier)}
+            else:
+                await self._send_json(writer, 405, {"error": "自主感知接口不支持此请求。"})
+                return
+        except ValueError as exc:
+            await self._send_json(writer, 400, {"error": str(exc)})
+            return
+        self._broadcast("proactive", {})
+        await self._send_json(writer, 200, result)
 
     async def _submit_chat(self, writer: asyncio.StreamWriter, data: dict[str, Any]) -> None:
         assert self._history is not None

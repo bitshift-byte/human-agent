@@ -26,6 +26,7 @@ class NerveBus:
     def __init__(self, max_queue_size: int = 512) -> None:
         self._control: Mailbox = asyncio.PriorityQueue(maxsize=max_queue_size)
         self._conversation: Mailbox = asyncio.PriorityQueue(maxsize=max_queue_size)
+        self._observations: Mailbox = asyncio.PriorityQueue(maxsize=max_queue_size)
         self._conversational_kinds: set[EventKind] = set()
         self._pending = 0
         self._idle = asyncio.Event()
@@ -57,7 +58,10 @@ class NerveBus:
     def emit_nowait(self, event: NeuralEvent) -> None:
         """Non-blocking fire-and-forget emission onto the priority nerve bus."""
         if self._handlers.get(event.kind):
-            queue = self._conversation if event.kind in self._conversational_kinds else self._control
+            if event.kind == EventKind.OBSERVATION_RECEIVED:
+                queue = self._observations
+            else:
+                queue = self._conversation if event.kind in self._conversational_kinds else self._control
             queue.put_nowait((int(event.lamp), next(self._seq), event))
             self._pending += 1
             self._idle.clear()
@@ -81,6 +85,7 @@ class NerveBus:
             self._workers = [
                 asyncio.create_task(self._loop(self._control), name="nerve-bus-control"),
                 asyncio.create_task(self._loop(self._conversation), name="nerve-bus-conversation"),
+                asyncio.create_task(self._loop(self._observations), name="nerve-bus-observations"),
             ]
 
     async def stop(self) -> None:
@@ -88,7 +93,7 @@ class NerveBus:
             worker.cancel()
         await asyncio.gather(*self._workers, return_exceptions=True)
         self._workers.clear()
-        for queue in (self._control, self._conversation):
+        for queue in (self._control, self._conversation, self._observations):
             while not queue.empty():
                 queue.get_nowait()
                 queue.task_done()

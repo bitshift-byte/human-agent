@@ -105,6 +105,88 @@ export type OrganStreamPayload = {
 
 export type OrganLifecycle = "active" | "trial" | "dormant" | "retired";
 export type OrganOrigin = "builtin" | "manual" | "brain_generated";
+export type OrganCapabilityProfile = "research_readonly" | "workspace_inspect" | "engineering_sandbox" | "cli_delegate";
+export type OrganBindingMode = "inherit_all" | "scoped" | "none";
+
+export interface SkillBindingConfig {
+  mode: OrganBindingMode;
+  preload_skills: string[];
+  allowed_skills: string[];
+  preload_char_budget: number;
+}
+
+export interface McpBindingConfig {
+  mode: OrganBindingMode;
+  allowed_servers: string[];
+  allowed_tools: Record<string, string[]>;
+  read_only_only: boolean;
+}
+
+export interface MemoryBindingConfig {
+  inherit_user_profile: boolean;
+  inherit_project_context: boolean;
+  private_memory: boolean;
+  shared_namespaces: string[];
+  recall_mode: "inject_only" | "on_demand_tool";
+  write_policy: "none" | "nightly_distill" | "private_direct";
+  context_token_budget: number;
+}
+
+export interface ModelOverrideConfig {
+  provider_profile: string | null;
+  model: string | null;
+  temperature: number | null;
+  reasoning_effort: "low" | "medium" | "high" | null;
+}
+
+export interface ExecutionPolicyConfig {
+  max_steps: number | null;
+  timeout_sec: number | null;
+  disallowed_tools: string[];
+  extra_approval_tools: string[];
+  default_scope_paths: string[];
+  allow_web_search: boolean | null;
+  pinned_reference_files: string[];
+  default_verify_command: string | null;
+  output_style_hint: string;
+  cli_model: string | null;
+  cli_extra_args: string[];
+}
+
+export interface OrganRuntimeConfig {
+  schema_version: number;
+  skills: SkillBindingConfig;
+  mcp: McpBindingConfig;
+  memory: MemoryBindingConfig;
+  model: ModelOverrideConfig;
+  execution: ExecutionPolicyConfig;
+  extra: Record<string, unknown>;
+}
+
+export type OrganRuntimeConfigPatch = {
+  schema_version?: number;
+  skills?: Partial<SkillBindingConfig>;
+  mcp?: Partial<McpBindingConfig>;
+  memory?: Partial<MemoryBindingConfig>;
+  model?: Partial<ModelOverrideConfig>;
+  execution?: Partial<ExecutionPolicyConfig>;
+  extra?: Record<string, unknown>;
+};
+
+export interface OrganMcpServerOption {
+  server_id: string;
+  display_name: string;
+  enabled: boolean;
+  tools: { name: string; description: string; read_only: boolean }[];
+}
+
+export interface OrganEditorOptions {
+  skills: { skill_id: string; name: string; description: string }[];
+  mcp_servers: OrganMcpServerOption[];
+  model_profiles: { id: string; label: string; model: string; available: boolean }[];
+  profile_tools: Record<OrganCapabilityProfile, string[]>;
+  cli_backends: string[];
+}
 
 export interface ManagedOrgan {
   organ_id: string;
@@ -113,7 +195,10 @@ export interface ManagedOrgan {
   trigger_cues: string[];
   origin: OrganOrigin;
   status: OrganLifecycle;
-  capability_profile?: "research_readonly" | "workspace_inspect" | "engineering_sandbox" | "cli_delegate";
+  capability_profile?: OrganCapabilityProfile;
+  runtime_backend?: string;
+  allowed_tools?: string[];
+  config?: OrganRuntimeConfig;
   pinned: boolean;
   weight: number | null;
   total_passed: number;
@@ -575,6 +660,7 @@ export interface IMChannelItem {
   verification_token: string;
   signing_secret: string;
   default_chat_id: string;
+  bot_mention_id?: string;
   allowed_sender_ids: string[];
   created_at: string;
   updated_at: string;
@@ -702,120 +788,37 @@ export interface ConversationTurn {
   metrics?: TurnMetrics;
 }
 
-export interface MCPToolDescriptorItem {
-  server_id: string;
-  name: string;
+export interface SystemProviderSetting {
+  provider_id: string;
+  label: string;
   description: string;
-  input_schema: Record<string, unknown>;
-  read_only: boolean;
-  destructive: boolean;
+  model: string;
+  base_url: string;
+  api_key_configured: boolean;
+  api_key_masked: string;
+  supports_empty_fallback: boolean;
 }
 
-export interface MCPServerConfigItem {
-  server_id: string;
-  display_name: string;
-  transport: "stdio" | "streamable_http";
-  enabled: boolean;
-  command: string;
-  args: string[];
-  env: Record<string, string>;
-  url: string;
-  headers: Record<string, string>;
-  read_only_tools: string[];
-  timeout_sec: number;
-  created_at: string;
-  updated_at: string;
+export interface SystemAgentPolicySetting {
+  sandbox: "auto" | "native" | "docker" | "microvm" | string;
+  worktree_backend: "auto" | "git" | "snapshot" | string;
+  auto_spawn: "auto" | "off" | string;
+  spinal_guard_enforced: boolean;
+  trial_promotion_threshold: number;
+  skills_dirs: string;
 }
 
-export interface MCPServerStatusItem {
-  server_id: string;
-  display_name: string;
-  transport: "stdio" | "streamable_http";
-  enabled: boolean;
-  connected: boolean;
-  tool_count: number;
-  tools: MCPToolDescriptorItem[];
-  last_error: string | null;
+export interface SystemSettingsSnapshot {
+  desktop_mode: boolean;
+  active_provider: string;
+  providers: SystemProviderSetting[];
+  agent_policy: SystemAgentPolicySetting;
+  restart_required?: boolean;
 }
 
-export interface ExternalSkillItem {
-  skill_id: string;
-  name: string;
-  description: string;
-  source: "workspace" | "user_home" | "custom";
-  skill_dir: string;
-  skill_md_path: string;
-  has_scripts: boolean;
-  has_references: boolean;
-  has_assets: boolean;
-  allowed_tools: string[];
-  reference_files: string[];
-  script_files: string[];
-}
-
-export interface ExternalSkillDocument {
-  metadata: ExternalSkillItem;
-  body_markdown: string;
-  frontmatter: Record<string, unknown>;
-}
-
-export interface SkillDraftProposalItem {
-  draft_id: string;
-  fingerprint: string;
-  kind: "new_skill" | "refine_patch";
-  skill_id: string;
-  name: string;
-  description: string;
-  skill_markdown: string;
-  diff_preview: string;
-  target_skill_path: string | null;
-  source_traces: string[];
-  evidence_summary: string;
-  confidence: number;
-  status: "pending" | "approved" | "rejected";
-  created_at: string;
-  decided_at: string | null;
-  decision_note: string | null;
-  applied_path: string | null;
-}
-
-export interface UserScheduleItem {
-  schedule_id: string;
-  name: string;
-  prompt: string;
-  cron_expr: string;
-  timezone: string;
-  session_id: string | null;
-  enabled: boolean;
-  deliver_to_im: boolean;
-  created_at: string;
-  updated_at: string;
-  last_run_at: string | null;
-  last_status: string | null;
-  last_error: string | null;
-  run_count: number;
-  next_run_at: string | null;
-}
-
-export interface MemoryMarkdownDocItem {
-  kind: "user" | "memory";
-  path: string;
-  content: string;
-  updated_at: string;
-  synced_facts: number;
-}
-
-export interface IMChannelItem {
-  channel_id: string;
-  kind: "feishu" | "telegram";
-  display_name: string;
-  enabled: boolean;
-  webhook_url: string;
-  bot_token: string;
-  verification_token: string;
-  signing_secret: string;
-  default_chat_id: string;
-  allowed_sender_ids: string[];
-  created_at: string;
-  updated_at: string;
+export interface SystemConnectionTestResult {
+  ok: boolean;
+  latency_ms: number;
+  status_code: number | null;
+  detail: string;
 }

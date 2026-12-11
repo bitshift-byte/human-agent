@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections import Counter
+from collections.abc import Callable
 from pathlib import Path
 
 from human_agent.contracts import WorkspaceBrief, utc_now_iso
@@ -37,11 +38,13 @@ class SleepContextPrecompiler:
         memory_engine: HippocampalMemoryEngine,
         logs_dir: Path | None = None,
         project_key: str | None = None,
+        summary_refiner: Callable[[WorkspaceBrief], str | None] | None = None,
     ) -> None:
         self._workspace = Path(workspace_dir)
         self._memory = memory_engine
         self._logs_dir = Path(logs_dir) if logs_dir is not None else None
         self._project_key = (project_key or self._workspace.name or "default").strip() or "default"
+        self._summary_refiner = summary_refiner
 
     def _scan_workspace(self) -> tuple[list[str], list[str], list[str]]:
         if not self._workspace.is_dir():
@@ -92,7 +95,7 @@ class SleepContextPrecompiler:
                 raw = json.loads(path.read_text(encoding="utf-8"))
             except (OSError, json.JSONDecodeError, UnicodeDecodeError):
                 continue
-            if not isinstance(raw, dict):
+            if not isinstance(raw, dict) or str(raw.get("organ_id", "")).startswith("dyn_"):
                 continue
             ev = extract_trace_evidence(raw, path.name)
             if not ev.succeeded:
@@ -130,4 +133,25 @@ class SleepContextPrecompiler:
             fingerprint=fingerprint,
         )
         edges = self._memory.store_workspace_brief(brief)
-        return brief, len(edges)
+        count = len(edges)
+        if self._summary_refiner is not None:
+            try:
+                digest = self._summary_refiner(brief)
+            except Exception:
+                digest = None
+            if isinstance(digest, str):
+                clean = " ".join(digest.split())[:400]
+                if clean:
+                    sig = hashlib.sha256(clean.encode("utf-8")).hexdigest()[:12]
+                    self._memory.record_fact(
+                        src_id=f"workspace:{brief.project_key}",
+                        relation="workspace_digest",
+                        dst_id=f"ws_digest:{sig}",
+                        fact_text=clean,
+                        project_key=brief.project_key,
+                        confidence=0.9,
+                        weight=0.91,
+                        valid_from=brief.compiled_at,
+                    )
+                    count += 1
+        return brief, count

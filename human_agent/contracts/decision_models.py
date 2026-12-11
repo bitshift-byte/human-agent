@@ -6,19 +6,21 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Literal
 
-from .dynamic_organ_models import SpecialistProposal
+from .dynamic_organ_models import OrganRuntimeConfig, SpecialistProposal
 from .event_models import SignalLamp
 from .graph_models import ActivatedNode, utc_now_iso
 from .orchestration_models import (
     HabitContextItem, HandoffPacket, LimbPlan, LimbStepSpec, TaskContextPack, WorktreeSpec,
 )
 from .peer_models import PEER_CAPABILITY_LABELS, PeerCandidate
+from .proactive_models import ProspectiveIntention
 
 
 class ActionType(str, Enum):
     REPLY_NOW = "reply_now"
     RECALL_CONVERSATION = "recall_conversation"
     FETCH_MEMORY = "fetch_memory"
+    MANAGE_SCHEDULE = "manage_schedule"
     DISPATCH_ORGAN = "dispatch_organ"
     DISPATCH_PLAN = "dispatch_plan"
     ASK_PEER = "ask_peer"
@@ -46,6 +48,7 @@ class ActiveTaskItem:
     followup_timeline: list[dict[str, Any]] = field(default_factory=list)
     organ_status: str = "active"
     organ_origin: str = "builtin"
+    last_progress_at: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -104,6 +107,19 @@ class RecalledContextItem:
 
 
 @dataclass(slots=True)
+class ScheduleActionRequest:
+    """Structured cron schedule operation requested natively by the supervisor brain."""
+
+    operation: Literal["create", "list", "pause", "resume", "delete"]
+    schedule_id: str | None = None
+    name: str | None = None
+    cron_expr: str | None = None
+    prompt: str | None = None
+    timezone: str = "Asia/Shanghai"
+    deliver_to_im: bool = False
+
+
+@dataclass(slots=True)
 class RecallRequest:
     topic_id: str | None = None
     query: str | None = None
@@ -142,6 +158,9 @@ class DesktopSnapshot:
     allow_auto_cli: bool = False
     memory_context: dict[str, Any] | None = None
     memory_fetch_available: bool = False
+    pinned_user_profile: str = ""
+    schedules_available: bool = False
+    prospective_available: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -168,6 +187,8 @@ class DesktopSnapshot:
             "specialist_gap": self.specialist_gap,
             **({"memory_context": self.memory_context} if self.memory_context is not None else {}),
             **({"memory_fetch_available": True} if self.memory_fetch_available else {}),
+            **({"pinned_user_profile": self.pinned_user_profile} if self.pinned_user_profile else {}),
+            **({"schedules_available": True} if self.schedules_available else {}),
         }
 
 
@@ -203,6 +224,8 @@ class BrainDecision:
     create_specialist: SpecialistProposal | None = None
     spawn_rejected: bool = False
     memory_uri: str | None = None
+    schedule_action: ScheduleActionRequest | None = None
+    prospective_intention: ProspectiveIntention | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -224,6 +247,7 @@ class BrainDecision:
             "spawn_specialist": self.spawn_specialist is not None,
             "create_specialist": self.create_specialist is not None,
             **({"memory_uri": self.memory_uri} if self.memory_uri is not None else {}),
+            **({"schedule_action": asdict(self.schedule_action)} if self.schedule_action is not None else {}),
         }
 
 
@@ -265,6 +289,12 @@ class OrganTicket:
     root_task_id: str | None = None
     restricted_tools: list[str] | None = None
     require_isolated_write: bool = False
+    organ_config: OrganRuntimeConfig | None = None
+    proactive: bool = False
+    proactive_observation_id: str | None = None
+    max_steps: int | None = None
+    timeout_sec: float | None = None
+    approved_command: str | None = None
 
     @property
     def approval_instruction(self) -> str:

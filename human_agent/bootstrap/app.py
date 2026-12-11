@@ -13,12 +13,13 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from human_agent.adapters.collaboration import WorkspacePeerService
-from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring
+from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring, WorkspaceSystemSettings
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
-from human_agent.adapters.memory_markdown import WorkspaceMemoryMarkdownBridge
+from human_agent.adapters.memory_markdown import SpecialistMemory, WorkspaceMemoryMarkdownBridge
 from human_agent.adapters.peer_space import PeerSpaceSettings
+from human_agent.adapters.sensors import TaskWatchdog, WatchlistClock, WorkspaceProbe, parse_webhook
 from human_agent.adapters.skills import AgentSkillRegistry
 from human_agent.adapters.sleep import (
     DynamicOrganSleep,
@@ -44,7 +45,7 @@ from human_agent.adapters.telemetry.file_logger import TelemetryLogger
 from human_agent.channels.cli import run_cli_loop
 from human_agent.channels.im_gateway import IMChannelGateway, JSONIMChannelStore
 from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings, UserScheduleManager
-from human_agent.contracts import EventKind, NeuralEvent, SignalLamp
+from human_agent.contracts import EventKind, NeuralEvent, ObservationSourceKind, SignalLamp
 from human_agent.ports import (
     CliTicketRuntime, IMGatewayPort, MCPRegistryPort, MemoryMarkdownPort, RuntimeSettingsPort, SkillEvolutionPort,
     SkillRegistryPort, TicketRuntime, UserSchedulePort, WorktreeError,
@@ -143,15 +144,25 @@ def assemble_system(
 
     llm = OpenAICompatClient(on_trace=_on_llm_trace, on_delta=_on_llm_delta)
     telemetry.write_banner(f"大脑模型驱动已就绪：{llm.provider_name}")
+
+    def _reconfigure_llm(api_key: str | None, base_url: str | None, model: str | None) -> None:
+        llm.reconfigure(api_key=api_key, base_url=base_url, model=model)
+        telemetry.write_banner(f"大脑模型驱动已更新：{llm.provider_name}")
+
+    system_settings = WorkspaceSystemSettings(
+        workspace_dir=workspace, on_llm_reconfigured=_reconfigure_llm, desktop_settings=runtime_settings,
+        provider_status=lambda: llm.provider_name,
+    )
     memory_db_path = ":memory:" if str(resolved_db) == ":memory:" else Path(resolved_db).with_name("memory.db")
     memory_store = SQLiteMemoryStore(memory_db_path)
     embedder = HybridEmbeddingProvider()
     memory_engine = HippocampalMemoryEngine(
         store=memory_store, embedder=embedder, project_key=workspace.name,
     )
+    proactive_store = store.open_proactive()
     brain = SupervisorBrain(
         bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records,
-        memory_engine=memory_engine, project_key=workspace.name,
+        memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store,
     )
     app_root = Path(__file__).resolve().parents[2]
     contains_app = workspace.is_relative_to(app_root) or app_root.is_relative_to(workspace)
@@ -176,21 +187,28 @@ def assemble_system(
         draft_store=JSONSkillDraftStore(drafts_path),
         workspace_dir=workspace,
         skill_registry=skill_registry,
+        api_key=os.getenv("OPENAI_API_KEY", "").strip() or None,
+        base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
+        model=(os.getenv("OPENAI_SLEEP_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini")),
     )
     user_schedules = UserScheduleManager(db_path=resolved_db, bus=bus, conversations=conversations)
     md_dir = desktop_paths.root if desktop_paths is not None else (workspace / ".human-agent")
+    dynamic_store = store.open_dynamic_organs(workspace, desktop_root=desktop_paths.root if desktop_paths else None)
+    specialist_memory = SpecialistMemory(dynamic_store, memory_engine, md_dir)
     memory_markdown = WorkspaceMemoryMarkdownBridge(
         base_dir=md_dir,
         graph_store=store,
         memory_engine=memory_engine,
         project_key=workspace.name,
     )
+    brain.set_user_schedules(user_schedules)
     brain.set_memory_markdown(memory_markdown)
     im_config_path = (desktop_paths.root / "im_channels.json") if desktop_paths is not None else (workspace / ".human-agent" / "im_channels.json")
     im_gateway = IMChannelGateway(
         store=JSONIMChannelStore(im_config_path),
         bus=bus,
         conversations=conversations,
+        observe_ambient=brain.observations_enabled,
     )
     context_precompiler = SleepContextPrecompiler(
         workspace_dir=workspace,
@@ -200,9 +218,23 @@ def assemble_system(
     )
     protected_paths = (
         *database_paths, *identity_paths, *app_paths, organ_dir, mcp_config_path, drafts_path,
+        *((memory_db_path,) if isinstance(memory_db_path, Path) else ()),
         im_config_path, md_dir / "USER.md", md_dir / "MEMORY.md",
         *workspace_run_lock_paths(workspace, resolved_db),
     )
+    watched_logs = os.environ.get("HUMAN_AGENT_PROACTIVE_LOGS", "logs/application.log").split(",")
+    watched_tests = os.environ.get("HUMAN_AGENT_PROACTIVE_TEST_REPORTS", "test-results.json").split(",")
+    workspace_probe = WorkspaceProbe(
+        workspace, protected_paths, logs=[path.strip() for path in watched_logs],
+        test_reports=[path.strip() for path in watched_tests],
+    )
+    watchdog = TaskWatchdog(brain.proactive_tasks)
+    brain.set_proactive_adapters({
+        ObservationSourceKind.WORKSPACE_FS: workspace_probe,
+        ObservationSourceKind.LOG_ANOMALY: workspace_probe,
+        ObservationSourceKind.WEBHOOK: workspace_probe,
+        ObservationSourceKind.TASK_WATCHDOG: watchdog,
+    }, im_gateway)
     command_sandbox = build_command_sandbox(os.environ.get("HUMAN_AGENT_SANDBOX", "auto"))
     subagent_runtime = LangGraphSubAgentRuntime(
         workspace_dir=workspace_dir, on_progress=brain.report_task_progress,
@@ -210,7 +242,8 @@ def assemble_system(
         protected_paths=protected_paths, command_sandbox=command_sandbox,
         write_roots=(app_root / "data" / "artifacts", app_root / "data" / "logs") if contains_app else None,
         logs_dir=logs, logical_log_prefix=log_prefix, artifacts_dir=artifacts if desktop_paths else None,
-        mcp_registry=mcp_registry, skill_registry=skill_registry,
+        mcp_registry=mcp_registry, skill_registry=skill_registry, specialist_memory=specialist_memory,
+        resolve_model_profile=system_settings.resolve_model_profile, skill_roots=skill_registry.source_roots,
     )
 
     db_sidecars = tuple(Path(f"{path}{suffix}") for path in database_paths for suffix in ("-wal", "-shm", "-journal"))
@@ -227,6 +260,7 @@ def assemble_system(
         subagent_runtime, worktrees, workspace, logs, authorize=brain.authorize_tool_action,
         on_artifacts=brain.report_task_artifacts, allow_project_writes=not contains_app,
         verify=command_sandbox.execute, logical_log_prefix=log_prefix,
+        protected_paths=protected_paths, skill_roots=skill_registry.source_roots,
     )
     runtime_overrides: dict[str, TicketRuntime] = {"code_hands": code_runtime}
     cli_runtimes: dict[str, CliTicketRuntime] = {}
@@ -240,17 +274,21 @@ def assemble_system(
             ("organ_opencode", "opencode_hands", "opencode", OpenCodeDriver()),
         ):
             cli = CliSubAgentRuntime(
-                workspace, logs, driver, worktrees, sandbox=native_sandbox, protected_paths=protected_paths,
+                workspace, logs, driver, worktrees, sandbox=native_sandbox,
+                protected_paths=(*protected_paths, *skill_registry.source_roots),
                 on_progress=brain.report_task_progress, on_tool_action=brain.authorize_tool_action,
                 on_artifacts=brain.report_task_artifacts, on_stream=brain.report_task_stream,
                 verify=command_sandbox.execute,
+                resolve_model_profile=system_settings.resolve_model_profile, specialist_memory=specialist_memory,
+                skill_registry=skill_registry,
             )
             available, detail = cli.availability()
             if available:
                 plan_organs.add(organ_id)
-                cli_runtimes[backend] = cli
             else:
                 telemetry.write_banner(detail)
+            if cli.can_configure():
+                cli_runtimes[backend] = cli
             runtime_overrides[folder] = cli
     if acp_runtime is not None and acp_runtime.availability()[0]:
         runtime_overrides["cli_hands"] = acp_runtime
@@ -291,8 +329,6 @@ def assemble_system(
 
     wire_default_organ_synapses(store)
 
-    dynamic_store = store.open_dynamic_organs(workspace, desktop_root=desktop_paths.root if desktop_paths else None)
-
     def on_organs_changed() -> None:
         brain.refresh_dynamic_organs()
         bus.emit_nowait(NeuralEvent(EventKind.SYNAPSE_UPDATED, SignalLamp.GREEN, "dynamic_organs", {
@@ -303,6 +339,9 @@ def assemble_system(
         dynamic_store, cli_backends=cli_runtimes, on_change=on_organs_changed,
         auto_spawn=os.environ.get("HUMAN_AGENT_AUTO_SPAWN_ORGAN", "auto").strip().lower(),
         auto_spawn_cli=os.environ.get("HUMAN_AGENT_AUTO_SPAWN_CLI", "0") == "1",
+        provider_profiles=WorkspaceSystemSettings.provider_profile_ids(),
+        on_memory_write=specialist_memory.replace_document,
+        check_config_secrets=system_settings.validate_specialist_secrets,
     )
     brain.set_dynamic_organs(dynamic_organs, lambda spec: DynamicOrganAdapter(
         spec, dynamic_store, subagent_runtime, code_runtime, cli=cli_runtimes, on_progress=brain.report_task_progress,
@@ -318,12 +357,14 @@ def assemble_system(
         brain.set_peer_collaboration(peers)
 
     consolidator = SleepConsolidator(
-        store=store, bus=bus, logs_dir=logs, organ_distiller=OrganProfileDistiller(organ_records),
+        store=store, bus=bus, logs_dir=logs,
+        organ_distiller=OrganProfileDistiller(organ_records, distill_private=specialist_memory.distill),
         dynamic_organ_sleep=DynamicOrganSleep(
             dynamic_store, zone=nightly_settings.timezone, on_change=on_organs_changed, busy_organs=brain.busy_organ_ids,
         ),
         skill_distiller=skill_evolution,
         context_precompiler=context_precompiler,
+        proactive_store=proactive_store,
     )
 
     async def consolidate_at_night() -> bool:
@@ -347,7 +388,8 @@ def assemble_system(
     def nightly_status() -> dict:
         return {**nightly.status(), "peer_archive": peer_archive.status() if peer_archive else None}
 
-    scheduler = HeartbeatScheduler(bus=bus)
+    scheduler = HeartbeatScheduler(bus=bus, enabled=brain.observations_enabled)
+    scheduler.register(workspace_probe, watchdog, WatchlistClock(proactive_store))
     dashboard = (
         DashboardServer(
             bus=bus,
@@ -361,10 +403,13 @@ def assemble_system(
             conversations=conversations,
             proprioception=board,
             frontend_dir=app_root / "web" / "dist",
-            nightly_status=nightly_status, runtime_settings=runtime_settings, auth_token=auth_token,
+            nightly_status=nightly_status, runtime_settings=runtime_settings, system_settings=system_settings, auth_token=auth_token,
             shutdown=shutdown, app_file_dirs={"app-logs": logs, "app-artifacts": artifacts} if desktop_paths else None,
             mcp_registry=mcp_registry, skill_registry=skill_registry, skill_evolution=skill_evolution,
             user_schedules=user_schedules, memory_markdown=memory_markdown, im_gateway=im_gateway,
+            proactive_webhook=lambda payload: parse_webhook(payload, workspace_probe.reference),
+            proactive_webhook_token=os.environ.get("HUMAN_AGENT_PROACTIVE_WEBHOOK_TOKEN", ""),
+            proactive_store=proactive_store,
         )
         if enable_dashboard
         else None
@@ -480,6 +525,11 @@ def _stop_when_shell_exits(shutdown: asyncio.Event) -> None:
 async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | None = None) -> None:
     sys_bundle.bus.start()
     try:
+        sys_bundle.brain.recover_proactive()
+        interval = os.environ.get("HUMAN_AGENT_PROACTIVE_INTERVAL_SEC", "")
+        sys_bundle.scheduler.start(
+            enabled=sys_bundle.brain.observations_enabled, interval=max(5, int(interval)) if interval.isdecimal() else 60,
+        )
         if sys_bundle.peers is not None:
             await sys_bundle.peers.start()
         sys_bundle.nightly.start()
@@ -505,6 +555,7 @@ async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | 
             await (shutdown or asyncio.Event()).wait()
     finally:
         try:
+            sys_bundle.scheduler.stop()
             if sys_bundle.dashboard is not None:
                 await sys_bundle.dashboard.stop()
             await sys_bundle.nightly.stop(cancel_running=shutdown is not None)
@@ -514,6 +565,8 @@ async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | 
                 await sys_bundle.user_schedules.stop()
             if sys_bundle.im_gateway is not None and hasattr(sys_bundle.im_gateway, "stop"):
                 await sys_bundle.im_gateway.stop()
+            if sys_bundle.mcp_registry is not None and hasattr(sys_bundle.mcp_registry, "aclose"):
+                await sys_bundle.mcp_registry.aclose()
             if sys_bundle.peers is not None:
                 await sys_bundle.peers.stop()
             await sys_bundle.brain.stop()

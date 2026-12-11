@@ -10,6 +10,7 @@ import {
   Network,
   Plus,
   Search,
+  Settings,
   Sparkles,
   Users,
 } from "lucide-react";
@@ -32,6 +33,7 @@ export function CommandPalette() {
   const selectSession = useNeuralStore((s) => s.selectSession);
   const searchSessions = useNeuralStore((s) => s.searchSessions);
   const setActivePage = useNeuralStore((s) => s.setActivePage);
+  const openSettingsTab = useNeuralStore((s) => s.openSettingsTab);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
   const runSleepCycle = useNeuralStore((s) => s.runSleepCycle);
@@ -70,10 +72,10 @@ export function CommandPalette() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/45 backdrop-blur-[2px]" />
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-[var(--accent-inverse)]/35 backdrop-blur-[2px]" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed left-1/2 top-[16%] z-50 w-[92vw] max-w-xl -translate-x-1/2 overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl focus:outline-none"
+          className="fixed left-1/2 top-[16%] z-50 w-[92vw] max-w-xl -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-dock)] focus:outline-none"
         >
           <Dialog.Title className="sr-only">全局搜索与快捷操作</Dialog.Title>
           <Command className="flex flex-col" loop>
@@ -159,11 +161,19 @@ export function CommandPalette() {
                 </Command.Item>
 
                 <Command.Item
-                  onSelect={() => runAndClose(() => setActivePage("organs"))}
+                  onSelect={() => runAndClose(() => openSettingsTab("agents"))}
                   className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <Cpu className="size-3.5 text-[var(--fg-secondary)]" aria-hidden="true" />
                   专员管理
+                </Command.Item>
+
+                <Command.Item
+                  onSelect={() => runAndClose(() => openSettingsTab("api"))}
+                  className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                >
+                  <Settings className="size-3.5 text-[var(--fg-secondary)]" aria-hidden="true" />
+                  系统设置
                 </Command.Item>
 
                 <Command.Item

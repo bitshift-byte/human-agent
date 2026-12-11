@@ -13,12 +13,11 @@ import {
   Pencil,
   Plus,
   Sparkles,
-  Trash2,
   Users,
   X,
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
-import { Badge, Button } from "@/components/ui/primitives";
+import { Button } from "@/components/ui/primitives";
 import { formatRelativeTime } from "@/lib/utils";
 import type { MemoryEpisodeDetail } from "@/types/neural";
 
@@ -84,62 +83,62 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain text-xs">
       {/* Section 1: Context Token Budget Gauge */}
-      <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-3.5">
+      <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-          <span className="font-semibold text-[var(--fg-primary)]">上下文水位</span>
-          <span className="font-mono text-[11px] text-[var(--fg-secondary)]">
+          <span className="text-[13px] font-semibold text-[var(--fg-primary)]">上下文水位</span>
+          <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">
             {budget
               ? `${(usedTotal / 1000).toFixed(1)}k / ${(totalLimit / 1000).toFixed(0)}k tok · ${mc?.assembly_ms?.toFixed(0) ?? 0}ms`
               : `共 ${neurons.length} 条记忆`}
           </span>
         </div>
 
-        <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2.5">
+        <div className="space-y-2.5">
           {budget ? (
             <>
               <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
                 <div
-                  className="h-full bg-[var(--accent-neural)]"
+                  className="h-full bg-[var(--accent-primary-container)]"
                   style={{ width: `${Math.max(2, zoneBPct)}%` }}
                   title={`任务记忆卡：${budget.zone_b_tokens} tok`}
                 />
                 <div
-                  className="h-full bg-sky-500"
+                  className="h-full bg-[var(--accent-tertiary)]"
                   style={{ width: `${zoneCPct}%` }}
                   title={`近 3 天关联背景：${budget.zone_c_tokens} tok`}
                 />
                 <div
-                  className="h-full bg-emerald-500"
+                  className="h-full bg-[var(--status-ok)]"
                   style={{ width: `${zoneDPct}%` }}
                   title={`长期有效规则：${budget.zone_d_tokens} tok`}
                 />
                 <div
-                  className="h-full bg-amber-500/80"
+                  className="h-full bg-[var(--status-warn)]"
                   style={{ width: `${zoneEPct}%` }}
                   title={`当前热对话：${budget.zone_e_tokens} tok`}
                 />
               </div>
-              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[10px] text-[var(--fg-secondary)]">
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-[var(--accent-neural)]" />
+              <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] tabular-nums text-[var(--fg-secondary)]">
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-[var(--accent-primary-container)]" />
                   记忆卡 {budget.zone_b_tokens}
                 </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-sky-500" />
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-[var(--accent-tertiary)]" />
                   近3天 {budget.zone_c_tokens}
                 </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-emerald-500" />
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-[var(--status-ok)]" />
                   规则 {budget.zone_d_tokens}
                 </span>
-                <span className="inline-flex items-center gap-1">
-                  <span className="size-2 rounded-full bg-amber-500/80" />
+                <span className="inline-flex items-center gap-1.5">
+                  <span className="size-2 rounded-full bg-[var(--status-warn)]" />
                   热对话 {mc?.hot_turns?.length ?? 0} 条
                 </span>
               </div>
             </>
           ) : (
-            <p className="text-[11px] text-[var(--fg-muted)]">
+            <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 text-xs text-[var(--fg-muted)]">
               发送一条消息后，将按 Token 预算自动装配任务记忆卡、近 72 小时同话题背景与热对话原文。
             </p>
           )}
@@ -148,15 +147,15 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
 
       {/* Section 2: Editable Working State Card */}
       {ws && (
-        <div className="space-y-2 border-b border-[var(--border-subtle)] p-3.5">
+        <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-4">
           <div className="flex items-center justify-between gap-2">
-            <span className="font-semibold text-[var(--fg-primary)]">当前任务记忆卡</span>
-            <span className="text-[10px] text-[var(--fg-muted)]">常驻不丢失 · 可直接编辑</span>
+            <span className="text-[13px] font-semibold text-[var(--fg-primary)]">当前任务记忆卡</span>
+            <span className="text-[11px] text-[var(--fg-muted)]">常驻不丢失</span>
           </div>
 
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-3 space-y-2.5">
+          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 space-y-2.5">
             {/* Goal */}
-            <div className="space-y-1">
+            <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 space-y-1">
               <div className="flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
                 <span>目标</span>
                 <button
@@ -165,7 +164,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     setGoalDraft(ws.goal);
                     setEditingGoal((v) => !v);
                   }}
-                  className="inline-flex items-center gap-0.5 hover:text-[var(--fg-primary)] cursor-pointer"
+                  className="inline-flex items-center gap-1 font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
                 >
                   <Pencil className="size-3" />
                   <span>{editingGoal ? "取消" : "编辑"}</span>
@@ -184,7 +183,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     type="text"
                     value={goalDraft}
                     onChange={(e) => setGoalDraft(e.target.value)}
-                    className="min-w-0 flex-1 rounded-md border border-[var(--accent-neural)] bg-[var(--bg-app)] px-2 py-1 text-xs text-[var(--fg-primary)] focus:outline-none"
+                    className="min-w-0 flex-1 rounded-md border border-[var(--accent-primary)] bg-[var(--bg-app)] px-2 py-1 text-xs text-[var(--fg-primary)] focus:outline-none"
                     autoFocus
                   />
                   <Button type="submit" size="xs" variant="primary">保存</Button>
@@ -197,14 +196,14 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
             </div>
 
             {/* Constraints */}
-            <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
-              <div className="text-[11px] text-[var(--fg-muted)]">已确认约束 ({ws.constraints.length})</div>
+            <div className="space-y-1.5 pt-0.5">
+              <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">已确认约束 ({ws.constraints.length})</div>
               {ws.constraints.length > 0 && (
-                <ul className="space-y-1">
+                <div className="flex flex-wrap gap-1.5">
                   {ws.constraints.map((c, idx) => (
-                    <li
+                    <span
                       key={`${c}-${idx}`}
-                      className="flex items-start justify-between gap-2 rounded-md bg-[var(--bg-sidebar)] px-2 py-1 text-[11px] text-[var(--fg-primary)]"
+                      className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-surface-variant)] pl-2.5 pr-1.5 py-0.5 text-[11px] text-[var(--fg-secondary)]"
                     >
                       <span className="leading-relaxed">{c}</span>
                       <button
@@ -215,13 +214,13 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                             constraints: ws.constraints.filter((_, i) => i !== idx),
                           })
                         }
-                        className="shrink-0 rounded p-0.5 text-[var(--fg-muted)] hover:text-[var(--status-danger)] cursor-pointer"
+                        className="inline-flex h-4 w-4 shrink-0 items-center justify-center rounded-full text-[var(--fg-muted)] hover:bg-[var(--bg-container-high)] hover:text-[var(--status-danger)] cursor-pointer"
                       >
-                        <Trash2 className="size-3" />
+                        <X className="size-3" />
                       </button>
-                    </li>
+                    </span>
                   ))}
-                </ul>
+                </div>
               )}
               <form
                 onSubmit={async (e) => {
@@ -233,22 +232,22 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     constraints: [...ws.constraints, val],
                   });
                 }}
-                className="flex items-center gap-1 pt-0.5"
+                className="flex items-center gap-1.5 pt-0.5"
               >
                 <input
                   type="text"
                   value={newConstraint}
                   onChange={(e) => setNewConstraint(e.target.value)}
                   placeholder="补充硬约束（如：必须保留旧数据兼容）"
-                  className="min-w-0 flex-1 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-app)] px-2 py-1 text-[11px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-neural)] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
                 />
                 <button
                   type="submit"
                   disabled={!newConstraint.trim()}
                   aria-label="添加约束"
-                  className="inline-flex h-6 w-6 items-center justify-center rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] disabled:opacity-40 cursor-pointer"
+                  className="inline-flex h-7 w-7 items-center justify-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-primary)] hover:bg-[var(--bg-hover)] disabled:opacity-40 cursor-pointer"
                 >
-                  <Plus className="size-3" />
+                  <Plus className="size-3.5" />
                 </button>
               </form>
             </div>
@@ -315,21 +314,21 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
       )}
 
       {/* Section 3: 72h Auto-Recalled Recent Context */}
-      <div className="space-y-2 border-b border-[var(--border-subtle)] p-3.5">
+      <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-4">
         <div className="flex items-center justify-between">
-          <span className="font-semibold text-[var(--fg-primary)]">近 3 天自动关联背景</span>
-          <span className="font-mono text-[11px] text-[var(--fg-muted)]">{recentEpisodes.length} 条</span>
+          <span className="text-[13px] font-semibold text-[var(--fg-primary)]">近 3 天自动关联背景</span>
+          <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">{recentEpisodes.length} 条</span>
         </div>
 
         {recentEpisodes.length > 0 ? (
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {recentEpisodes.map((ep) => (
               <div
                 key={ep.episode_id}
-                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 space-y-1.5"
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
-                  <span className="inline-flex items-center gap-1 text-[10px] font-medium text-[var(--accent-neural)]">
+                  <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--status-warn)]">
                     <Clock className="size-3" />
                     {formatAgeHours(ep.age_hours)} · {ep.reason}
                   </span>
@@ -337,7 +336,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     <button
                       type="button"
                       onClick={() => void openEpisodeDetail(ep.episode_id)}
-                      className="rounded px-1.5 py-0.5 text-[10px] text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] cursor-pointer"
+                      className="rounded px-1.5 py-0.5 text-[11px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] cursor-pointer"
                     >
                       原文
                     </button>
@@ -353,14 +352,14 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     )}
                   </div>
                 </div>
-                <p className="line-clamp-2 text-[11px] leading-relaxed text-[var(--fg-primary)]">
+                <p className="line-clamp-2 text-xs leading-relaxed text-[var(--fg-primary)]">
                   {ep.summary}
                 </p>
               </div>
             ))}
           </div>
         ) : (
-          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] p-3 text-center text-[11px] text-[var(--fg-muted)]">
+          <div className="rounded-xl border border-dashed border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/50 p-3 text-center text-xs text-[var(--fg-muted)]">
             最近 72 小时内如在其他对话中讨论过同一项目，会自动在此带出背景。
           </div>
         )}
@@ -368,14 +367,14 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
 
       {/* Section 4: Active Bi-Temporal Facts & Historical Evolution */}
       {(activeFacts.length > 0 || historicalFacts.length > 0) && (
-        <div className="space-y-2 border-b border-[var(--border-subtle)] p-3.5">
-          <div className="font-semibold text-[var(--fg-primary)]">生效中的项目事实</div>
+        <div className="space-y-2 border-b border-[var(--border-subtle)] p-4">
+          <div className="text-[13px] font-semibold text-[var(--fg-primary)]">生效中的项目事实</div>
           {activeFacts.length > 0 && (
-            <ul className="space-y-1">
+            <ul className="space-y-1.5">
               {activeFacts.map((fact) => (
                 <li
                   key={fact.edge_id}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-[11px] text-[var(--fg-primary)]"
+                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)]"
                 >
                   {fact.fact_text}
                 </li>
@@ -412,24 +411,24 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
       )}
 
       {/* Section 5: Recalled Long-Term Preferences & Specialists */}
-      <div className="space-y-2 border-b border-[var(--border-subtle)] p-3.5">
+      <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-4">
         <div className="flex items-center justify-between">
-          <span className="font-semibold text-[var(--fg-primary)]">长期偏好与专员命中</span>
+          <span className="text-[13px] font-semibold text-[var(--fg-primary)]">长期偏好与专员命中</span>
           <button
             type="button"
             onClick={() => {
               setActivePage("neurons");
               onClose?.();
             }}
-            className="inline-flex items-center gap-0.5 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] cursor-pointer"
+            className="inline-flex items-center gap-0.5 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
           >
             <span>完整图谱</span>
-            <ArrowUpRight className="h-3 w-3" />
+            <ArrowUpRight className="h-3.5 w-3.5" />
           </button>
         </div>
 
         {litNodes.length > 0 ? (
-          <div className="space-y-1.5">
+          <div className="space-y-2">
             {litNodes.map((item) => {
               const pct = Math.min(100, Math.round(item.energy * 100));
               const n = item.neuron;
@@ -441,30 +440,32 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     selectNeuron(n.neuron_id, true);
                     onClose?.();
                   }}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 text-left transition hover:border-[var(--accent-neural)] cursor-pointer space-y-1"
+                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 text-left transition-colors hover:border-[var(--accent-primary)] cursor-pointer space-y-1"
                 >
                   <div className="flex items-center justify-between gap-2">
-                    <span className="flex min-w-0 items-center gap-1.5 font-medium text-[var(--fg-primary)]">
+                    <span className="flex min-w-0 items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
                       {n.neuron_type === "organ" ? (
                         <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" />
                       ) : n.neuron_type === "habit" ? (
-                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-neural)]" />
+                        <Sparkles className="h-3.5 w-3.5 shrink-0 text-[var(--accent-primary)]" />
                       ) : n.neuron_type === "peer" ? (
                         <Users className="h-3.5 w-3.5 shrink-0 text-[var(--fg-secondary)]" />
                       ) : (
-                        <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--fg-secondary)]" />
+                        <Brain className="h-3.5 w-3.5 shrink-0 text-[var(--accent-tertiary)]" />
                       )}
                       <span className="truncate">{n.title}</span>
                     </span>
-                    <Badge tone="neutral" className="shrink-0 whitespace-nowrap">{TYPE_LABELS[n.neuron_type] ?? n.neuron_type} · {pct}%</Badge>
+                    <span className="shrink-0 whitespace-nowrap font-mono text-[11px] font-medium tabular-nums text-[var(--accent-primary)]">
+                      {TYPE_LABELS[n.neuron_type] ?? n.neuron_type} · {pct}%
+                    </span>
                   </div>
-                  <p className="line-clamp-2 text-[11px] text-[var(--fg-secondary)]">{n.core_summary}</p>
+                  <p className="line-clamp-2 text-xs text-[var(--fg-secondary)]">{n.core_summary}</p>
                 </button>
               );
             })}
           </div>
         ) : (
-          <div className="text-[11px] text-[var(--fg-muted)]">
+          <div className="text-xs text-[var(--fg-muted)]">
             {plasticityFeed.length > 0
               ? `最近记录了 ${plasticityFeed.length} 次偏好/权重更新（最新：${formatRelativeTime(plasticityFeed[0].createdAt)}）。`
               : "当你用「记住：…」教给系统偏好时，会在这里展示命中情况。"}

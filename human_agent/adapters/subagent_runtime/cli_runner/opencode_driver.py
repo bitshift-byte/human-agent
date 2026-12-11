@@ -12,8 +12,10 @@ _TOOL_KINDS = {
 
 class OpenCodeDriver(ConfiguredDriver):
     cli_name = "opencode"
+    prompt_transport = "file"
 
     def prepare(self, run: CliInvocation) -> dict[str, str]:
+        model_settings = run.settings or self.settings
         config = self.state_directory(run.state_dir, "opencode-config")
         directory = self.state_directory(config, "opencode")
         allowed = ["read", "glob", "grep", "list", "shell"]
@@ -21,20 +23,33 @@ class OpenCodeDriver(ConfiguredDriver):
             allowed.append("edit")
         permissions = [
             {"action": action, "resource": "*", "effect": effect}
-            for action, effect in [("*", "deny"), *((action, "allow") for action in allowed)]
+            for action, effect in [("*", "deny"), *((action, "allow") for action in allowed if {
+                "glob": "list", "grep": "search", "edit": "write",
+            }.get(action, action) not in run.denied_actions)]
         ]
+        model: dict = {"modelID": model_settings.model}
+        body = {name: value for name, value in {
+            "reasoning_effort": run.reasoning_effort, "temperature": run.temperature,
+        }.items() if value is not None}
+        if body:
+            model["body"] = body
         settings = {
             "model": "ha/coder",
             "providers": {"ha": {
                 "env": ["HA_MODEL_TOKEN"],
                 "package": "@opencode/ai/providers/openai-compatible",
-                "settings": {"baseURL": self.settings.base_url},
-                "models": {"coder": {"modelID": self.settings.model}},
+                "settings": {"baseURL": model_settings.base_url},
+                "models": {"coder": model},
             }},
             "permissions": permissions,
         }
+        if run.max_steps is not None:
+            settings["agents"] = {"human_agent": {"mode": "primary", "steps": run.max_steps}}
         self.save_settings(directory / "opencode.jsonc", settings)
-        return {"XDG_CONFIG_HOME": str(config), "HA_MODEL_TOKEN": self.settings.token}
+        return {
+            "XDG_CONFIG_HOME": str(config), "HA_MODEL_TOKEN": model_settings.token,
+            "OPENCODE_DISABLE_PROJECT_CONFIG": "1", "OPENCODE_DISABLE_CLAUDE_CODE": "1",
+        }
 
     def build_command(self, run: CliInvocation) -> list[str]:
         if run.service_port is None:
@@ -43,9 +58,13 @@ class OpenCodeDriver(ConfiguredDriver):
             str(self.settings.executable), "run", "--server", f"http://127.0.0.1:{run.service_port}",
             "--format", "json", "--model", "ha/coder",
         ]
+        if run.max_steps is not None:
+            command += ["--agent", "human_agent"]
         if run.session_id:
             command += ["--session", run.session_id]
-        return [*command, "--", run.prompt]
+        if run.prompt_file:
+            return [*command, *run.extra_args, "--file", str(run.prompt_file), "--", "请完成随附文本中的工单。"]
+        return [*command, *run.extra_args, "--", run.prompt]
 
     def build_service(self, port: int) -> list[str]:
         return [str(self.settings.executable), "serve", "--hostname", "127.0.0.1", "--port", str(port)]
@@ -57,7 +76,7 @@ class OpenCodeDriver(ConfiguredDriver):
         session = event_field(event, "sessionID")
         match event.get("type"):
             case "step_start":
-                return StreamEvent("正在处理工单", session_id=session)
+                return StreamEvent("正在处理工单", session_id=session, step=True)
             case "tool_use":
                 part = event_object(event, "part")
                 state = event_object(part, "state")

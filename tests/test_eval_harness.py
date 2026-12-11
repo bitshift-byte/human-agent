@@ -22,11 +22,11 @@ class EvalHarnessTests(unittest.TestCase):
             self.assertEqual(exit_code, 0)
             self.assertTrue(out_file.is_file())
             report = json.loads(out_file.read_text(encoding="utf-8"))
-            self.assertEqual(report["total"], 24)
-            self.assertEqual(report["passed"], 24)
+            self.assertEqual(report["total"], 27)
+            self.assertEqual(report["passed"], 27)
             self.assertEqual(report["pass_rate"], 1.0)
             self.assertLess(report["max_context_assembly_ms"], 80.0)
-            self.assertEqual(len(report["cases"]), 24)
+            self.assertEqual(len(report["cases"]), 27)
 
     def test_baseline_regression_gate_exits_nonzero_on_degradation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

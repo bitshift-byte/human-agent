@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import os
 import re
-from collections.abc import Sequence
+from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any, Literal
 
@@ -51,6 +51,10 @@ class AgentSkillRegistry:
     def __init__(self, roots: Sequence[tuple[SkillSource, Path]]) -> None:
         self._roots: list[tuple[SkillSource, Path]] = [(src, Path(p)) for src, p in roots]
 
+    @property
+    def source_roots(self) -> tuple[Path, ...]:
+        return tuple(path.absolute() for _, path in self._roots)
+
     @classmethod
     def from_workspace(
         cls,
@@ -71,8 +75,10 @@ class AgentSkillRegistry:
                     roots.append(("custom", Path(raw.strip())))
         return cls(roots)
 
-    def _scan(self) -> dict[str, AgentSkillMetadata]:
+    def _scan(self, *, allowed_skill_ids: Collection[str] | None = None) -> dict[str, AgentSkillMetadata]:
         discovered: dict[str, AgentSkillMetadata] = {}
+        if allowed_skill_ids is not None and not allowed_skill_ids:
+            return discovered
         for source, root_dir in self._roots:
             if not root_dir.is_dir() or root_dir.is_symlink():
                 continue
@@ -82,6 +88,9 @@ class AgentSkillRegistry:
             except OSError:
                 continue
             for entry in children:
+                skill_id = re.sub(r"[^a-z0-9_-]+", "_", entry.name.lower()).strip("_") or "skill"
+                if skill_id in discovered or (allowed_skill_ids is not None and skill_id not in allowed_skill_ids):
+                    continue
                 if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
                     continue
                 skill_md = entry / "SKILL.md"
@@ -95,10 +104,6 @@ class AgentSkillRegistry:
                         continue
                     raw = skill_md.read_text(encoding="utf-8", errors="replace")
                 except OSError:
-                    continue
-
-                skill_id = re.sub(r"[^a-z0-9_-]+", "_", entry.name.lower()).strip("_") or "skill"
-                if skill_id in discovered:
                     continue
 
                 fm, body = parse_skill_frontmatter(raw)
@@ -124,11 +129,13 @@ class AgentSkillRegistry:
                 )
         return discovered
 
-    def list_skills(self) -> list[AgentSkillMetadata]:
-        return list(self._scan().values())
+    def list_skills(self, *, allowed_skill_ids: Collection[str] | None = None) -> list[AgentSkillMetadata]:
+        return list(self._scan(allowed_skill_ids=allowed_skill_ids).values())
 
-    def search_skills(self, query: str = "", *, limit: int = 8) -> list[AgentSkillMetadata]:
-        skills = self.list_skills()
+    def search_skills(
+        self, query: str = "", *, limit: int = 8, allowed_skill_ids: Collection[str] | None = None,
+    ) -> list[AgentSkillMetadata]:
+        skills = self.list_skills(allowed_skill_ids=allowed_skill_ids)
         terms = [tok for tok in query.casefold().split() if tok]
         if not terms:
             return skills[:max(1, min(limit, 24))]
@@ -145,7 +152,8 @@ class AgentSkillRegistry:
         return [item[1] for item in scored[:max(1, min(limit, 24))]]
 
     def read_skill(self, skill_id: str) -> AgentSkillDocument | None:
-        meta = self._scan().get(skill_id.strip())
+        skill_id = skill_id.strip()
+        meta = self._scan(allowed_skill_ids={skill_id}).get(skill_id)
         if meta is None:
             return None
         path = Path(meta.skill_md_path)
@@ -155,12 +163,13 @@ class AgentSkillRegistry:
         fm, body = parse_skill_frontmatter(raw)
         return AgentSkillDocument(
             metadata=meta,
-            body_markdown=(body or raw)[:_MAX_BODY_CHARS],
+            body_markdown=body[:_MAX_BODY_CHARS],
             frontmatter=fm,
         )
 
     def read_reference(self, skill_id: str, rel_path: str) -> str:
-        meta = self._scan().get(skill_id.strip())
+        skill_id = skill_id.strip()
+        meta = self._scan(allowed_skill_ids={skill_id}).get(skill_id)
         if meta is None:
             raise KeyError(f"未找到外部技能：{skill_id}")
         clean_rel = rel_path.strip().replace("\\", "/")

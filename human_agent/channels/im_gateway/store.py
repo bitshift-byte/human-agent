@@ -98,6 +98,7 @@ class JSONIMChannelStore:
 
             saved = IMChannelConfig(
                 channel_id=cid,
+                bot_mention_id=config.bot_mention_id,
                 kind=config.kind,
                 display_name=name,
                 enabled=bool(config.enabled),

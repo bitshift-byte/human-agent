@@ -12,6 +12,67 @@ CREATE TABLE IF NOT EXISTS neurons (
     retired_at TEXT
 );
 
+CREATE TABLE IF NOT EXISTS prospective_intentions (
+    intention_id TEXT PRIMARY KEY,
+    title TEXT NOT NULL,
+    trigger_cues_json TEXT NOT NULL,
+    condition_summary TEXT NOT NULL,
+    source_topic_id TEXT NOT NULL DEFAULT '',
+    session_id TEXT,
+    priority REAL NOT NULL DEFAULT 0.5,
+    status TEXT NOT NULL DEFAULT 'active',
+    expires_at TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_prospective_active
+    ON prospective_intentions(status, session_id, expires_at);
+
+CREATE TABLE IF NOT EXISTS observation_journal (
+    observation_id TEXT PRIMARY KEY,
+    source_kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    fingerprint TEXT NOT NULL,
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    session_id TEXT,
+    raw_ref TEXT,
+    salience_score REAL NOT NULL,
+    threshold REAL NOT NULL,
+    drop_reason TEXT NOT NULL DEFAULT '',
+    stage TEXT NOT NULL,
+    action TEXT,
+    decision_json TEXT NOT NULL DEFAULT '{}',
+    gate_json TEXT NOT NULL DEFAULT '{}',
+    evidence TEXT NOT NULL DEFAULT '',
+    feedback TEXT,
+    approval_state TEXT,
+    notice_delivered INTEGER NOT NULL DEFAULT 0,
+    appraisal_at REAL,
+    reappraisal_at REAL,
+    created_at TEXT NOT NULL,
+    recorded_at REAL NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_obs_fingerprint_time ON observation_journal(fingerprint, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_obs_source_time ON observation_journal(source_kind, source_id, session_id, recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_obs_recorded_time ON observation_journal(recorded_at DESC);
+CREATE INDEX IF NOT EXISTS idx_obs_appraisals ON observation_journal(appraisal_at) WHERE appraisal_at IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_obs_reappraisals ON observation_journal(reappraisal_at) WHERE reappraisal_at IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS attention_thresholds (
+    source_kind TEXT NOT NULL,
+    source_id TEXT NOT NULL,
+    threshold REAL NOT NULL DEFAULT 0.55,
+    cooldown_sec INTEGER NOT NULL DEFAULT 1800,
+    muted INTEGER NOT NULL DEFAULT 0,
+    helpful_count INTEGER NOT NULL DEFAULT 0,
+    dismissed_count INTEGER NOT NULL DEFAULT 0,
+    last_triggered_at REAL,
+    mode TEXT,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (source_kind, source_id)
+);
+
 CREATE INDEX IF NOT EXISTS idx_neurons_topic_key ON neurons(topic_key);
 CREATE INDEX IF NOT EXISTS idx_neurons_habit_summary ON neurons(core_summary) WHERE neuron_type = 'habit';
 
@@ -172,7 +233,8 @@ CREATE TABLE IF NOT EXISTS dynamic_organs (
     last_decay_night TEXT,
     retired_at TEXT,
     retired_reason TEXT,
-    dormant_at TEXT
+    dormant_at TEXT,
+    config_json TEXT NOT NULL DEFAULT '{}'
 );
 CREATE INDEX IF NOT EXISTS idx_dynamic_organs_status ON dynamic_organs(status);
 CREATE INDEX IF NOT EXISTS idx_dynamic_organs_topic ON dynamic_organs(topic_key);
@@ -186,5 +248,7 @@ CREATE TABLE IF NOT EXISTS dynamic_organ_outcomes (
     spinal_violation INTEGER NOT NULL CHECK (spinal_violation IN (0, 1)),
     observed_at TEXT NOT NULL,
     credited_weight REAL NOT NULL,
+    memory_lesson TEXT,
+    memory_processed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (organ_id, root_task_id)
 ) WITHOUT ROWID;

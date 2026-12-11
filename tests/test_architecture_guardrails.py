@@ -14,6 +14,7 @@ FORBIDDEN_IN_CORE = {
     "openai",
     "urllib",
     "http",
+    "httpx",
     "docker",
     "redis",
     "human_agent.adapters",

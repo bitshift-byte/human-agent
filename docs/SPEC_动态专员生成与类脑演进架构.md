@@ -1,8 +1,8 @@
 # Human Agent 动态专员生成与类脑演进架构设计方案
 
 > **状态**：设计草案（SPEC）
-> **关联设计图**：《Human Agent 类脑设计图解 2.0（神经元大脑与躯体版）.pdf》（第 1–5 页）、[Human_Agent_专员模块类脑设计图解.md](file:///Users/machaojin/AIProject/human%20agent/docs/Human_Agent_%E4%B8%93%E5%91%98%E6%A8%A1%E5%9D%97%E7%B1%BB%E8%84%91%E8%AE%BE%E8%AE%A1%E5%9B%BE%E8%A7%A3.md)
-> **前置必读**：[AGENTS.md](file:///Users/machaojin/AIProject/human%20agent/AGENTS.md)、[SPEC_专员模块_外部CLI手脚与小脑协同实现方案.md](file:///Users/machaojin/AIProject/human%20agent/docs/SPEC_%E4%B8%93%E5%91%98%E6%A8%A1%E5%9D%97_%E5%A4%96%E9%83%A8CLI%E6%89%8B%E8%84%9A%E4%B8%8E%E5%B0%8F%E8%84%91%E5%8D%8F%E5%90%8C%E5%AE%9E%E7%8E%B0%E6%96%B9%E6%A1%88.md)
+> **关联设计图**：《Human Agent 类脑设计图解 2.0（神经元大脑与躯体版）.pdf》（第 1–5 页）、[Human_Agent_专员模块类脑设计图解.md](Human_Agent_%E4%B8%93%E5%91%98%E6%A8%A1%E5%9D%97%E7%B1%BB%E8%84%91%E8%AE%BE%E8%AE%A1%E5%9B%BE%E8%A7%A3.md)
+> **前置必读**：[AGENTS.md](../AGENTS.md)、[SPEC_专员模块_外部CLI手脚与小脑协同实现方案.md](SPEC_%E4%B8%93%E5%91%98%E6%A8%A1%E5%9D%97_%E5%A4%96%E9%83%A8CLI%E6%89%8B%E8%84%9A%E4%B8%8E%E5%B0%8F%E8%84%91%E5%8D%8F%E5%90%8C%E5%AE%9E%E7%8E%B0%E6%96%B9%E6%A1%88.md)
 
 ---
 
@@ -159,11 +159,11 @@ class SpecialistProposal:
 ```
 
 ### 4.2 扩展现有契约（全部带默认值，向后兼容）
-- `BrainDecision`（[decision_models.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/contracts/decision_models.py)）：
+- `BrainDecision`（[decision_models.py](../human_agent/contracts/decision_models.py)）：
   - 新增 `spawn_specialist: SpecialistProposal | None = None`（仅当大脑判定现有专员存在能力缺口时填写，配合 `ActionType.DISPATCH_ORGAN` 使用，程序创建该专员后立即派单试跑）。
-- `OrganTicket`（[decision_models.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/contracts/decision_models.py)）：
+- `OrganTicket`（[decision_models.py](../human_agent/contracts/decision_models.py)）：
   - 新增 `followup_round: int = 0`、`max_followup_rounds: int = 2`、`previous_attempt_summary: str = ""`、`root_task_id: str | None = None`，用于串联大脑对同一专员的多轮追派上下文。
-- `OrganResult`（[decision_models.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/contracts/decision_models.py)）：
+- `OrganResult`（[decision_models.py](../human_agent/contracts/decision_models.py)）：
   - 保留 `one_line_summary`，可选扩展 `structured_findings: str = ""`（受控上限 ≤ 800 字的关键结论，专供大脑验收总结，仍严禁塞入原始工具日志）。
 - 新增 `BrainReviewAction` & `BrainReviewDecision`（`contracts/decision_models.py`）：
   ```python
@@ -182,9 +182,9 @@ class SpecialistProposal:
       gap_reason: str = ""                        # 未解决原因（仅入运行详情与任务步骤）
       spawn_specialist: SpecialistProposal | None = None
   ```
-- `DesktopSnapshot`（[decision_models.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/contracts/decision_models.py)）：
+- `DesktopSnapshot`（[decision_models.py](../human_agent/contracts/decision_models.py)）：
   - `available_organs` 仅暴露 `status in {TRIAL, ACTIVE}` 的专员，并附带 `status` 与 `origin` 轻量字段；`DORMANT` 与 `RETIRED` 专员不占用大脑桌面上下文。
-- `SleepReport`（[graph_models.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/contracts/graph_models.py)）：
+- `SleepReport`（[graph_models.py](../human_agent/contracts/graph_models.py)）：
   - 新增 `organ_lifecycle_changes: list[str] = field(default_factory=list)`，记录本晚晋升、休眠、淘汰、合并的动态专员清单。
 
 ### 4.3 新增存储端口：`human_agent/ports/dynamic_organ_store.py`
@@ -226,7 +226,7 @@ stateDiagram-v2
 ### 5.2 数学公式（复用 `SynapticPlasticity` & `SleepConsolidator` 并做专员级微调）
 
 #### 1. 在线客观结果更新（`OrganPlasticityEngine.apply_organ_outcome`）
-- **客观裁判来源**（复用 [organ_evidence.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/core/plasticity/organ_evidence.py) 思路）：
+- **客观裁判来源**（复用 [organ_evidence.py](../human_agent/core/plasticity/organ_evidence.py) 思路）：
   - 写任务（`ENGINEERING_SANDBOX` / `CLI_DELEGATE`）：`exit_code == 0` 且 `verification_passed is not False` 且 `merge_approved is not False` → `success = True`；用户拒绝合并或测试失败 → `success = False`。
   - 只读任务（`RESEARCH_READONLY` / `WORKSPACE_INSPECT`）：`result.success == True` 且 `needs_input == False` 且无用户后续显式纠正 → `success = True`；若执行报错或用户明确打回 → `success = False`。
 - **LTP 增强（`success == True`）**：
@@ -241,13 +241,13 @@ stateDiagram-v2
   - **内置与锁定保护**：`origin == BUILTIN` 或 `pinned == True` 的专员权重下限钳位在 `0.25`，**绝不自动进入 `DORMANT` 或 `RETIRED`**。
 
 #### 2. 冷启动探索补偿（防马太效应）
-新创建的 `TRIAL` 专员权重为 `0.62`，在 [spreader.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/core/activation/spreader.py) 扩散激活中可能竞争不过权重 `0.95` 的老牌通用专员。在计算候选专员激活能量时，对 `TRIAL` 专员附加有衰减上限的探索项（类 UCB）：
+新创建的 `TRIAL` 专员权重为 `0.62`，在 [spreader.py](../human_agent/core/activation/spreader.py) 扩散激活中可能竞争不过权重 `0.95` 的老牌通用专员。在计算候选专员激活能量时，对 `TRIAL` 专员附加有衰减上限的探索项（类 UCB）：
 $$E_{\text{eff}}(o) = \min\left(1.25,\ E_{\text{graph}}(o) + \mathbb{I}[o.\text{status} = \text{TRIAL}] \cdot \frac{0.15}{1 + o.\text{total\_runs}}\right)$$
 - 仅在该专员已被树突命中（$E_{\text{graph}}(o) \ge 0.35$）时生效，绝不会在无关话题乱冒头；
 - 跑过 2–3 次后补偿项自然衰减至 `< 0.04`，完全交由真实战绩权重决定胜负。
 
 #### 3. 夜间睡眠整理（扩展 `SleepConsolidator`）
-在 [worker.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/adapters/sleep/consolidator/worker.py) 的 `_run_structural_hygiene` 中追加三步确定性整理（按 `last_decay_night` 保证同夜重启幂等）：
+在 [worker.py](../human_agent/adapters/sleep/consolidator/worker.py) 的 `_run_structural_hygiene` 中追加三步确定性整理（按 `last_decay_night` 保证同夜重启幂等）：
 
 1. **分级时间衰减**：
    - **`TRIAL` 且 `success_streak == 0`**（跳过当晚新建）：
@@ -295,7 +295,7 @@ $$E_{\text{eff}}(o) = \min\left(1.25,\ E_{\text{graph}}(o) + \mathbb{I}[o.\text{
 
 ## 7. 大脑统一验收、总结交付与多轮追派闭环
 
-> 解决现有 [brain_loop.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/core/supervisor/brain_loop.py) 中 `_on_organ_result` 直接把 `result.one_line_summary` 作为助手回复发出、跳过大脑总结与二次纠偏的问题。
+> 解决现有 [brain_loop.py](../human_agent/core/supervisor/brain_loop.py) 中 `_on_organ_result` 直接把 `result.one_line_summary` 作为助手回复发出、跳过大脑总结与二次纠偏的问题。
 
 ### 7.1 完整交互时序
 
@@ -354,7 +354,7 @@ sequenceDiagram
 ## 8. 执行适配、热注册与存储落地
 
 ### 7.1 `DynamicOrganAdapter`（`human_agent/organs/dynamic/`）
-实现现有 `OrganPlugin` 协议（[organ_plugin.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/ports/organ_plugin.py)），核心特点：
+实现现有 `OrganPlugin` 协议（[organ_plugin.py](../human_agent/ports/organ_plugin.py)），核心特点：
 - **每次 `execute(ticket)` 实时读取 `SKILL.md`**，因此用户编辑手册后无需重启立即生效。
 - **按 `capability_profile` 路由到已有躯体**：
   - `RESEARCH_READONLY` / `WORKSPACE_INSPECT` → 复用 `LangGraphSubAgentRuntime`（`toolset_kind="research"` 或只读工具白名单，`read_only=True`）；
@@ -404,7 +404,7 @@ CREATE INDEX IF NOT EXISTS idx_dynamic_organs_topic ON dynamic_organs(topic_key)
 
 ## 9. Dashboard API 与前端交互
 
-在 [server.py](file:///Users/machaojin/AIProject/human%20agent/human_agent/dashboard/api/server.py) 扩展如下 REST 接口（沿用现有鉴权与错误格式）：
+在 [server.py](../human_agent/dashboard/api/server.py) 扩展如下 REST 接口（沿用现有鉴权与错误格式）：
 
 | 接口 | 方法 | 用途 |
 | :--- | :--- | :--- |

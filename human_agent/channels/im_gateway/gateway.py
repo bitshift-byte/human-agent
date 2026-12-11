@@ -8,6 +8,7 @@ import hashlib
 import hmac
 import json
 import logging
+import re
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -21,6 +22,8 @@ from human_agent.contracts import (
     EventKind,
     IMChannelConfig,
     NeuralEvent,
+    ObservationEvent,
+    ObservationSourceKind,
     SignalLamp,
 )
 from human_agent.core.bus import NerveBus
@@ -49,11 +52,13 @@ class IMChannelGateway:
         bus: NerveBus,
         conversations: ConversationStore | None = None,
         http_transport: httpx.AsyncBaseTransport | None = None,
+        observe_ambient: Callable[[], bool] | None = None,
     ) -> None:
         self._store = store
         self._bus = bus
         self._conversations = conversations
         self._http_transport = http_transport
+        self._observe_ambient = observe_ambient
         self._seen_messages: deque[str] = deque(maxlen=512)
         self._session_targets: dict[str, tuple[str, str]] = {}
         self._broadcast_sessions: set[str] = set()
@@ -100,6 +105,8 @@ class IMChannelGateway:
 
     def _on_bus_event(self, event: NeuralEvent) -> None:
         payload = event.payload
+        if payload.get("proactive_observation_id"):
+            return
         if event.kind == EventKind.USER_MESSAGE:
             if payload.get("deliver_to_im") and payload.get("session_id"):
                 self._broadcast_sessions.add(str(payload["session_id"]))
@@ -175,6 +182,32 @@ class IMChannelGateway:
         text = str(msg.get("text") or "").strip()
         return sender_id, chat_id, message_id, text
 
+    @staticmethod
+    def _ambient(channel: IMChannelConfig, payload: dict[str, Any], text: str) -> bool:
+        identity = channel.bot_mention_id.casefold()
+        if not identity:
+            return False
+        if channel.kind == "feishu":
+            event = payload.get("event") or {}
+            message = event.get("message") or {}
+            if message.get("chat_type") not in {"group", "topic_group"}:
+                return False
+            for mention in message.get("mentions") or []:
+                ids = mention.get("id") if isinstance(mention, dict) else None
+                if isinstance(ids, dict) and any(str(value).casefold() == identity for value in ids.values()):
+                    return False
+            return True
+        message = payload.get("message") or payload.get("edited_message") or {}
+        if (message.get("chat") or {}).get("type") not in {"group", "supergroup", "channel"}:
+            return False
+        if re.search(r"(?<!\w)@" + re.escape(identity) + r"(?!\w)", text, re.I):
+            return False
+        reply = message.get("reply_to_message") or {}
+        sender = reply.get("from") or {}
+        return not (sender.get("is_bot") and identity in {
+            str(sender.get("username", "")).casefold(), str(sender.get("id", "")),
+        })
+
     async def handle_webhook(
         self,
         channel_id: str,
@@ -213,10 +246,26 @@ class IMChannelGateway:
         if dedup_key:
             if dedup_key in self._seen_messages:
                 return 200, {"ok": True, "duplicate": True}
-            self._seen_messages.append(dedup_key)
 
         target_chat = chat_id or sender_id or channel.default_chat_id
         session_digest = hashlib.sha256(f"{channel.channel_id}:{target_chat}".encode("utf-8")).hexdigest()[:12]
+        if self._ambient(channel, payload, text):
+            observation = ObservationEvent.create(
+                ObservationSourceKind.IM_AMBIENT, f"im:{channel.channel_id}:{session_digest}", "群聊动态", text,
+                severity_hint=0.35,
+            )
+            try:
+                if self._observe_ambient is None or self._observe_ambient():
+                    await self._bus.publish(NeuralEvent(
+                        EventKind.OBSERVATION_RECEIVED, SignalLamp.GREEN, "im_gateway", {"observation": observation},
+                    ))
+            except asyncio.QueueFull:
+                return 503, {"error": "观察队列繁忙，请稍后重试。"}
+            if dedup_key:
+                self._seen_messages.append(dedup_key)
+            return 200, {"ok": True, "ambient": True}
+        if dedup_key:
+            self._seen_messages.append(dedup_key)
         session_id = f"im_{channel.kind}_{session_digest}"
         request_id = f"im_{uuid4().hex[:10]}"
         self._session_targets[session_id] = (channel.channel_id, target_chat)
@@ -240,10 +289,37 @@ class IMChannelGateway:
         ))
         return 200, {"ok": True, "session_id": session_id, "message_id": message_id or request_id}
 
+    def approval_destination(self, channel_id: str) -> tuple[str, str] | None:
+        channel = self._store.get_channel(channel_id)
+        return self._approval_destination(channel)
+
+    @staticmethod
+    def _approval_destination(channel: IMChannelConfig | None) -> tuple[str, str] | None:
+        if channel is None or not channel.enabled:
+            return None
+        target = channel.webhook_url if channel.kind == "feishu" else channel.default_chat_id
+        if not target:
+            return None
+        revision = hashlib.sha256(
+            f"{channel.kind}\0{target}\0{channel.bot_token}\0{channel.signing_secret}\0{channel.updated_at}".encode(),
+        ).hexdigest()
+        label = f"{channel.display_name} ({channel.channel_id})"
+        return label, revision
+
+    async def send_approved(self, channel_id: str, revision: str, text: str) -> bool:
+        channel = self._store.get_channel(channel_id)
+        target = self._approval_destination(channel)
+        if channel is None or target is None or not hmac.compare_digest(target[1], revision):
+            return False
+        return await self._send_message(channel, text)
+
     async def send_message(self, channel_id: str, text: str, *, chat_id: str | None = None) -> bool:
         channel = self._store.get_channel(channel_id)
         if channel is None or not channel.enabled:
             return False
+        return await self._send_message(channel, text, chat_id=chat_id)
+
+    async def _send_message(self, channel: IMChannelConfig, text: str, *, chat_id: str | None = None) -> bool:
         body_text = text.strip()[:_MAX_OUTBOUND_CHARS]
         if not body_text:
             return False

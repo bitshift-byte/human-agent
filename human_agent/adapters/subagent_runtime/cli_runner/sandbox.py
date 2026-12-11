@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import sys
+from collections.abc import Collection
 from pathlib import Path
 
 from .driver import CliInvocation, CliSettings
@@ -15,6 +16,44 @@ _SYSTEM_READ = (
     "/Library/Apple", "/Library/Developer/CommandLineTools", "/Library/Frameworks/Python.framework",
     "/private/etc/ssl", "/private/var/db/timezone", "/usr/share", "/opt/homebrew/Cellar", "/opt/homebrew/lib",
 )
+_CHECKOUT_PRIVATE = (Path(".human-agent"), Path("data/brain.db"), Path("data/memory.db"))
+_ENGINE_CONFIG = ("claude/settings.json", "claude/ha_tool_guard.py", "opencode-config/opencode/opencode.jsonc")
+
+
+def normalize_scope_paths(paths: Collection[str]) -> tuple[str, ...]:
+    normalized: list[str] = []
+    for scope in paths:
+        if not isinstance(scope, str):
+            raise ValueError("CLI 可写范围须为工作区相对路径。")
+        scope = scope.removesuffix("/**")
+        path = Path(scope)
+        if (not scope or path.is_absolute() or ".." in path.parts
+                or any(c in "\\:*?[]" or ord(c) < 32 for c in scope)):
+            raise ValueError("CLI 可写范围须为工作区相对路径或目录的 /** 子树。")
+        normalized.append(path.as_posix())
+    return tuple(dict.fromkeys(normalized))
+
+
+def checkout_protected_paths(workspace: Path, checkout: Path, configured: Collection[Path]) -> tuple[Path, ...]:
+    relative = list(_CHECKOUT_PRIVATE)
+    for path in configured:
+        source = Path(os.path.abspath(workspace / path))
+        relative.extend(candidate.relative_to(workspace) for candidate in (source, source.resolve())
+                        if candidate.is_relative_to(workspace) and candidate != workspace)
+    return tuple(dict.fromkeys(checkout / path for path in relative))
+
+
+def _path_filters(paths: Collection[Path], operator: str) -> str:
+    return " ".join(f"({operator} {json.dumps(str(path), ensure_ascii=False)})" for path in paths)
+
+
+def _writable_roots(run: CliInvocation) -> tuple[Path, ...]:
+    if run.read_only:
+        return (run.state_dir,)
+    roots = tuple(run.cwd / path for path in normalize_scope_paths(run.scope_paths)) or (run.cwd,)
+    if any(root.resolve() != root for root in roots):
+        raise ValueError("CLI 可写范围不能包含符号链接。")
+    return run.state_dir, *roots
 
 
 class NativeCliSandbox:
@@ -30,28 +69,26 @@ class NativeCliSandbox:
             raise ValueError("CLI 临时目录包含无效的符号链接。")
         tmp.mkdir(exist_ok=True)
         runtime = Path(sys.executable).resolve()
-        readable = [
-            *(f"(subpath {json.dumps(p)})" for p in _SYSTEM_READ),
-            *(f"(subpath {json.dumps(str(path), ensure_ascii=False)})" for path in (
-                run.cwd, state, runtime.parent,
-            )),
-            *(f"(literal {json.dumps(str(path), ensure_ascii=False)})" for path in (
-                Path(command[0]).resolve(), Path("/dev/null"), Path("/dev/urandom"), Path("/dev/random"),
-                Path("/"), Path("/System/Volumes/Data"),
-                Path("/private/etc/hosts"), Path("/private/etc/localtime"),
-                *((run.board_path,) if run.board_path else ()),
-                *((run.notes_path,) if run.notes_path else ()),
-            )),
-        ]
-        writable = [state] if run.read_only else [state, run.cwd]
-        allowed = " ".join(f"(subpath {json.dumps(str(path), ensure_ascii=False)})" for path in writable)
+        readable = _path_filters((*map(Path, _SYSTEM_READ), run.cwd, state, runtime.parent), "subpath")
+        readable += " " + _path_filters((
+            Path(command[0]).resolve(), Path("/dev/null"), Path("/dev/urandom"), Path("/dev/random"),
+            Path("/"), Path("/System/Volumes/Data"), Path("/private/etc/hosts"), Path("/private/etc/localtime"),
+        ), "literal")
+        writable = _path_filters(_writable_roots(run), "subpath")
+        configs = _path_filters(tuple(state / file for file in _ENGINE_CONFIG), "literal")
+        protected = set(run.protected_paths) | {run.cwd / path for path in _CHECKOUT_PRIVATE}
+        protected = {
+            candidate for path in protected for candidate in (path, path.resolve())
+            if candidate != run.cwd and candidate.is_relative_to(run.cwd)
+        }
+        protected_filters = _path_filters(tuple(sorted(
+            Path(f"{path}{suffix}") for path in protected for suffix in ("", "-wal", "-shm", "-journal")
+        )), "subpath")
+        handoff = tuple(path for path in (run.board_path, run.notes_path) if path is not None)
+        read_exceptions = _path_filters((run.cwd / ".git", *(state / f for f in _ENGINE_CONFIG), *handoff), "literal")
+        note_write = ""
         if run.notes_path:
-            allowed += f" (literal {json.dumps(str(run.notes_path), ensure_ascii=False)})"
-        git_pointer = json.dumps(str(run.cwd / ".git"), ensure_ascii=False)
-        configs = " ".join(
-            f"(literal {json.dumps(str(state / filename), ensure_ascii=False)})"
-            for filename in ("claude/settings.json", "claude/ha_tool_guard.py", "opencode-config/opencode/opencode.jsonc")
-        )
+            note_write = f"(allow file-write* {_path_filters((run.notes_path,), 'literal')})"
         service = ""
         if run.service_port is not None:
             address = f"localhost:{run.service_port}"
@@ -60,7 +97,7 @@ class NativeCliSandbox:
                 (allow network-outbound (remote ip "{address}"))
             """
         # The private OpenCode server and the configured model gateway are the only TCP endpoints.
-        profile = f"""
+        profile = rf"""
             (version 1)
             (allow default)
             (deny file-read-data)
@@ -68,12 +105,14 @@ class NativeCliSandbox:
             (deny network*)
             (deny appleevent-send)
             (deny signal (target others))
-            (allow file-read-data {' '.join(readable)})
-            (allow file-write* {allowed} (literal "/dev/null"))
+            (allow file-read-data {readable})
+            (allow file-write* {writable} (literal "/dev/null"))
+            (deny file-read-data file-write* (regex #"/[.](git|env[^/]*|ssh|aws|docker|netrc|npmrc|human-agent)(/|$)"))
+            (deny file-read-data file-write* (regex #"/([.](claude|codex|opencode|mcp[.]json)|[.](agents|github)/skills|opencode[.]jsonc?)(/|$)"))
+            (allow file-read-data {read_exceptions})
+            {note_write}
+            (deny file-read-data file-write* {protected_filters})
             (deny file-write* {configs})
-            (deny file-read-data file-write* (regex #"/(\\.git|\\.env[^/]*|\\.ssh|\\.aws|\\.docker|\\.netrc|\\.npmrc)(/|$)"))
-            (deny file-read-data file-write* (regex #"/[.]human-agent/organs(/|$)"))
-            (allow file-read-data (literal {git_pointer}))
             (allow network-outbound (remote ip "localhost:{settings.gateway_port}"))
             {service}
         """

@@ -61,6 +61,7 @@ export function Composer() {
   const runSleepCycle = useNeuralStore((s) => s.runSleepCycle);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
   const setActivePage = useNeuralStore((s) => s.setActivePage);
+  const openSettingsTab = useNeuralStore((s) => s.openSettingsTab);
 
   const llmProvider = useNeuralStore((s) => s.llmProvider);
   const tasksById = useNeuralStore((s) => s.tasksById);
@@ -203,7 +204,7 @@ export function Composer() {
     else if (item.cmd === "/sleep") void runSleepCycle();
     else if (item.cmd === "/dnd") void toggleDnd();
     else if (item.cmd === "/neurons") setActivePage("neurons");
-    else if (item.cmd === "/organs") setActivePage("organs");
+    else if (item.cmd === "/organs") openSettingsTab("agents");
   };
 
   const handleFiles = async (files: FileList | File[]) => {
@@ -273,8 +274,8 @@ export function Composer() {
   };
 
   return (
-    <div className="shrink-0 bg-[var(--bg-app)] px-4 pb-4 pt-2 sm:px-8">
-      <div className="relative mx-auto max-w-2xl space-y-2">
+    <div className="shrink-0 bg-[var(--bg-app)] px-5 pb-5 pt-2 sm:px-8">
+      <div className="relative mx-auto max-w-3xl space-y-2">
         {/* Multi-task parallel live bar */}
         {runningTasks.length > 0 && (
           <div className="flex flex-wrap items-center gap-1.5 px-0.5">
@@ -386,12 +387,12 @@ export function Composer() {
             }
           }}
           className={cn(
-            "overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-2xs transition-colors",
+            "overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-[var(--shadow-dock)] transition-colors duration-150",
             dragging
-              ? "border-[var(--accent-neural)] bg-[var(--accent-neural-soft)]/30"
+              ? "border-[var(--accent-primary)] bg-[var(--accent-neural-soft)]/30"
               : waitingInputTask
-              ? "border-[var(--status-warn)]/55 focus-within:border-[var(--status-warn)]"
-              : "border-[var(--border-subtle)] focus-within:border-[var(--border-strong)]"
+              ? "border-[var(--status-warn)]/60 focus-within:border-[var(--status-warn)]"
+              : "border-[var(--border-subtle)] focus-within:border-[var(--accent-primary)]/60"
           )}
         >
           {waitingInputTask && (
@@ -490,16 +491,16 @@ export function Composer() {
               </button>
 
               <span
-                className="inline-flex items-center gap-1.5 truncate font-mono text-[11px]"
+                className="inline-flex items-center gap-1.5 truncate rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--fg-primary)]"
                 title={modelInfo.detail}
               >
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-neural)]" />
+                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-primary-container)]" />
                 <span className="truncate">{modelInfo.short}</span>
               </span>
 
               {sessionTokens > 0 && (
                 <span
-                  className="hidden font-mono text-[10px] text-[var(--fg-muted)] sm:inline"
+                  className="hidden font-mono text-[11px] tabular-nums text-[var(--fg-muted)] sm:inline"
                   title="本会话累计模型 Token 消耗"
                 >
                   {(sessionTokens / 1000).toFixed(1)}k tok
@@ -507,8 +508,8 @@ export function Composer() {
               )}
             </div>
 
-            <div className="flex items-center gap-2">
-              <span className="hidden text-[11px] sm:inline">
+            <div className="flex items-center gap-2.5">
+              <span className="hidden text-xs text-[var(--fg-muted)] sm:inline">
                 Enter 发送 · @ 引用 · / 命令
               </span>
               {pendingTurn && !input.trim() && attachments.length === 0 ? (
@@ -517,7 +518,7 @@ export function Composer() {
                   onClick={() => void cancelTurn(pendingTurn.requestId!)}
                   aria-label="停止生成"
                   title="停止当前回复生成"
-                  className="flex h-7 w-7 items-center justify-center rounded-lg bg-[var(--status-danger)] text-white transition-all hover:opacity-90 cursor-pointer"
+                  className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--status-danger)] text-white transition-all hover:opacity-90 cursor-pointer"
                 >
                   <Square className="h-3 w-3 fill-current" />
                 </button>
@@ -527,10 +528,10 @@ export function Composer() {
                   disabled={!input.trim() && attachments.length === 0}
                   aria-label="发送消息"
                   className={cn(
-                    "flex h-7 w-7 items-center justify-center rounded-lg transition-all cursor-pointer",
+                    "flex h-8 w-8 items-center justify-center rounded-full transition-all cursor-pointer",
                     input.trim() || attachments.length > 0
-                      ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90"
-                      : "bg-[var(--bg-elevated)] text-[var(--fg-muted)] cursor-not-allowed opacity-50"
+                      ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90 shadow-[var(--shadow-card)]"
+                      : "bg-[var(--bg-elevated)] text-[var(--fg-muted)] cursor-not-allowed opacity-55"
                   )}
                 >
                   <ArrowUp className="h-4 w-4" strokeWidth={2} />

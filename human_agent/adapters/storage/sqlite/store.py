@@ -25,6 +25,7 @@ from human_agent.ports import EmbeddingProvider
 from .conversations import SQLiteConversationStore
 from .dynamic_organs import SQLiteDynamicOrganStore
 from .organ_records import SQLiteOrganRecordStore
+from .proactive import SQLiteProactiveStore
 from .proprioception import SQLiteProprioceptionStore
 
 
@@ -59,6 +60,7 @@ class SQLiteGraphStore:
             raise
 
     def _ensure_migrations(self) -> None:
+        SQLiteDynamicOrganStore.ensure_schema(self._conn)
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(neurons)")}
         synapse_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(synapses)")}
         if "last_decay_night" not in synapse_columns:
@@ -117,6 +119,9 @@ class SQLiteGraphStore:
 
     def open_conversations(self) -> SQLiteConversationStore:
         return SQLiteConversationStore(self._conn, self._lock)
+
+    def open_proactive(self) -> SQLiteProactiveStore:
+        return SQLiteProactiveStore(self._conn, self._lock)
 
     def open_proprioception(self, workspace: Path) -> SQLiteProprioceptionStore:
         return SQLiteProprioceptionStore(self._conn, self._lock, workspace)
@@ -239,6 +244,13 @@ class SQLiteGraphStore:
 
     def search_dendrite_seeds(self, cue_text: str, limit: int = 5) -> dict[str, float]:
         """Retrieve bounded exact, lexical and synonym candidates for vector reranking."""
+        return self._search_dendrite_seeds(cue_text, limit, use_embeddings=True)
+
+    def search_local_dendrite_seeds(self, cue_text: str, limit: int = 5) -> dict[str, float]:
+        """Search the same cue indexes without invoking the configured embedding provider."""
+        return self._search_dendrite_seeds(cue_text, limit, use_embeddings=False)
+
+    def _search_dendrite_seeds(self, cue_text: str, limit: int, *, use_embeddings: bool) -> dict[str, float]:
         if limit <= 0:
             return {}
         candidate_limit = min(max(limit * 2, 8), self._MAX_CANDIDATES_PER_QUERY)
@@ -268,7 +280,7 @@ class SQLiteGraphStore:
         live_ids = {row["neuron_id"] for row in rows}
         vector_rows = [row for row in rows if row["embedding_blob"]]
         combined: dict[str, float] = {}
-        if vector_rows:
+        if vector_rows and use_embeddings:
             query_blob = self._embedder.embed_one(cue_text)
             cos_scores = self._embedder.similarity_scores(
                 query_blob, [row["embedding_blob"] for row in vector_rows],

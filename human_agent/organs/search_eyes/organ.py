@@ -61,6 +61,8 @@ class SearchEyesOrgan:
             **collab,
             **({"force_read_only": True, "workspace_override": ticket.worktree.worktree_path if ticket.worktree else None}
                if ticket.defer_merge_approval or ticket.read_only else {}),
+            **({"allowed_tools": (), "organ_config": ticket.organ_config, "writable": False, "quiet": True}
+               if ticket.proactive else {}),
         )
         return OrganResult(
             task_id=ticket.task_id,

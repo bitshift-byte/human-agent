@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
 import re
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from pathlib import Path
 
@@ -25,7 +26,9 @@ class BuiltinCodeRuntime:
         on_artifacts: Callable[[str, list[str]], None],
         allow_project_writes: bool = True,
         logical_log_prefix: str | None = None,
-        verify: Callable[[WorkspaceFiles, str], tuple[str, CommandArtifact]] = execute_workspace_command,
+        verify: Callable[..., tuple[str, CommandArtifact]] = execute_workspace_command,
+        protected_paths: Collection[Path] = (),
+        skill_roots: Collection[Path] = (),
     ) -> None:
         self._runtime = runtime
         self._worktrees = worktrees
@@ -34,6 +37,9 @@ class BuiltinCodeRuntime:
         self._authorize = authorize
         self._on_artifacts = on_artifacts
         self._verify = verify
+        self._verify_accepts_timeout = "timeout_s" in inspect.signature(verify).parameters
+        self._protected_paths = tuple(protected_paths)
+        self._skill_roots = tuple(skill_roots)
         self._allow_project_writes = allow_project_writes
         self._logical_log_prefix = logical_log_prefix
         self._running: set[str] = set()
@@ -145,6 +151,8 @@ class BuiltinCodeRuntime:
             force_read_only=ticket.read_only or (spec is not None and spec.read_only),
             context_pack=ticket.context_pack, writable=writable, scope_paths=ticket.scope_paths,
             **({"allowed_tools": ticket.restricted_tools} if ticket.restricted_tools is not None else {}),
+            **({"organ_config": ticket.organ_config} if ticket.organ_config is not None else {}),
+            **({"approved_command": ticket.approved_command} if ticket.approved_command is not None else {}),
             **({"board_path": ticket.collab_board_path} if ticket.collab_board_path else {}),
             **({"notes_path": ticket.notes_path} if ticket.notes_path else {}),
         )
@@ -156,7 +164,11 @@ class BuiltinCodeRuntime:
             outcome.one_line_summary = "本专员没有执行验收命令的权限。"
             outcome.verification_passed, outcome.exit_code = False, -1
             return
-        if not await self._authorize(ticket.task_id, ticket.organ_id, command):
+        execution = ticket.organ_config.execution if ticket.organ_config else None
+        approval = (
+            {"rule": "organ_extra_tool_approval"} if execution and "run_workspace_command" in execution.extra_approval_tools else {}
+        )
+        if not await self._authorize(ticket.task_id, ticket.organ_id, command, **approval):
             outcome.one_line_summary = "验收命令未获批准。"
             outcome.approval_denied = True
             outcome.verification_passed, outcome.exit_code = False, -1
@@ -164,7 +176,19 @@ class BuiltinCodeRuntime:
 
         def execute() -> tuple[str, CommandArtifact]:
             with self._worktrees.snapshot_commit(commit) as verified:
-                return self._verify(WorkspaceFiles(verified), command)
+                roots = self._protected_paths
+                if ticket.organ_config and ticket.organ_config.skills.mode != "inherit_all":
+                    roots = (*roots, Path(".agents/skills"), *self._skill_roots)
+                origin = self._workspace.resolve()
+                protected = [
+                    path.relative_to(origin) if path.is_absolute() else path
+                    for path in roots if not path.is_absolute() or path.is_relative_to(origin)
+                ]
+                timeout = (
+                    {"timeout_s": min(15, max(1, int(execution.timeout_sec)))}
+                    if execution and execution.timeout_sec is not None and self._verify_accepts_timeout else {}
+                )
+                return self._verify(WorkspaceFiles(verified, protected), command, **timeout)
 
         output, evidence = await asyncio.to_thread(execute)
         self._logs.mkdir(mode=0o700, parents=True, exist_ok=True)

@@ -111,6 +111,7 @@ def build_workspace_tools(
     command_sandbox: CommandSandboxPort | None = None,
     artifacts_dir: Path | None = None,
     enable_web_search: bool = True,
+    command_timeout_s: int | None = None,
 ) -> list[Any]:
     """Bind tools to a workspace and the current ticket's capability checks."""
     workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots)
@@ -260,8 +261,10 @@ def build_workspace_tools(
                 message = allowed if isinstance(allowed, str) and allowed else "本工单未授权执行此命令。"
                 return command_refusal(command, message)
         if command_sandbox is not None:
-            return command_sandbox.execute(workspace, command)
-        return execute_workspace_command(workspace, command)
+            if command_timeout_s is None:
+                return command_sandbox.execute(workspace, command)
+            return command_sandbox.execute(workspace, command, timeout_s=command_timeout_s)
+        return execute_workspace_command(workspace, command, timeout_s=command_timeout_s)
 
     read_tools = [list_workspace_dir, rg_search, read_file_slice, view_file_outline]
     for workspace_tool in [*read_tools, write_workspace_file, apply_patch, fetch_webpage_text, web_search]:

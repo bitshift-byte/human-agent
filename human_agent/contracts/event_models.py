@@ -36,6 +36,8 @@ class EventKind(str, Enum):
     BOARD_UPDATED = "board_updated"
     SLEEP_REPORT = "sleep_report"
     CRON_TICK = "cron_tick"
+    OBSERVATION_RECEIVED = "observation_received"
+    PROACTIVE_THOUGHT = "proactive_thought"
 
 
 @dataclass(slots=True)
@@ -48,11 +50,15 @@ class NeuralEvent:
     created_at: str = field(default_factory=utc_now_iso)
 
     def to_dict(self) -> dict[str, Any]:
+        payload = self.payload
+        if self.kind == EventKind.OBSERVATION_RECEIVED:
+            observation = self.payload.get("observation")
+            payload = {"observation_id": getattr(observation, "observation_id", "")}
         return {
             "event_id": self.event_id,
             "kind": self.kind.value,
             "lamp": self.lamp.name.lower(),
             "source": self.source,
-            "payload": self.payload,
+            "payload": payload,
             "created_at": self.created_at,
         }

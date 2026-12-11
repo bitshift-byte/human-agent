@@ -1,7 +1,8 @@
 import { useEffect, useState, type FormEvent, type ReactNode } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
-import { ArrowRight, Bell, Check, FolderOpen, Loader2, Sparkles, X } from "lucide-react";
+import { ArrowRight, Bell, Check, FolderOpen, X } from "lucide-react";
 import { Button } from "@/components/ui/primitives";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { invokeDesktop } from "@/lib/desktop";
 import { fetchJson } from "@/store/useNeuralStore";
 
@@ -304,11 +305,11 @@ export function DesktopRuntimeGate({ children }: { children: (openSettings: () =
         <div className="grid w-full max-w-3xl overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-sm sm:grid-cols-[0.77fr_1.23fr]">
           <header className="flex flex-col justify-between gap-6 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-5 sm:border-b-0 sm:border-r sm:p-8">
             <div className="flex items-center gap-2 text-sm font-semibold">
-              <Sparkles aria-hidden className="size-4 text-[var(--accent-neural)]" />
+              <BrandLogo state="idle" size={24} />
               Human Agent
             </div>
             <div className="space-y-3">
-              <h1 className="max-w-[10em] text-2xl font-semibold tracking-tight sm:text-3xl">设置桌面工作台</h1>
+              <h1 className="max-w-[10em] font-serif text-[28px] font-medium tracking-[-0.02em] sm:text-[32px]">设置桌面工作台</h1>
               <p className="max-w-[22em] text-sm leading-relaxed text-[var(--fg-secondary)]">
                 连接常用模型，选择专员可以使用的工作区文件夹。
               </p>
@@ -323,8 +324,8 @@ export function DesktopRuntimeGate({ children }: { children: (openSettings: () =
                 <Button type="button" onClick={() => setAttempt((previous) => previous + 1)}>重新连接</Button>
               </div>
             ) : (
-              <p role="status" className="flex items-center gap-2 py-4 text-sm text-[var(--fg-secondary)]">
-                <Loader2 aria-hidden className="size-4 animate-spin text-[var(--accent-neural)]" />
+              <p role="status" className="flex items-center gap-2.5 py-4 text-sm text-[var(--fg-secondary)]">
+                <BrandLogo state="thinking" size={22} />
                 正在读取桌面设置…
               </p>
             )}

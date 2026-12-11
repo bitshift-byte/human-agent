@@ -115,6 +115,7 @@ class IMChannelConfig:
     allowed_sender_ids: list[str] = field(default_factory=list)
     created_at: str = ""
     updated_at: str = ""
+    bot_mention_id: str = ""
 
     def to_dict(self, *, mask_secrets: bool = False) -> dict[str, Any]:
         payload = asdict(self)
@@ -148,6 +149,7 @@ class IMChannelConfig:
             allowed_sender_ids=list(dict.fromkeys(senders)),
             created_at=str(raw.get("created_at") or ""),
             updated_at=str(raw.get("updated_at") or ""),
+            bot_mention_id=str(raw.get("bot_mention_id") or "").strip().lstrip("@")[:120],
         )
 
 

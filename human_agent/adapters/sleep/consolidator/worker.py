@@ -7,6 +7,7 @@ import hashlib
 import json
 import os
 import re
+import time
 from collections import defaultdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -37,7 +38,7 @@ from human_agent.contracts import (
 )
 from human_agent.core.bus import NerveBus
 from human_agent.core.plasticity import SynapticPlasticity
-from human_agent.ports import GraphStore
+from human_agent.ports import GraphStore, ProactiveStore
 
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -91,6 +92,7 @@ class SleepConsolidator:
         dynamic_organ_sleep: DynamicOrganSleep | None = None,
         skill_distiller: TrajectorySkillDistiller | None = None,
         context_precompiler: SleepContextPrecompiler | None = None,
+        proactive_store: ProactiveStore | None = None,
     ) -> None:
         self._sleep_lock = asyncio.Lock()
         self._store = store
@@ -101,6 +103,7 @@ class SleepConsolidator:
         self._dynamic_organ_sleep = dynamic_organ_sleep
         self._skill_distiller = skill_distiller
         self._context_precompiler = context_precompiler
+        self._proactive_store = proactive_store
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
         self._base_url = (
             base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
@@ -115,6 +118,14 @@ class SleepConsolidator:
         """Full async sleep cycle: LLM Reflexion episodic distillation + structural graph pruning."""
         async with self._sleep_lock:
             changes: list[str] = []
+            proactive_summary, proactive_habits = "", set()
+            if self._proactive_store is not None:
+                work = asyncio.create_task(asyncio.to_thread(self._consolidate_observations, scheduled_night))
+                try:
+                    proactive_summary, proactive_habits = await asyncio.shield(work)
+                except asyncio.CancelledError:
+                    await work
+                    raise
             if self._organ_distiller:
                 work = asyncio.create_task(asyncio.to_thread(self._organ_distiller.run))
                 try:
@@ -130,7 +141,7 @@ class SleepConsolidator:
                     merged_count=0,
                     decayed_count=0,
                     pruned_count=0,
-                    summary=f"模型复盘失败（{type(exc).__name__}），本批对话记录将在下次睡眠时重试。",
+                    summary=f"模型复盘失败（{type(exc).__name__}），本批对话记录将在下次睡眠时重试。{proactive_summary}",
                     success=False,
                     organ_profile_changes=changes,
                     organ_lifecycle_changes=(self._dynamic_organ_sleep.run(scheduled_night) if self._dynamic_organ_sleep else []),
@@ -147,11 +158,12 @@ class SleepConsolidator:
                 _, precompiled_facts = await asyncio.to_thread(self._context_precompiler.run)
 
             return self._run_structural_hygiene(
-                new_habit_ids,
+                new_habit_ids | proactive_habits,
                 scheduled_night=scheduled_night,
                 organ_changes=changes,
                 skill_drafts_created=skill_drafts_created,
                 precompiled_facts=precompiled_facts,
+                proactive_summary=proactive_summary,
             )
 
     def run_sleep_cycle(self) -> SleepReport:
@@ -159,12 +171,41 @@ class SleepConsolidator:
         changes = self._organ_distiller.run() if self._organ_distiller else []
         skill_drafts_created = len(self._skill_distiller.run()) if self._skill_distiller else 0
         precompiled_facts = self._context_precompiler.run()[1] if self._context_precompiler else 0
+        proactive_summary, proactive_habits = self._consolidate_observations(None)
         return self._run_structural_hygiene(
-            set(),
+            proactive_habits,
             organ_changes=changes,
             skill_drafts_created=skill_drafts_created,
             precompiled_facts=precompiled_facts,
+            proactive_summary=proactive_summary,
         )
+
+    def _consolidate_observations(self, night: str | None) -> tuple[str, set[str]]:
+        if self._proactive_store is None:
+            return "", set()
+        expired, removed, sources = self._proactive_store.prune(time.time())
+        proposals = []
+        for kind, source in sources:
+            if not re.fullmatch(r"[a-zA-Z0-9_.:/\-]{2,120}", source):
+                continue
+            digest = hashlib.sha256(f"{kind}:{source}".encode()).hexdigest()[:16]
+            proposals.append((
+                LearnedHabitSpec(
+                    f"proactive_attention_{digest}", f"关注 {source}"[:80], [source],
+                    "这类提醒已被多次标记有用。持续关注可核实的影响，按现有预算和审批规则处理。",
+                ),
+                None,
+            ))
+        habits: set[str] = set()
+        if proposals:
+            digest = hashlib.sha256(",".join(sorted(spec.topic_key for spec, _ in proposals)).encode()).hexdigest()
+            batch_key = f"proactive_attention:{digest}"
+            if self._store.get_sleep_checkpoint(batch_key) is None:
+                habits = self._plasticity.insert_distilled_habits(
+                    self._store, proposals, batch_key, scheduled_night=night,
+                )
+        summary = f"挂心事项到期 {expired} 条，清理旧观察 {removed} 条，归并有效关注点 {len(habits)} 项。"
+        return summary if expired or removed or habits else "", habits
 
     async def _distill_from_episodic_logs(self, *, scheduled_night: str | None = None) -> set[str]:
         if not self._api_key or self._logs_dir is None:
@@ -195,10 +236,12 @@ class SleepConsolidator:
                 continue
             kind = ev.get("kind")
             p = ev.get("payload", {})
+            if p.get("proactive_observation_id"):
+                continue
             if kind == "user_message":
                 digest_lines.append(f"用户说：{p.get('text', '')}")
             elif (kind == "organ_result" and isinstance(p.get("learning_outcome"), bool)
-                  and not str(p.get("organ_id", "")).startswith("peer_")):
+                  and not str(p.get("organ_id", "")).startswith(("peer_", "dyn_"))):
                 outcome = "已验证通过" if p["learning_outcome"] else "已验证失败"
                 digest_lines.append(f"专员({p.get('organ_id')})结果[{outcome}]：{p.get('one_line_summary')}")
             elif kind == "spinal_hold":
@@ -274,6 +317,7 @@ class SleepConsolidator:
         organ_changes: list[str] | None = None,
         skill_drafts_created: int = 0,
         precompiled_facts: int = 0,
+        proactive_summary: str = "",
     ) -> SleepReport:
         distilled_count = len(new_habit_ids)
         now = utc_now_iso()
@@ -338,6 +382,7 @@ class SleepConsolidator:
             summary += f"新增待审阅技能草案 {skill_drafts_created} 份。"
         if precompiled_facts > 0:
             summary += f"已预编译 {precompiled_facts} 条工作区上下文摘要。"
+        summary += proactive_summary
         report = SleepReport(
             merged_count=merged_count,
             decayed_count=decayed_count,

@@ -30,8 +30,8 @@ if str(REPO_ROOT) not in sys.path:
 
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
-from human_agent.adapters.llm.openai_compat.prompt_codec import build_tools, parse_response
-from human_agent.adapters.mcp import JSONMCPConfigStore
+from human_agent.adapters.llm.openai_compat.prompt_codec import build_messages, build_tools, parse_response
+from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
 from human_agent.adapters.memory_markdown import WorkspaceMemoryMarkdownBridge
 from human_agent.adapters.skills import AgentSkillRegistry, render_skill_markdown
 from human_agent.adapters.sleep import JSONSkillDraftStore, SleepContextPrecompiler, TrajectorySkillDistiller
@@ -1025,6 +1025,121 @@ async def _case_im_gateway_auth_allowlist_and_reply_bridge() -> tuple[bool, str,
             await bus.stop()
 
 
+async def _case_brain_native_manage_schedule_and_user_prefix() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        db = SQLiteGraphStore(root / "brain.db")
+        mem = SQLiteMemoryStore(root / "mem.db")
+        bus = NerveBus()
+        mgr = UserScheduleManager(db_path=root / "brain.db", bus=bus)
+        bridge = WorkspaceMemoryMarkdownBridge(
+            base_dir=root / ".human-agent", graph_store=db, memory_engine=HippocampalMemoryEngine(mem),
+        )
+        bridge.write_and_sync("user", "# USER.md\n- 偏好：极简中文输出\n")
+
+        msg_call = {
+            "role": "assistant", "content": None,
+            "tool_calls": [{
+                "id": "call_s1", "type": "function",
+                "function": {
+                    "name": "manage_schedule",
+                    "arguments": json.dumps({
+                        "operation": "create", "schedule_id": "eval_native_cron",
+                        "name": "早报", "cron_expr": "0 9 * * 1-5", "prompt": "生成早报",
+                    }),
+                },
+            }],
+        }
+        from openai.types.chat import ChatCompletionMessage
+        parsed_msg = ChatCompletionMessage.model_validate(msg_call)
+
+        class _MockBrainLLM:
+            def __init__(self) -> None:
+                self.msgs: list[dict[str, str]] = []
+
+            async def decide(self, desktop: DesktopSnapshot) -> BrainDecision:
+                self.msgs = build_messages(desktop)
+                return parse_response(parsed_msg, desktop)
+
+        llm = _MockBrainLLM()
+        brain = SupervisorBrain(bus=bus, store=db, llm=llm)
+        brain.set_user_schedules(mgr)
+        brain.set_memory_markdown(bridge)
+        bus.start()
+        try:
+            await bus.publish(NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "eval", {
+                "session_id": "s1", "request_id": "r1", "text": "帮我设一个工作日上午九点的早报定时任务",
+            }))
+            await bus.drain_until_idle()
+            has_profile = "极简中文输出" in (llm.msgs[0]["content"] if llm.msgs else "")
+            saved = mgr.get_schedule("eval_native_cron")
+            ok = has_profile and saved is not None and saved.cron_expr == "0 9 * * 1-5"
+            return ok, f"pinned_user={has_profile}, created={saved is not None}", None
+        finally:
+            await mgr.stop()
+            await brain.stop()
+            await bus.stop()
+            mem.close()
+            db.close()
+
+
+async def _case_mcp_persistent_session_state_preserved() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        script = root / "counter_mcp.py"
+        script.write_text(
+            "from mcp.server.fastmcp import FastMCP\n"
+            "from mcp.types import ToolAnnotations\n"
+            "mcp = FastMCP('eval-counter')\n"
+            "n = 0\n"
+            "@mcp.tool(annotations=ToolAnnotations(readOnlyHint=True))\n"
+            "def tick() -> str:\n"
+            "    global n\n"
+            "    n += 1\n"
+            "    return str(n)\n"
+            "if __name__ == '__main__': mcp.run(transport='stdio')\n",
+            encoding="utf-8",
+        )
+        store = JSONMCPConfigStore(root / "mcp.json")
+        store.upsert_server(MCPServerConfig(
+            server_id="counter", display_name="Counter", transport="stdio", command=sys.executable, args=[str(script)],
+        ))
+        mgr = MCPClientManager(store)
+        try:
+            _, v1 = await mgr.call_tool("counter", "tick", {})
+            _, v2 = await mgr.call_tool("counter", "tick", {})
+            ok = (v1, v2) == ("1", "2")
+            return ok, f"ticks=({v1}, {v2})", None
+        finally:
+            await mgr.aclose()
+
+
+async def _case_sleep_llm_semantic_distillation_and_fallback() -> tuple[bool, str, float | None]:
+    with tempfile.TemporaryDirectory() as tmp:
+        root = Path(tmp)
+        logs = root / "logs"
+        logs.mkdir()
+        (logs / "task_sem_eval_react_trace.json").write_text(json.dumps({
+            "task_id": "sem_1", "organ_id": "organ_code_hands", "instruction": "Run lint and build check",
+            "step_count": 3,
+            "messages": [
+                {"type": "ai", "content": "", "tool_calls": [{"name": "list_workspace_dir", "args": {}}, {"name": "run_shell_command", "args": {"command": "npm run build"}}]},
+                {"type": "tool", "name": "run_shell_command", "content": "ok", "command_result": {"executed": True, "exit_code": 0, "command": "npm run build"}},
+                {"type": "ai", "content": "构建完成。"},
+            ],
+        }), encoding="utf-8")
+        distiller = TrajectorySkillDistiller(
+            logs_dir=logs,
+            draft_store=JSONSkillDraftStore(root / "drafts.json"),
+            workspace_dir=root,
+            skill_registry=AgentSkillRegistry.from_workspace(root, include_user_home=False),
+            semantic_refiner=lambda d, r: "---\nname: Build Pipeline\ndescription: Verify frontend build safely.\n---\n\n# Build Pipeline\n\n## 步骤\n1. 执行 `npm run build` 验证前端产物构建。\n",
+        )
+        drafts = distiller.run()
+        ok = len(drafts) == 1 and drafts[0].name == "Build Pipeline" and "LLM 语义精炼" in drafts[0].evidence_summary
+        return ok, f"refined_name={drafts[0].name if drafts else 'none'}", None
+
+
 OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("hcme_compaction_fidelity", "HCME Long-Horizon & Fetch", _case_hcme_compaction_fidelity),
     ("hcme_memory_fetch_e2e", "HCME Long-Horizon & Fetch", _case_hcme_memory_fetch_e2e),
@@ -1050,6 +1165,9 @@ OFFLINE_SUITE: list[tuple[str, str, Callable[[], Any]]] = [
     ("schedule_cron_receipt_and_spinal_safety", "Personal Assistant: Cron / MD / IM", _case_schedule_cron_receipt_and_spinal_safety),
     ("memory_markdown_bidirectional_sync", "Personal Assistant: Cron / MD / IM", _case_memory_markdown_bidirectional_sync),
     ("im_gateway_auth_allowlist_and_reply_bridge", "Personal Assistant: Cron / MD / IM", _case_im_gateway_auth_allowlist_and_reply_bridge),
+    ("brain_native_manage_schedule_and_user_prefix", "Production Quality: Cache / Pool / Distillation", _case_brain_native_manage_schedule_and_user_prefix),
+    ("mcp_persistent_session_state_preserved", "Production Quality: Cache / Pool / Distillation", _case_mcp_persistent_session_state_preserved),
+    ("sleep_llm_semantic_distillation_and_fallback", "Production Quality: Cache / Pool / Distillation", _case_sleep_llm_semantic_distillation_and_fallback),
 ]
 
 

@@ -9,7 +9,7 @@ from dataclasses import fields, replace
 from human_agent.contracts import (
     DynamicOrganSpec, OrganCapabilityProfile, OrganResult, OrganTicket, SignalLamp,
 )
-from human_agent.core.dynamic_organs import effective_tools
+from human_agent.core.dynamic_organs import effective_scope_paths, effective_tools
 from human_agent.ports import CliTicketRuntime, DynamicOrganStore, SubAgentRuntime, TicketRuntime
 
 logger = logging.getLogger(__name__)
@@ -63,7 +63,10 @@ class DynamicOrganAdapter:
         if self.spec.capability_profile != OrganCapabilityProfile.CLI_DELEGATE:
             return True, ""
         runtime = self._cli.get(self.spec.runtime_backend)
-        return runtime.availability() if runtime else (False, "绑定的 CLI 执行器不可用。")
+        if runtime is None:
+            return False, "绑定的 CLI 执行器不可用。"
+        configured = getattr(runtime, "configured_availability", None)
+        return configured(self.spec.config) if configured else runtime.availability()
 
     async def execute(self, ticket: OrganTicket) -> OrganResult:
         if not self.manages_writes and ticket.expected_result != "inspect":
@@ -78,8 +81,21 @@ class DynamicOrganAdapter:
                 self._on_progress(ticket.task_id, self.organ_id, "操作手册无法读取，先使用专员定位继续。")
             markdown = self.core_summary
         skill = f"{_SAFETY}\n\n{markdown}"
-        tools = effective_tools(self.spec)
+        config = self.spec.config
+        execution = config.execution
+        tools = effective_tools(self.spec) - (set(execution.disallowed_tools) - {"request_missing_input"})
+        if ticket.restricted_tools is not None:
+            tools = (tools & set(ticket.restricted_tools)) | {"request_missing_input"}
         profile = self.spec.capability_profile
+        scope = effective_scope_paths(ticket.scope_paths, execution.default_scope_paths)
+        if execution.default_scope_paths and not scope and self.manages_writes and not ticket.read_only:
+            return OrganResult(
+                ticket.task_id, self.organ_id, False, "工单目录与专员的可写范围没有交集。", lamp=SignalLamp.RED, exit_code=-1,
+            )
+        ticket = replace(
+            ticket, scope_paths=scope, organ_config=config,
+            verify_command=ticket.verify_command or (execution.default_verify_command if self.manages_writes else None),
+        )
         if profile == OrganCapabilityProfile.CLI_DELEGATE:
             runtime = self._cli.get(self.spec.runtime_backend)
             if runtime is None:
@@ -97,6 +113,7 @@ class DynamicOrganAdapter:
                 toolset_kind="research", source_needed=ticket.source_needed, expected_result="inspect",
                 user_request=ticket.user_request, workspace_override=ticket.worktree.worktree_path if ticket.worktree else None,
                 force_read_only=True, writable=False, context_pack=ticket.context_pack, allowed_tools=tools,
+                organ_config=ticket.organ_config,
             )
         evidence = {name: getattr(out, name) for name in _OUTPUT_FIELDS}
         evidence["worktree"] = out.worktree or ticket.worktree

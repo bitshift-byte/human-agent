@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+from collections.abc import Callable
 from dataclasses import replace
 
 from human_agent.adapters.storage.sqlite import SQLiteOrganRecordStore
@@ -13,13 +14,16 @@ from human_agent.contracts import (
 
 
 class OrganProfileDistiller:
-    def __init__(self, records: SQLiteOrganRecordStore) -> None:
+    def __init__(self, records: SQLiteOrganRecordStore, *, distill_private: Callable[[], list[str]] | None = None) -> None:
         self.records = records
+        self._distill_private = distill_private
 
     def run(self) -> list[str]:
         changes = []
         while self.records.list_unprocessed_records(1):
             changes.extend(self.records.apply_pending(self._evolve))
+        if self._distill_private is not None:
+            changes.extend(self._distill_private())
         return changes
 
     def _evolve(self, store: SQLiteOrganRecordStore, batch: list[OrganExecutionRecord]) -> list[str]:

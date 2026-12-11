@@ -11,13 +11,13 @@ import {
   FileText,
   Image as ImageIcon,
   ListTree,
-  Loader2,
   Maximize2,
   Minimize2,
   Type,
   X,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
+import { BrandLogo } from "@/components/ui/BrandLogo";
 import { fetchApi, invokeDesktop, isDesktopRuntime } from "@/lib/desktop";
 import { DiffViewer } from "@/components/chat/DiffViewer";
 import {
@@ -250,7 +250,7 @@ function TextPreviewModalContent({
   item,
   onLoadedText,
   markdownMode = "rendered",
-  markdownFont = "sans",
+  markdownFont = "serif",
   markdownHeadings = [],
   showToc = true,
 }: {
@@ -300,8 +300,8 @@ function TextPreviewModalContent({
 
   if (content === null) {
     return (
-      <div className="flex items-center justify-center gap-2 p-4 py-12 text-xs text-[var(--fg-muted)]">
-        <Loader2 className="h-4 w-4 animate-spin text-[var(--accent-neural)]" />
+      <div className="flex items-center justify-center gap-2.5 p-4 py-12 text-xs text-[var(--fg-muted)]">
+        <BrandLogo state="thinking" size={22} />
         <span>正在读取文件内容...</span>
       </div>
     );
@@ -360,9 +360,9 @@ export function ArtifactGallery({
   const [mdMode, setMdMode] = useState<"rendered" | "source">("rendered");
   const [mdFont, setMdFont] = useState<"sans" | "serif">(() => {
     try {
-      return window.localStorage.getItem("human-agent:md-font") === "serif" ? "serif" : "sans";
+      return window.localStorage.getItem("human-agent:md-font") === "sans" ? "sans" : "serif";
     } catch {
-      return "sans";
+      return "serif";
     }
   });
   const [mdFullscreen, setMdFullscreen] = useState(false);

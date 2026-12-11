@@ -31,6 +31,7 @@ from .decision_models import (
     RecalledContextItem,
     RecallRequest,
     SafetyVerdict,
+    ScheduleActionRequest,
     SessionSummary,
     SubAgentRunOutput,
     TopicRelation,
@@ -38,10 +39,16 @@ from .decision_models import (
     TopicSummary,
 )
 from .dynamic_organ_models import (
-    DYNAMIC_ORGAN_EDGE_PREFIX, MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES, DynamicOrganSpec, OrganCapabilityProfile,
-    OrganLifecycleStatus, OrganOrigin, OrganOutcome, SpecialistProposal,
+    DYNAMIC_ORGAN_EDGE_PREFIX, MAX_ORGAN_MEMORY_CHARS, MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES, DynamicOrganSpec, OrganCapabilityProfile,
+    ExecutionPolicyConfig, McpBindingConfig, MemoryBindingConfig, ModelOverrideConfig, ModelProfileCredentials, OrganLifecycleStatus,
+    OrganOrigin, OrganOutcome, OrganRuntimeConfig, SkillBindingConfig, SpecialistProposal,
 )
 from .event_models import EventKind, NeuralEvent, SignalLamp
+from .proactive_models import (
+    AppraisalDecision, AppraisalLevel, AttentionFeedback, AttentionThreshold, BudgetUsage, FeedbackVerdict,
+    ObservationAdmission, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode,
+    ProspectiveIntention, SalienceVerdict, observation_text, unit_score,
+)
 from .graph_models import (
     ActivatedNode,
     ActivationTrace,
@@ -88,6 +95,21 @@ from .task_display import (
 )
 
 __all__ = [
+    "AppraisalDecision",
+    "AppraisalLevel",
+    "AttentionFeedback",
+    "AttentionThreshold",
+    "BudgetUsage",
+    "FeedbackVerdict",
+    "ObservationAdmission",
+    "ObservationEvent",
+    "ObservationSourceKind",
+    "ProactiveBudgetPolicy",
+    "ProactiveMode",
+    "ProspectiveIntention",
+    "SalienceVerdict",
+    "observation_text",
+    "unit_score",
     "CommandArtifact",
     "DELIVERABLE_TEXT_LIMIT",
     "ContextTokenBudget",
@@ -113,6 +135,14 @@ __all__ = [
     "UserScheduleSpec",
     "OrganReportPacket",
     "DynamicOrganSpec",
+    "MAX_ORGAN_MEMORY_CHARS",
+    "OrganRuntimeConfig",
+    "SkillBindingConfig",
+    "McpBindingConfig",
+    "MemoryBindingConfig",
+    "ModelOverrideConfig",
+    "ModelProfileCredentials",
+    "ExecutionPolicyConfig",
     "OrganCapabilityProfile",
     "OrganLifecycleStatus",
     "OrganOrigin",
@@ -168,6 +198,7 @@ __all__ = [
     "RecalledEpisode",
     "RecallRequest",
     "SafetyVerdict",
+    "ScheduleActionRequest",
     "SessionSummary",
     "SignalLamp",
     "SkillDraftKind",

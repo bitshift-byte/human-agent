@@ -2,12 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Protocol, runtime_checkable
+from typing import Any, Protocol, runtime_checkable
 
 from human_agent.contracts import (
+    ActivatedNode, AppraisalDecision, ObservationEvent, ProspectiveIntention,
     BrainDecision, BrainReviewAction, BrainReviewDecision, DesktopSnapshot, OrganReportPacket,
     TopicRouteDecision, TopicSummary,
 )
+
+
+@runtime_checkable
+class ObservationAppraiser(Protocol):
+    async def appraise_observation(
+        self, observation: ObservationEvent, *, lit_neurons: list[ActivatedNode],
+        matched_intentions: list[ProspectiveIntention], recent_journal: list[dict[str, Any]],
+        investigation_evidence: str = "",
+    ) -> AppraisalDecision: ...
 
 
 @runtime_checkable

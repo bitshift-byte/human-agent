@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -16,10 +17,12 @@ from pydantic import ValidationError
 
 from human_agent.adapters.llm.heuristic_brain import HeuristicBrainClient
 from human_agent.contracts import (
+    ActivatedNode, AppraisalDecision, ObservationEvent, ProspectiveIntention,
     ActionType, BrainDecision, BrainReviewAction, BrainReviewDecision, DesktopSnapshot, OrganReportPacket,
     TopicRouteDecision, TopicSummary,
 )
 
+from .observation_codec import observation_messages, offline_appraisal, parse_observation_response
 from .prompt_codec import (
     build_messages, build_review_messages, build_router_messages, build_tools, parse_response,
     parse_review_response, parse_route_response,
@@ -68,16 +71,49 @@ class _DraftStream:
             self._emitted = False
 
 
-def _assemble_completion(chunks_text: list[str], calls: dict[int, dict], finish: str | None, refusal: str | None) -> ChatCompletion:
+def _extract_usage(response: Any) -> dict[str, Any] | None:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return None
+    prompt_tokens = int(getattr(usage, "prompt_tokens", 0) or 0)
+    completion_tokens = int(getattr(usage, "completion_tokens", 0) or 0)
+    total_tokens = int(getattr(usage, "total_tokens", prompt_tokens + completion_tokens) or 0)
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached_raw = (
+        getattr(details, "cached_tokens", None)
+        if details is not None
+        else getattr(usage, "prompt_cache_hit_tokens", None)
+    )
+    cached_tokens = int(cached_raw or 0)
+    ratio = round(cached_tokens / prompt_tokens, 4) if prompt_tokens > 0 else 0.0
+    return {
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "cached_tokens": cached_tokens,
+        "cache_hit_ratio": ratio,
+    }
+
+
+def _assemble_completion(
+    chunks_text: list[str],
+    calls: dict[int, dict],
+    finish: str | None,
+    refusal: str | None,
+    usage_dict: dict[str, Any] | None = None,
+) -> ChatCompletion:
     message: dict[str, Any] = {"role": "assistant", "content": "".join(chunks_text) or None}
     if refusal:
         message["refusal"] = refusal
     if calls:
         message["tool_calls"] = [calls[i] for i in sorted(calls)]
-    return ChatCompletion.model_validate({
+    payload: dict[str, Any] = {
         "id": "stream", "object": "chat.completion", "created": 0, "model": "stream",
         "choices": [{"index": 0, "finish_reason": finish, "message": message}],
-    })
+    }
+    if usage_dict is not None:
+        payload["usage"] = usage_dict
+    return ChatCompletion.model_validate(payload)
 
 
 def _paired_calls(message: ChatCompletionMessage) -> bool:
@@ -170,6 +206,32 @@ class OpenAICompatClient:
     def review_enabled(self) -> bool:
         return self._client is not None
 
+    def reconfigure(
+        self,
+        *,
+        api_key: str | None = None,
+        base_url: str | None = None,
+        model: str | None = None,
+    ) -> None:
+        """Hot-reload API key, base URL, and model without dropping the connection pool."""
+        if api_key is not None:
+            self._api_key = api_key.strip()
+        if base_url is not None and base_url.strip():
+            self._base_url = base_url.strip().rstrip("/")
+        if model is not None and model.strip():
+            self._model = model.strip()
+            self._router_model = os.getenv("OPENAI_ROUTER_MODEL", "").strip() or self._model
+        self._client = (
+            AsyncOpenAI(
+                api_key=self._api_key,
+                base_url=self._base_url,
+                http_client=self._async_http,
+                max_retries=2,
+            )
+            if self._api_key
+            else None
+        )
+
     async def review_organ_result(
         self, packet: OrganReportPacket, allowed_actions: frozenset[BrainReviewAction],
         available_organs: list[dict[str, str]],
@@ -181,6 +243,31 @@ class OpenAICompatClient:
             temperature=0.1,
         )
         return parse_review_response(_first_choice(response).message.content or "")
+
+    async def appraise_observation(
+        self, observation: ObservationEvent, *, lit_neurons: list[ActivatedNode],
+        matched_intentions: list[ProspectiveIntention], recent_journal: list[dict[str, Any]],
+        investigation_evidence: str = "",
+    ) -> AppraisalDecision:
+        if self._client is None:
+            return offline_appraisal(observation, investigation_evidence)
+        messages = observation_messages(
+            observation, lit_neurons, matched_intentions, recent_journal, investigation_evidence,
+        )
+        try:
+            response = await self._client.with_options(max_retries=0).chat.completions.create(
+                model=self._model, messages=messages, temperature=0.1, max_tokens=1800,
+            )
+            return parse_observation_response(_first_choice(response).message.content or "")
+        except (APIError, ValueError, RuntimeError) as exc:
+            fields = (
+                [(item["loc"], item["type"]) for item in exc.errors(include_input=False)]
+                if isinstance(exc, ValidationError) else []
+            )
+            logger.warning(
+                "Observation %s appraisal failed (%s) %s", observation.observation_id, type(exc).__name__, fields,
+            )
+            return AppraisalDecision.silent("研判暂不可用，本次观察已归档。")
 
     async def route_topic(
         self, current_input: str, topics: list[TopicSummary],
@@ -214,8 +301,11 @@ class OpenAICompatClient:
         calls: dict[int, dict] = {}
         finish: str | None = None
         refusal: str | None = None
+        usage_dict: dict[str, Any] | None = None
         stream = await self._client.chat.completions.create(**params, stream=True)
         async for chunk in stream:
+            if getattr(chunk, "usage", None) is not None:
+                usage_dict = _extract_usage(chunk)
             if not chunk.choices:
                 continue
             choice = chunk.choices[0]
@@ -241,7 +331,7 @@ class OpenAICompatClient:
                 texts.append(delta.content)
                 draft.text(delta.content)
         draft.flush()
-        return _assemble_completion(texts, calls, finish, refusal)
+        return _assemble_completion(texts, calls, finish, refusal, usage_dict)
 
     async def decide(self, desktop: DesktopSnapshot) -> BrainDecision:
         scope = (
@@ -262,6 +352,10 @@ class OpenAICompatClient:
 
         messages = build_messages(desktop)
         tools = build_tools(desktop)
+        prefix_text = messages[0]["content"] if messages else ""
+        prefix_hash = hashlib.sha256(prefix_text.encode("utf-8")).hexdigest()[:12]
+        prefix_chars = len(prefix_text)
+        usage_stats: dict[str, Any] | None = None
         t0 = time.perf_counter()
         repair_reason = ""
         sink = self._on_delta
@@ -272,6 +366,7 @@ class OpenAICompatClient:
             call_names = []
             try:
                 response = await self._complete(messages, tools, draft)
+                usage_stats = _extract_usage(response) or usage_stats
                 choice = _first_choice(response)
                 message = choice.message
                 raw_reply = message.content or ""
@@ -317,6 +412,9 @@ class OpenAICompatClient:
             tool_calls=call_names,
             attempts=attempt,
             repair_reason=repair_reason,
+            prefix_hash=prefix_hash,
+            prefix_chars=prefix_chars,
+            usage=usage_stats,
             scope=scope,
         )
         return decision
@@ -332,6 +430,9 @@ class OpenAICompatClient:
         tool_calls: list[str] | None = None,
         attempts: int = 0,
         repair_reason: str = "",
+        prefix_hash: str = "",
+        prefix_chars: int = 0,
+        usage: dict[str, Any] | None = None,
         scope: dict[str, str] | None = None,
     ) -> None:
         if self._on_trace is None:
@@ -350,6 +451,8 @@ class OpenAICompatClient:
                 "tool_calls": tool_calls or [],
                 "attempts": attempts,
                 "repair_reason": repair_reason,
+                **({"prefix_hash": prefix_hash, "prefix_chars": prefix_chars} if prefix_hash else {}),
+                **({"usage": usage} if usage is not None else {}),
                 **(scope or {}),
             }
         )

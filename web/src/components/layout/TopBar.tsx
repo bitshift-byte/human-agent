@@ -1,16 +1,15 @@
 import {
   Activity,
-  FolderGit2,
   Moon,
   PanelLeft,
   PanelRight,
   Search,
   Settings2,
-  Shield,
   Sun,
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { ActionTooltip, Badge, Button, Kbd } from "@/components/ui/primitives";
+import { cn } from "@/lib/utils";
 
 export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => void }) {
   const activePage = useNeuralStore((s) => s.activePage);
@@ -23,7 +22,6 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
   const tasksById = useNeuralStore((s) => s.tasksById);
   const heldApprovals = useNeuralStore((s) => s.heldApprovals);
   const deferredYellow = useNeuralStore((s) => s.deferredYellow);
-  const environment = useNeuralStore((s) => s.environment);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
 
   const setLeftSidebarOpen = useNeuralStore((s) => s.setLeftSidebarOpen);
@@ -53,9 +51,9 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
   const litCount = latestTrace?.top_nodes?.length ?? 0;
 
   return (
-    <header className="flex h-11 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-app)] px-3.5 select-none">
+    <header className="flex h-14 shrink-0 items-center justify-between gap-3 border-b border-[var(--border-subtle)] bg-[var(--bg-app)] px-5 select-none">
       {/* Left: Sidebar Toggle + Title */}
-      <div className="flex min-w-0 items-center gap-2">
+      <div className="flex min-w-0 items-center gap-2.5">
         <ActionTooltip label="展开/收起导航栏" shortcut="⌘B">
           <Button
             variant="ghost"
@@ -67,16 +65,18 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
           </Button>
         </ActionTooltip>
 
-        <span className="truncate text-sm font-medium text-[var(--fg-primary)]">
+        <h1 className="truncate font-serif text-[16.5px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)]">
           {activePage === "neurons"
             ? "记忆与图谱"
-            : activePage === "organs" ? "专员管理" : currentSession?.title || "新对话"}
-        </span>
+            : activePage === "settings"
+            ? "系统设置"
+            : currentSession?.title || "新对话"}
+        </h1>
 
         {activePage === "neurons" ? (
-          <Badge tone="neutral" className="hidden sm:inline-flex font-mono">
+          <span className="hidden sm:inline-flex items-center font-mono text-xs tabular-nums text-[var(--fg-muted)]">
             {neurons.length} 节点 · {liveSynapsesCount} 有效连线
-          </Badge>
+          </span>
         ) : activePage === "chat" && pendingApprovalCount > 0 ? (
           <button
             type="button"
@@ -91,35 +91,13 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
         ) : null}
       </div>
 
-      {/* Right: Environment Status + Quick Search + Deferred Notice + Theme + Runtime Details Toggle */}
-      <div className="flex shrink-0 items-center gap-1.5">
-        {environment?.workspace_name && (
-          <div
-            className="hidden xl:inline-flex items-center gap-1.5 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 font-mono text-[11px] text-[var(--fg-secondary)]"
-            title={`${environment.workspace_path}${environment.git_branch ? ` (${environment.git_branch})` : ""} · 隔离: ${environment.sandbox_mode}`}
-          >
-            <FolderGit2 className="h-3 w-3 shrink-0 text-[var(--accent-neural)]" />
-            <span className="max-w-[120px] truncate">{environment.workspace_name}</span>
-            {environment.git_branch && (
-              <span className="text-[var(--fg-muted)]">
-                · {environment.git_branch}
-                {environment.git_dirty_count > 0 ? `*${environment.git_dirty_count}` : ""}
-              </span>
-            )}
-            {environment.sandbox_mode && (
-              <span className="inline-flex items-center gap-0.5 text-[10px] text-[var(--fg-muted)]">
-                <Shield className="h-2.5 w-2.5" />
-                {environment.sandbox_mode}
-              </span>
-            )}
-          </div>
-        )}
-
+      {/* Right: Quick Search + Deferred Notice + Theme + Runtime Details Toggle */}
+      <div className="flex shrink-0 items-center gap-2">
         {deferredYellow.length > 0 && (
           <button
             type="button"
             onClick={() => void toggleDnd()}
-            className="rounded-md border border-[var(--accent-neural)]/40 bg-[var(--accent-neural-soft)] px-2 py-1 text-xs font-medium text-[var(--fg-primary)] transition hover:opacity-90 cursor-pointer"
+            className="rounded-full border border-[var(--accent-primary-container)]/50 bg-[var(--accent-neural-soft)] px-2.5 py-1 text-xs font-medium text-[var(--accent-neural-ink)] transition hover:opacity-90 cursor-pointer tabular-nums"
             title="点击关闭免打扰并查看暂存通知"
           >
             暂存通知 {deferredYellow.length}
@@ -130,11 +108,11 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
           variant="secondary"
           size="xs"
           onClick={() => setCommandPaletteOpen(true)}
-          className="text-[var(--fg-secondary)]"
+          className="h-8 gap-2 px-2.5 text-[var(--fg-secondary)]"
         >
           <Search className="h-3.5 w-3.5" strokeWidth={1.75} />
           <span className="hidden sm:inline">搜索</span>
-          <Kbd className="ml-1 hidden sm:inline-flex">⌘K</Kbd>
+          <Kbd className="hidden sm:inline-flex">⌘K</Kbd>
         </Button>
 
         {onOpenRuntimeSettings && (
@@ -161,31 +139,42 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
         </ActionTooltip>
 
         {activePage === "chat" && (
-          <ActionTooltip label="查看本轮记忆与运行详情" shortcut="⌘I">
-            <Button
-              variant={rightInspectorOpen ? "secondary" : "ghost"}
-              size="xs"
-              aria-label="运行详情"
-              aria-expanded={rightInspectorOpen}
-              data-right-inspector-trigger
-              onClick={() => setRightInspectorOpen((v) => !v)}
-            >
-              <Activity
-                className="h-3.5 w-3.5 text-[var(--accent-neural)]"
-                strokeWidth={1.8}
-              />
-              <span className="hidden md:inline">运行详情</span>
-              {litCount > 0 && (
-                <span className="font-mono text-[var(--accent-neural)]">
-                  {litCount}
-                </span>
-              )}
-              <PanelRight
-                className="ml-0.5 h-3.5 w-3.5 text-[var(--fg-muted)]"
-                strokeWidth={1.75}
-              />
-            </Button>
-          </ActionTooltip>
+          <div className="flex items-center gap-1.5">
+            <ActionTooltip label="查看本轮记忆与运行详情" shortcut="⌘I">
+              <Button
+                variant={litCount > 0 || rightInspectorOpen ? "neural" : "secondary"}
+                size="xs"
+                aria-label="运行详情"
+                aria-expanded={rightInspectorOpen}
+                data-right-inspector-trigger
+                onClick={() => setRightInspectorOpen((v) => !v)}
+                className={cn(
+                  "h-8 px-2.5 gap-1.5",
+                  litCount === 0 && !rightInspectorOpen && "text-[var(--fg-secondary)]"
+                )}
+              >
+                <Activity
+                  className={cn(
+                    "h-3.5 w-3.5",
+                    litCount > 0 || rightInspectorOpen
+                      ? "text-[var(--accent-primary)]"
+                      : "text-[var(--fg-muted)]"
+                  )}
+                  strokeWidth={1.85}
+                />
+                <span className="hidden md:inline">运行详情</span>
+                {litCount > 0 && (
+                  <span className="font-mono font-semibold tabular-nums">
+                    {litCount}
+                  </span>
+                )}
+                <PanelRight
+                  className="ml-0.5 h-3.5 w-3.5 opacity-70"
+                  strokeWidth={1.75}
+                />
+              </Button>
+            </ActionTooltip>
+          </div>
         )}
       </div>
     </header>

@@ -15,8 +15,8 @@ from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
 from human_agent.bootstrap import assemble_system
 from human_agent.contracts import (
-    ActivatedNode, ActionType, BrainDecision, EventKind, NeuralEvent, Neuron, NeuronType,
-    OrganResult, SignalLamp, TopicRouteDecision, TopicSummary,
+    ActivatedNode, ActionType, AppraisalDecision, AppraisalLevel, BrainDecision, EventKind, NeuralEvent, Neuron, NeuronType,
+    OrganResult, ProactiveMode, SignalLamp, TopicRouteDecision, TopicSummary,
 )
 from human_agent.core.supervisor import DesktopBuilder
 from human_agent.core.spinal_guard import DefaultSpinalPolicy, SpinalGuard
@@ -45,6 +45,7 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
     async def test_red_notice_does_not_wait_for_chat_model(self):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = assemble_system(Path(tmp), enable_dashboard=False)
+            bundle.store.open_proactive().set_mode(ProactiveMode.ACTIVE)
             waiting, release, red_reply = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
             async def decide(_):
@@ -56,7 +57,12 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
                            if event.kind == EventKind.BRAIN_REPLY and event.lamp == SignalLamp.RED else None)
             bundle.bus.start()
             try:
-                with patch.object(bundle.brain._llm, "decide", side_effect=decide):
+                with (
+                    patch.object(bundle.brain._llm, "decide", side_effect=decide),
+                    patch.object(bundle.brain._llm, "appraise_observation", AsyncMock(return_value=AppraisalDecision(
+                        AppraisalLevel.PROPOSE_RED, True, .95, .95, "确认异常", "接口暂时不可用。",
+                    ))),
+                ):
                     await bundle.bus.publish(NeuralEvent(
                         EventKind.USER_MESSAGE, SignalLamp.YELLOW, "test", {"text": "你好"},
                     ))
@@ -171,6 +177,33 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
             execute.assert_called_once()
             self.assertEqual(execute.call_args.args[1], command)
             self.assertIs(result.learning_outcome, False)
+
+    async def test_approved_proactive_command_cannot_run_twice(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            command = "python -m unittest smoke_test.py"
+            attempts = [
+                AIMessage("", tool_calls=[{
+                    "id": f"try-{index}", "name": "run_workspace_command", "args": {"command": command},
+                }])
+                for index in range(2)
+            ]
+            model = SpecialistModel(responses=[*attempts, AIMessage("已结束。")])
+            allow = AsyncMock(return_value=True)
+            runtime = LangGraphSubAgentRuntime(Path(tmp), api_key="test", on_tool_action=allow)
+            with (
+                patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model),
+                patch("human_agent.adapters.subagent_runtime.builtin_tools.toolset.execute_workspace_command",
+                      return_value=("[exit_code=0]\nRan 1 test", {
+                          "executed": True, "exit_code": 0, "command": command,
+                      })) as execute,
+            ):
+                await runtime.run_task(
+                    task_id="approved-once", organ_id="organ_code_hands", system_skill_md="",
+                    instruction="执行一次已批准的测试命令。", user_request=f"请原样运行命令 {chr(96)}{command}{chr(96)}",
+                    toolset_kind="engineering", expected_result="command", approved_command=command,
+                )
+            allow.assert_awaited_once()
+            execute.assert_called_once()
 
     async def test_wrong_source_and_readonly_write_remain_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
