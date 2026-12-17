@@ -114,6 +114,8 @@ logger = logging.getLogger(__name__)
 @dataclass(slots=True)
 class _ConversationContext:
     desktop: DesktopBuilder = field(default_factory=DesktopBuilder)
+    memory_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    superseded_tasks: set[str] = field(default_factory=set)
     last_topic: str = ""
     last_used_edges: list[str] = field(default_factory=list)
     pending_peer_topics: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -160,7 +162,6 @@ class SupervisorBrain:
         self._observation_appraisals: dict[str, asyncio.Task[None]] = {}
         self._proactive_im: IMGatewayPort | None = None
         self._stopping = False
-        self._session_seq: dict[str, int] = {}
         self._latest_memory_meta: dict[str, tuple[str, str]] = {}
         self._user_schedules: UserSchedulePort | None = None
         self._memory_markdown: MemoryMarkdownPort | None = None
@@ -186,6 +187,7 @@ class SupervisorBrain:
         self._active_tasks: dict[str, ActiveTaskItem] = {}
         self._recent_tasks: deque[ActiveTaskItem] = deque(maxlen=12)
         self._bg_tasks: set[asyncio.Task[None]] = set()
+        self._memory_writes: dict[asyncio.Task[None], str] = {}
         self._bg_tasks_by_id: dict[str, asyncio.Task[None]] = {}
         self._cancelled_tasks: set[str] = set()
         self._active_turn_tasks: dict[str, asyncio.Task[None]] = {}
@@ -217,9 +219,8 @@ class SupervisorBrain:
         if key in self._latest_memory_meta:
             scoped_topic, last_query = self._latest_memory_meta[key]
         else:
-            ctx = self._contexts.get(key) or self._default_context
-            summaries = ctx.desktop.list_topic_summaries()
-            topic_id = summaries[0].topic_id if summaries else key
+            saved = self._conversations.get_context(key) if self._conversations else None
+            topic_id = (saved["desktop"].get("topic") if saved else None) or key
             scoped_topic, last_query = f"{key}::{topic_id}", ""
         bundle = self._memory_engine.assemble_context(
             session_id=key, topic_id=scoped_topic, project_key=self._project_key, query=last_query,
@@ -236,34 +237,35 @@ class SupervisorBrain:
         artifact_paths: list[str] | None = None,
         episode_id: str | None = None,
     ) -> None:
-        if self._memory_engine is None or not user_text.strip():
+        if self._stopping or self._memory_engine is None or not user_text.strip():
             return
         sid = session_id or "default"
         scoped_topic = f"{sid}::{topic_id or sid}"
         safe_sid = re.sub(r"[^A-Za-z0-9_-]", "_", sid)[:40]
         scoped_episode_id = f"{episode_id}__{safe_sid}" if episode_id else None
-        seq = self._session_seq.get(sid, 0) + 1
-        self._session_seq[sid] = seq
+        lock = self._context(session_id).memory_lock
+        engine = self._memory_engine
 
         async def _run() -> None:
             try:
-                await asyncio.to_thread(
-                    self._memory_engine.ingest_episode,  # type: ignore[union-attr]
-                    session_id=sid,
-                    topic_id=scoped_topic,
-                    project_key=self._project_key,
-                    sequence=seq,
-                    user_text=user_text,
-                    assistant_text=assistant_text,
-                    artifact_paths=artifact_paths,
-                    episode_id=scoped_episode_id,
-                )
+                async with lock:
+                    await asyncio.to_thread(
+                        engine.ingest_episode, session_id=sid, topic_id=scoped_topic,
+                        project_key=self._project_key, user_text=user_text, assistant_text=assistant_text,
+                        artifact_paths=artifact_paths, episode_id=scoped_episode_id,
+                    )
             except Exception:
                 logger.exception("Async HCME v2 memory ingestion failed for %s", sid)
 
-        task = asyncio.create_task(_run(), name=f"hcme-ingest-{sid}-{seq}")
-        self._bg_tasks.add(task)
-        task.add_done_callback(self._bg_tasks.discard)
+        task = asyncio.create_task(_run(), name=f"hcme-ingest-{sid}-{scoped_episode_id}")
+        self._memory_writes[task] = sid
+        task.add_done_callback(self._memory_writes.pop)
+
+    async def wait_for_memory_writes(self, session_id: str | None = None) -> None:
+        # Cancelling a to_thread awaiter would leave the SQLite writer running.
+        while pending := [task for task, sid in self._memory_writes.items()
+                          if not task.done() and (session_id is None or sid == session_id)]:
+            await asyncio.wait(pending)
 
     def set_focus_dnd_mode(self, enabled: bool) -> list[str]:
         """Toggle 'read-the-room' DND mode; flushing deferred yellow notices when disabled."""
@@ -882,6 +884,7 @@ class SupervisorBrain:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await self.wait_for_memory_writes()
 
     async def _on_user_message(self, event: NeuralEvent) -> None:
         self._answering = True
@@ -1017,6 +1020,29 @@ class SupervisorBrain:
             {**desktop.to_dict(), **scope, "recall_outcome": recall_outcome},
         ))
 
+    async def _with_memory_context(self, desktop: DesktopSnapshot, session_id: str | None) -> DesktopSnapshot:
+        if self._memory_engine is None:
+            return desktop
+        sid = session_id or "default"
+        scoped_topic = f"{sid}::{desktop.topic_id or sid}"
+        self._latest_memory_meta[sid] = (scoped_topic, desktop.current_input)
+        try:
+            bundle = await asyncio.to_thread(
+                self._memory_engine.assemble_context,
+                session_id=sid, topic_id=scoped_topic, project_key=self._project_key,
+                query=desktop.current_input, recent_turns_fallback=desktop.recent_turns,
+                # The worker thread may outlive a cancelled turn. Ingest persists the card.
+                persist_new_topic=False,
+            )
+        except Exception:
+            logger.exception("HCME v2 fast-path context assembly failed")
+            return replace(desktop, memory_context=None, memory_fetch_available=False)
+        mc = bundle.to_dict()
+        turns = bundle.hot_turns
+        if not bundle.working_state.goal_after_seq and len(turns) < len(desktop.recent_turns):
+            turns = desktop.recent_turns
+        return replace(desktop, memory_context=mc, memory_fetch_available=has_memory_pointers(mc), recent_turns=turns)
+
     async def _decide_with_recall(
         self, builder: DesktopBuilder, desktop: DesktopSnapshot, session_id: str | None, scope: dict[str, str],
     ) -> tuple[BrainDecision, DesktopSnapshot, bool]:
@@ -1061,6 +1087,8 @@ class SupervisorBrain:
                     desktop, outcome, notice = await recall_context(
                         self._conversations, builder, desktop, request, session_id, log=logger,
                     )
+                    if outcome == "switch_topic":
+                        desktop = await self._with_memory_context(desktop, session_id)
                     missing_context = outcome in {"miss", "unavailable", "recent_hint"}
                 can_recall = outcome in {"switch_topic", "pin_note", "recent_hint"} and len(seen) < MAX_RECALL_STEPS
                 can_fetch = desktop.memory_fetch_available and len(seen) < MAX_RECALL_STEPS
@@ -1121,14 +1149,44 @@ class SupervisorBrain:
         route = None
         if isinstance(self._llm, TopicRouter) and context.desktop.should_route_with_llm(text, trace.top_nodes):
             route = await self._llm.route_topic(text, context.desktop.list_topic_summaries())
+        if route and route.relation == "revise_goal":
+            await self.wait_for_memory_writes(session_id or "default")
         desktop = context.desktop.build(
             current_input=text,
-            active_tasks=[task for task in self._active_tasks.values() if task.session_id == session_id],
+            active_tasks=[task for task in self._active_tasks.values()
+                          if task.session_id == session_id and task.task_id not in context.superseded_tasks],
             lit_neurons=trace.top_nodes,
             organs=self._organs,
             available_peers=self._peers.candidates(text) if self._peers else None,
             route=route,
         )
+        if route and route.relation == "revise_goal":
+            topic = desktop.topic_id
+            context.pending_cli_topics.pop(topic, None)
+            context.pending_peer_topics.pop(topic, None)
+            known = (*self._active_tasks.values(), *self._recent_tasks)
+            context.superseded_tasks.intersection_update(task.task_id for task in known)
+            context.superseded_tasks.update(
+                task.task_id for task in known
+                if task.session_id == session_id and task.topic_id == topic
+            )
+            desktop.task_board = [task for task in desktop.task_board if task.task_id not in context.superseded_tasks]
+            if self._memory_engine is not None:
+                sid = session_id or "default"
+                async with context.memory_lock:
+                    revision = asyncio.create_task(asyncio.to_thread(
+                        self._memory_engine.revise_goal, f"{sid}::{topic or sid}", desktop.current_goal,
+                        project_key=self._project_key,
+                    ))
+                    try:
+                        await asyncio.shield(revision)
+                    except asyncio.CancelledError:
+                        # The SQLite worker cannot be cancelled. Finish this edit before releasing its lock.
+                        await revision
+                        self._save_context(session_id)
+                        raise
+            # A user may cancel generation while the model is still answering.
+            self._save_context(session_id)
         if self._conversations is not None and session_id:
             try:
                 desktop.recent_sessions = await asyncio.to_thread(
@@ -1166,28 +1224,7 @@ class SupervisorBrain:
                 peer for peer in self._peers.candidates(f"{peer_id} {PEER_CAPABILITY_LABELS[capability]}")
                 if peer.peer_id == peer_id and peer.capability == capability
             ]
-        if self._memory_engine is not None:
-            try:
-                sid = session_id or "default"
-                scoped_topic = f"{sid}::{desktop.topic_id or sid}"
-                bundle = await asyncio.to_thread(
-                    self._memory_engine.assemble_context,
-                    session_id=sid,
-                    topic_id=scoped_topic,
-                    project_key=self._project_key,
-                    query=text,
-                    recent_turns_fallback=desktop.recent_turns,
-                )
-                mc = bundle.to_dict()
-                self._latest_memory_meta[sid] = (scoped_topic, text)
-                desktop = replace(
-                    desktop,
-                    memory_context=mc,
-                    memory_fetch_available=has_memory_pointers(mc),
-                    recent_turns=bundle.hot_turns if len(bundle.hot_turns) >= len(desktop.recent_turns) else desktop.recent_turns,
-                )
-            except Exception:
-                logger.exception("HCME v2 fast-path context assembly failed")
+        desktop = await self._with_memory_context(desktop, session_id)
         pinned_profile = self._read_pinned_user_profile()
         if pinned_profile or self._user_schedules is not None:
             desktop = replace(
@@ -1331,7 +1368,10 @@ class SupervisorBrain:
             return
 
         # Step 4: Execute decision (fast reply vs non-blocking organ dispatch)
-        known_tasks = (*self._active_tasks.values(), *self._recent_tasks)
+        known_tasks = [
+            task for task in (*self._active_tasks.values(), *self._recent_tasks)
+            if task.task_id not in context.superseded_tasks
+        ]
         if decision.action == ActionType.DISPATCH_PLAN and self._plan_organ and decision.plan_steps:
             plan_id = f"plan_{uuid.uuid4().hex[:16]}"
             instructions = "\n".join(
@@ -1736,7 +1776,8 @@ class SupervisorBrain:
                 "summary": packet.one_line_summary, "instruction": packet.followup_instruction,
                 "review": decision.action.value, "reason": reason or decision.gap_reason[:240],
             })
-            if decision.action in {BrainReviewAction.FOLLOWUP_SAME_ORGAN, BrainReviewAction.HANDOFF_OTHER_ORGAN}:
+            if (ticket.task_id not in self._context(ticket.session_id).superseded_tasks
+                    and decision.action in {BrainReviewAction.FOLLOWUP_SAME_ORGAN, BrainReviewAction.HANDOFF_OTHER_ORGAN}):
                 if self._continue_organ_review(ticket, result, task, packet, decision):
                     return
             self._finish_review(ticket, result, task, decision, packet)
@@ -1906,6 +1947,10 @@ class SupervisorBrain:
         self._learn_organ_result(result)
         credit = self._settle_dynamic_attempts(ticket, result, allow_success=not ask)
         context = self._context(ticket.session_id)
+        if ticket.task_id in context.superseded_tasks:
+            # Keep the result on the original task, outside the revised conversation.
+            self._cleanup_review_checkout(result)
+            return
         if ask and ticket.organ_id in self._organs and (
             result.cli_session_id or result.worktree or ticket.organ_id in self._dynamic_specs
         ):

@@ -40,6 +40,7 @@ _FOLLOW_UP = re.compile(
     re.I,
 )
 _MATERIAL_FOLLOW_UP = re.compile(r"https?://|[\w./-]+\.[A-Za-z]{2,5}\b|^(?:在|路径|文件在|原文|以下是|补充材料)[ \t：:]?", re.I)
+_GOAL_CHANGE = re.compile(r"改成|改为|修改目标|换个目标|重新开始|不做了|算了")
 _MAX_TOPICS = 12
 _MAX_RECALLED_NOTES = 3
 _MAX_RECALLED_CHARS = 600
@@ -282,7 +283,7 @@ class DesktopBuilder:
             node.neuron.neuron_id for node in lit_neurons
             if node.neuron.neuron_type in (NeuronType.CONCEPT, NeuronType.PEER) and node.energy >= 0.65
         ), None)
-        if (self._needs_input_topic is not None and _MATERIAL_FOLLOW_UP.search(text)
+        if (self._needs_input_topic is not None and _MATERIAL_FOLLOW_UP.search(text) and not _GOAL_CHANGE.search(text)
                 and (topic is None or self._anchored_topics.get(topic) == self._needs_input_topic)):
             return False
         return True
@@ -323,19 +324,26 @@ class DesktopBuilder:
             else:
                 assert route.target_topic_id is not None
                 self.switch_to_topic(route.target_topic_id)
-                if self._topic == self._needs_input_topic and _MATERIAL_FOLLOW_UP.search(current_input):
+                if self._topic == self._needs_input_topic and (
+                    route.relation == "revise_goal" or _MATERIAL_FOLLOW_UP.search(current_input)
+                ):
                     self._needs_input_topic = None
-                    supplements = True
+                    supplements = route.relation != "revise_goal"
                 if route.relation == "revise_goal":
+                    self._recalled_notes.pop(self._topic, None)
                     history = self._topics[self._topic]
                     if len(history) > 2:
                         self._topics[self._topic] = deque(list(history)[-2:], maxlen=self._max_messages)
             meta = self._topic_meta.setdefault(self._topic, {"topic": "", "goal": ""})
             if route.topic:
                 meta["topic"] = route.topic
-            if route.goal:
+            if route.relation == "revise_goal":
+                meta["goal"] = route.goal or _one_line(current_input, 160)
+                meta["topic"] = route.topic or _one_line(meta["goal"], 32)
+            elif route.goal and not meta["goal"]:
                 meta["goal"] = route.goal
         elif (not switched and self._needs_input_topic is not None and _MATERIAL_FOLLOW_UP.search(current_input)
+                and not _GOAL_CHANGE.search(current_input)
                 and (topic is None or self._anchored_topics.get(topic) == self._needs_input_topic)):
             self._topic, self._needs_input_topic = self._needs_input_topic, None
             supplements = True

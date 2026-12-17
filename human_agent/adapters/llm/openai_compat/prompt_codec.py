@@ -411,6 +411,11 @@ current_input 是本轮请求，也决定最新目标。current_goal 和 recent_
 提交工单或偏好时发出原生工具调用，任务号和审批回执由系统生成。历史回执仅供查询。
 """
 _GREETING = re.compile(r"(?:你好|您好|嗨|hi|hello)[！!。.?？\s]*", re.I)
+_HISTORY_REFERENCE = re.compile(
+    r"之前|上次|上一[轮次条个]|刚才|刚刚|前面|上面|上文|那[个份项]|还记得|历史|继续|再解释|"
+    r"解释详细|详细一点|展开说|接着|沿用|前几天|昨天|上周|回查|回忆|另一个会话|"
+    r"\b(?:previous|earlier|continue|remember|last time|history)\b", re.I,
+)
 
 
 def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
@@ -541,10 +546,11 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
             for item in desktop.recalled_notes
         ]
         history_sections.append("【已回查挂载的背景上下文】\n" + json.dumps(notes, ensure_ascii=False))
-    if desktop.other_topics and not greeting:
+    show_directory = not greeting and (desktop.recall_notice or _HISTORY_REFERENCE.search(desktop.current_input))
+    if desktop.other_topics and show_directory:
         directory = "\n".join(f"{item.topic_id} | {item.topic} | {item.last_assistant}" for item in desktop.other_topics)
         history_sections.append("【本会话其他近期话题目录（如需细节请调用 recall_conversation）】\n" + directory)
-    if desktop.recent_sessions and not greeting:
+    if desktop.recent_sessions and show_directory:
         sessions = desktop.recent_sessions[:3]
         preview_budget = 147 // len(sessions)
         directory = "\n".join(

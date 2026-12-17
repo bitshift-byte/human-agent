@@ -94,6 +94,16 @@ class SQLiteGraphStore:
                   )
                 """
             )
+        # Backfill only never-linked preferences. Historical edges can encode a deliberate retirement.
+        standalone = self._conn.execute("""
+            SELECT neuron_id FROM neurons
+            WHERE neuron_type = 'habit' AND retired_at IS NULL AND length(topic_key) > 0
+              AND topic_key NOT GLOB 'cli_combo_*'
+              AND NOT EXISTS (SELECT 1 FROM synapses WHERE from_id = neurons.neuron_id)
+              AND NOT EXISTS (SELECT 1 FROM synapses WHERE to_id = neurons.neuron_id)
+        """).fetchall()
+        for row in standalone:
+            self._write_synapse(Synapse.habit_feedback(row["neuron_id"]))
         if legacy_fts:
             self._conn.execute("DROP TABLE neurons_fts")
             self._conn.execute("CREATE VIRTUAL TABLE neurons_fts USING fts5(search_tokens, single_cues, cluster_tokens)")
@@ -568,6 +578,13 @@ class SQLiteGraphStore:
     def _add_habit_connections(self, habit_id: str, suggested_id: str, synapses: list[Synapse]) -> list[Synapse]:
         created = []
         for link in synapses:
+            if link.is_habit_feedback:
+                # A repeated teaching must retain the original evidence, including real anchors.
+                if not self.get_adjacent_synapses([habit_id], limit_per_direction=1):
+                    feedback = Synapse.habit_feedback(habit_id)
+                    if self._write_synapse(feedback):
+                        created.append(feedback)
+                continue
             source = habit_id if link.from_id == suggested_id else link.from_id
             target = habit_id if link.to_id == suggested_id else link.to_id
             known = self._conn.execute(

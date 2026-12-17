@@ -102,7 +102,7 @@ class SynapticPlasticity:
                 edge_id=f"syn_{anchor_concept_id}_to_{habit_id}",
                 from_id=anchor_concept_id,
                 to_id=habit_id,
-                weight=0.62,
+                weight=Synapse.TRIAL_HABIT_WEIGHT,
                 status=SynapseStatus.TRIAL,
                 valid_from=now,
             )
@@ -114,10 +114,12 @@ class SynapticPlasticity:
                 edge_id=f"syn_{habit_id}_to_{spec.linked_organ_id}",
                 from_id=habit_id,
                 to_id=spec.linked_organ_id,
-                weight=0.62,
+                weight=Synapse.TRIAL_HABIT_WEIGHT,
                 status=SynapseStatus.TRIAL,
                 valid_from=now,
             )
             connections.append(s2)
 
+        if not connections:
+            connections.append(Synapse.habit_feedback(habit_id))
         return neuron, connections

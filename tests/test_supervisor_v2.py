@@ -74,6 +74,7 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await bundle.bus.stop()
+                await bundle.brain.stop()
                 bundle.telemetry.close()
                 bundle.store.close()
 
@@ -128,6 +129,7 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
             finally:
                 release.set()
                 await bundle.bus.stop()
+                await bundle.brain.stop()
                 bundle.telemetry.close()
                 bundle.store.close()
 
@@ -204,6 +206,31 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
                 )
             allow.assert_awaited_once()
             execute.assert_called_once()
+
+    async def test_generated_file_is_an_output_and_only_verified_inputs_unlock_it(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            excerpt = "蓝杉活动记录，日期为 2026-12-17。"
+            (root / "input.txt").write_text(excerpt)
+            runtime = LangGraphSubAgentRuntime(root, api_key="test")
+            for source, success in (("other.txt", False), ("input.txt", True)):
+                request = f"请读取 {source}，按标题偏好生成蓝杉备忘录文件 blue1.md，将该偏好用于工单。"
+                model = SpecialistModel(responses=[
+                    AIMessage("", tool_calls=[{"id": "r", "name": "read_file_slice", "args": {"rel_path": "input.txt"}}]),
+                    AIMessage("", tool_calls=[{"id": "c", "name": "confirm_task_source",
+                                                "args": {"source": "input.txt", "excerpt": excerpt}}]),
+                    AIMessage("", tool_calls=[{"id": "w", "name": "write_workspace_file",
+                                                "args": {"rel_path": "blue1.md", "content": "蓝杉简讯"}}]),
+                    AIMessage("已生成备忘录。"),
+                ])
+                with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model):
+                    result = await runtime.run_task(
+                        task_id="memo", organ_id="organ_search_eyes", system_skill_md="", instruction=request,
+                        user_request=request, source_needed=source, expected_result="file",
+                    )
+                self.assertEqual(result.success, success)
+                self.assertEqual((root / "blue1.md").is_file(), success)
+                self.assertIs(result.learning_outcome, True if success else None)
 
     async def test_wrong_source_and_readonly_write_remain_blocked(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -401,6 +428,7 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
                     self.assertEqual(seen_desktops[1].current_goal, "查询今天天气")
             finally:
                 await bundle.bus.stop()
+                await bundle.brain.stop()
                 bundle.telemetry.close()
                 bundle.store.close()
 

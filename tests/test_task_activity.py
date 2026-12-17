@@ -77,6 +77,7 @@ class TestTaskActivity(unittest.IsolatedAsyncioTestCase):
                     await bundle.dashboard.stop()
                     bundle.telemetry.close()
                     await bundle.bus.stop()
+                    await bundle.brain.stop()
                     bundle.store.close()
 
     async def test_snapshot_and_origin_through_dashboard_http(self) -> None:

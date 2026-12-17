@@ -6,7 +6,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any
+from typing import Any, ClassVar
 
 
 def utc_now_iso() -> str:
@@ -59,6 +59,8 @@ class Neuron:
 class Synapse:
     """Weighted, temporal-locked synaptic connection between two neurons."""
 
+    TRIAL_HABIT_WEIGHT: ClassVar[float] = 0.62
+
     edge_id: str
     from_id: str
     to_id: str
@@ -69,6 +71,15 @@ class Synapse:
     valid_until: str | None = None
     last_fired_at: str | None = None
     last_decay_night: str | None = None
+
+    @classmethod
+    def habit_feedback(cls, habit_id: str) -> Synapse:
+        """Credit a directly matched rule without inventing a concept or specialist."""
+        return cls(f"habit_feedback:{habit_id}", habit_id, habit_id, weight=cls.TRIAL_HABIT_WEIGHT)
+
+    @property
+    def is_habit_feedback(self) -> bool:
+        return self.from_id == self.to_id and self.edge_id == f"habit_feedback:{self.from_id}"
 
     @property
     def is_live(self) -> bool:

@@ -65,6 +65,8 @@ class SpreadingActivator:
         seed_ids = [neuron_id for neuron_id, _ in seeds]
         energy: dict[str, float] = defaultdict(float, seeds)
         via_edges: dict[str, list[str]] = defaultdict(list)
+        feedback: dict[str, Synapse] = {}
+        habit_edges: dict[str, set[str]] = defaultdict(set)
 
         traversed: set[str] = set()
         frontier = dict(seeds)
@@ -80,7 +82,14 @@ class SpreadingActivator:
             })
             adj: dict[str, list[tuple[str, Synapse, float]]] = defaultdict(list)
             for syn in synapses:
+                if syn.is_habit_feedback:
+                    if syn.is_live and syn.from_id in seed_ids:
+                        feedback[syn.from_id] = syn
+                    continue
                 if syn.is_live and syn.from_id in neuron_map and syn.to_id in neuron_map:
+                    for endpoint in (syn.from_id, syn.to_id):
+                        if neuron_map[endpoint].neuron_type == NeuronType.HABIT:
+                            habit_edges[endpoint].add(syn.edge_id)
                     adj[syn.from_id].append((syn.to_id, syn, 1.0))
                     adj[syn.to_id].append((syn.from_id, syn, 0.65))
 
@@ -103,6 +112,14 @@ class SpreadingActivator:
                         if syn.edge_id not in via_edges[target_id]:
                             via_edges[target_id].append(syn.edge_id)
             frontier = next_frontier
+
+        # Only the applied habit receives credit. Shared concepts can spread energy,
+        # but must not pass a different habit's reward or penalty along that path.
+        for nid, own_edges in habit_edges.items():
+            via_edges[nid] = [edge for edge in via_edges[nid] if edge in own_edges]
+        for nid, syn in feedback.items():
+            energy[nid] = min(1.25, energy[nid] * (1.0 + syn.weight - Synapse.TRIAL_HABIT_WEIGHT))
+            via_edges[nid].append(syn.edge_id)
 
         for organ_id, spec in organ_specs.items():
             graph_energy = energy.get(organ_id, 0.0)

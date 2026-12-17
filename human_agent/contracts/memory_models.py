@@ -32,6 +32,7 @@ class WorkingStateCard:
     excluded_episode_ids: list[str] = field(default_factory=list)
     last_compacted_seq: int = 0
     updated_at: str = field(default_factory=utc_now_iso)
+    goal_after_seq: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -51,6 +52,7 @@ class WorkingStateCard:
             compacted_milestones=[dict(m) for m in raw.get("compacted_milestones", ()) if isinstance(m, dict)],
             excluded_episode_ids=[str(x) for x in raw.get("excluded_episode_ids", ()) if str(x).strip()],
             last_compacted_seq=int(raw.get("last_compacted_seq", 0)),
+            goal_after_seq=int(raw.get("goal_after_seq", 0)),
             updated_at=str(raw.get("updated_at") or utc_now_iso()),
         )
 
