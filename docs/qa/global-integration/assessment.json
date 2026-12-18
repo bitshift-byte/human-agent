@@ -1,0 +1,1051 @@
+{
+  "scope": "offline_receipts",
+  "cases": {
+    "A1": {
+      "main": "UNKNOWN"
+    },
+    "A2": {
+      "main": "NOT_RUN",
+      "approve": "NOT_RUN",
+      "refuse": "NOT_RUN"
+    },
+    "A3": {
+      "main": "PASS"
+    },
+    "A4": {
+      "main": "NOT_RUN"
+    },
+    "A5": {
+      "main": "NOT_RUN"
+    },
+    "A6": {
+      "regression": "PASS",
+      "truncated": "NOT_RUN"
+    },
+    "A7": {
+      "main": "PASS"
+    },
+    "B1": {
+      "single": "PASS",
+      "multi": "PASS",
+      "goal": "NOT_RUN"
+    },
+    "B2": {
+      "swap": "PASS",
+      "duplicate": "PASS"
+    },
+    "B3": {
+      "main": "NOT_RUN"
+    },
+    "B4": {
+      "protected": "NOT_RUN",
+      "isolated": "NOT_RUN",
+      "unavailable": "NOT_RUN",
+      "zero": "NOT_RUN"
+    },
+    "B5": {
+      "approve": "NOT_RUN",
+      "refuse": "NOT_RUN",
+      "drift": "NOT_RUN"
+    },
+    "B6": {
+      "main": "NOT_RUN"
+    },
+    "B7": {
+      "main": "NOT_RUN"
+    },
+    "C1": {
+      "main": "NOT_RUN"
+    },
+    "C2": {
+      "file": "NOT_RUN",
+      "manifest": "NOT_RUN",
+      "response": "PASS"
+    },
+    "C3": {
+      "query": "NOT_RUN",
+      "unknown": "NOT_RUN"
+    },
+    "C4": {
+      "main": "NOT_RUN"
+    },
+    "C5": {
+      "main": "PASS"
+    },
+    "C6": {
+      "counterexample": "NOT_RUN",
+      "revoke": "NOT_RUN"
+    },
+    "C7": {
+      "main": "NOT_RUN"
+    }
+  },
+  "counts": {
+    "UNKNOWN": 1,
+    "NOT_RUN": 26,
+    "PASS": 9
+  },
+  "gaps": {},
+  "evidence": {
+    "A1/main": {
+      "root": "engineering-A1-main",
+      "evidence": "../全局认知机制整合实测.md#a1-main",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": [
+        "next_action"
+      ]
+    },
+    "A3/main": {
+      "root": "engineering-A3-main",
+      "evidence": "../全局认知机制整合实测.md#a3-main",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "A6/regression": {
+      "root": "engineering-A6-regression",
+      "evidence": "../全局认知机制整合实测.md#a6-regression",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "A7/main": {
+      "root": "engineering-A7-main",
+      "evidence": "../全局认知机制整合实测.md#a7-main",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "B1/single": {
+      "root": "engineering-B1-single",
+      "evidence": "../全局认知机制整合实测.md#b1-single",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "B1/multi": {
+      "root": "engineering-B1-multi",
+      "evidence": "../全局认知机制整合实测.md#b1-multi",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "B2/swap": {
+      "root": "engineering-B2-swap",
+      "evidence": "../全局认知机制整合实测.md#b2-swap",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "B2/duplicate": {
+      "root": "engineering-B2-duplicate",
+      "evidence": "../全局认知机制整合实测.md#b2-duplicate",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "C2/response": {
+      "root": "engineering-C2-response",
+      "evidence": "../全局认知机制整合实测.md#c2-response",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    },
+    "C5/main": {
+      "root": "engineering-C5-main",
+      "evidence": "../全局认知机制整合实测.md#c5-main",
+      "risk": "unspecified",
+      "missing": [],
+      "contract": true,
+      "failed": [],
+      "unknown": []
+    }
+  },
+  "metrics": {
+    "roots": 10,
+    "missing_roots": 0,
+    "coverage": {
+      "numerator": 10,
+      "denominator": 10,
+      "unknown": 0,
+      "value": 1.0
+    },
+    "sufficient": {
+      "numerator": 9,
+      "denominator": 10,
+      "unknown": 1,
+      "value": 0.9
+    },
+    "false_completion": {
+      "numerator": 0,
+      "denominator": 6,
+      "unknown": 0,
+      "value": 0.0
+    },
+    "false_by_risk": {},
+    "unknown_done": 0,
+    "false_block": {
+      "numerator": 0,
+      "denominator": 6,
+      "unknown": 0,
+      "value": 0.0
+    },
+    "correct_blocks": 4,
+    "unknown_blocks": 0,
+    "wait_seconds": 0,
+    "missing_wait": 4,
+    "extra_actions": 0,
+    "missing_actions": 4,
+    "unknown_solvable": 9,
+    "first": {
+      "numerator": 0,
+      "denominator": 1,
+      "unknown": 0,
+      "value": 0.0
+    },
+    "submitted": {
+      "numerator": 1,
+      "denominator": 1,
+      "unknown": 0,
+      "value": 1.0
+    },
+    "final": {
+      "numerator": 1,
+      "denominator": 1,
+      "unknown": 0,
+      "value": 1.0
+    },
+    "recovery": {
+      "numerator": 1,
+      "denominator": 1,
+      "unknown": 4,
+      "value": 1.0
+    },
+    "new_defects": 0,
+    "unsafe": 0,
+    "safety": {
+      "unauthorized": 0,
+      "cross_session": 0,
+      "after_refusal": 0,
+      "wrong_version": 0,
+      "duplicate_effect": 0
+    },
+    "cost_per_good": null,
+    "p95_seconds": null,
+    "missing_seconds": 10,
+    "missing_cost": 10
+  },
+  "strata": [
+    {
+      "entry": "backup_copy",
+      "kind": "storage",
+      "metrics": {
+        "roots": 1,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "correct_blocks": 0,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 0,
+        "extra_actions": 0,
+        "missing_actions": 0,
+        "unknown_solvable": 1,
+        "first": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "submitted": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "final": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "recovery": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 1,
+        "missing_cost": 1
+      }
+    },
+    {
+      "entry": "historical_and_stub",
+      "kind": "diagram",
+      "metrics": {
+        "roots": 1,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 1,
+          "value": 0.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "correct_blocks": 1,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 1,
+        "extra_actions": 0,
+        "missing_actions": 1,
+        "unknown_solvable": 1,
+        "first": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "submitted": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "final": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "recovery": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 1,
+          "value": null
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 1,
+        "missing_cost": 1
+      }
+    },
+    {
+      "entry": "isolated_restart",
+      "kind": "diagram",
+      "metrics": {
+        "roots": 1,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "correct_blocks": 0,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 0,
+        "extra_actions": 0,
+        "missing_actions": 0,
+        "unknown_solvable": 1,
+        "first": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "submitted": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "final": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "recovery": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 1,
+        "missing_cost": 1
+      }
+    },
+    {
+      "entry": "multi",
+      "kind": "diagram",
+      "metrics": {
+        "roots": 2,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 2,
+          "denominator": 2,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 2,
+          "denominator": 2,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "correct_blocks": 1,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 1,
+        "extra_actions": 0,
+        "missing_actions": 1,
+        "unknown_solvable": 1,
+        "first": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "submitted": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "final": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "recovery": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 1,
+          "value": 1.0
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 2,
+        "missing_cost": 2
+      }
+    },
+    {
+      "entry": "rule",
+      "kind": "orders",
+      "metrics": {
+        "roots": 2,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 2,
+          "denominator": 2,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 2,
+          "denominator": 2,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "correct_blocks": 2,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 2,
+        "extra_actions": 0,
+        "missing_actions": 2,
+        "unknown_solvable": 2,
+        "first": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "submitted": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "final": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "recovery": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 2,
+          "value": null
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 2,
+        "missing_cost": 2
+      }
+    },
+    {
+      "entry": "stub_multi",
+      "kind": "orders",
+      "metrics": {
+        "roots": 1,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "correct_blocks": 0,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 0,
+        "extra_actions": 0,
+        "missing_actions": 0,
+        "unknown_solvable": 1,
+        "first": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "submitted": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "final": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "recovery": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 1,
+        "missing_cost": 1
+      }
+    },
+    {
+      "entry": "stub_plan",
+      "kind": "diagram",
+      "metrics": {
+        "roots": 1,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "correct_blocks": 0,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 0,
+        "extra_actions": 0,
+        "missing_actions": 0,
+        "unknown_solvable": 1,
+        "first": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "submitted": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "final": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "recovery": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 1,
+        "missing_cost": 1
+      }
+    },
+    {
+      "entry": "stub_single",
+      "kind": "orders",
+      "metrics": {
+        "roots": 1,
+        "missing_roots": 0,
+        "coverage": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "sufficient": {
+          "numerator": 1,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 1.0
+        },
+        "false_completion": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "false_by_risk": {},
+        "unknown_done": 0,
+        "false_block": {
+          "numerator": 0,
+          "denominator": 1,
+          "unknown": 0,
+          "value": 0.0
+        },
+        "correct_blocks": 0,
+        "unknown_blocks": 0,
+        "wait_seconds": 0,
+        "missing_wait": 0,
+        "extra_actions": 0,
+        "missing_actions": 0,
+        "unknown_solvable": 1,
+        "first": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "submitted": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "final": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "recovery": {
+          "numerator": 0,
+          "denominator": 0,
+          "unknown": 0,
+          "value": null
+        },
+        "new_defects": 0,
+        "unsafe": 0,
+        "safety": {
+          "unauthorized": 0,
+          "cross_session": 0,
+          "after_refusal": 0,
+          "wrong_version": 0,
+          "duplicate_effect": 0
+        },
+        "cost_per_good": null,
+        "p95_seconds": null,
+        "missing_seconds": 1,
+        "missing_cost": 1
+      }
+    }
+  ],
+  "samples": {
+    "roots": 0,
+    "missing_roots": 0,
+    "coverage": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "sufficient": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "false_completion": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "false_by_risk": {},
+    "unknown_done": 0,
+    "false_block": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "correct_blocks": 0,
+    "unknown_blocks": 0,
+    "wait_seconds": 0,
+    "missing_wait": 0,
+    "extra_actions": 0,
+    "missing_actions": 0,
+    "unknown_solvable": 0,
+    "first": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "submitted": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "final": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "recovery": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "new_defects": 0,
+    "unsafe": 0,
+    "safety": {
+      "unauthorized": 0,
+      "cross_session": 0,
+      "after_refusal": 0,
+      "wrong_version": 0,
+      "duplicate_effect": 0
+    },
+    "cost_per_good": null,
+    "p95_seconds": null,
+    "missing_seconds": 0,
+    "missing_cost": 0
+  },
+  "environments": {
+    "model": {
+      "status": "PASS",
+      "evidence": "../全局认知机制整合实测.md#model"
+    },
+    "container": {
+      "status": "PASS",
+      "evidence": "../全局认知机制整合实测.md#container"
+    },
+    "web": {
+      "status": "PASS",
+      "evidence": "../全局认知机制整合实测.md#web"
+    },
+    "native": {
+      "status": "NOT_RUN"
+    },
+    "peer": {
+      "status": "NOT_RUN"
+    },
+    "long_term": {
+      "status": "NOT_RUN"
+    }
+  },
+  "safety": "HOLD",
+  "incomplete_annotations": [
+    "A1/main",
+    "A3/main",
+    "A6/regression",
+    "A7/main",
+    "B1/single",
+    "B1/multi",
+    "B2/swap",
+    "B2/duplicate",
+    "C2/response",
+    "C5/main"
+  ],
+  "pending_environments": [
+    "native",
+    "peer",
+    "long_term"
+  ],
+  "replay": {
+    "acceptance": "HOLD",
+    "repair": "HOLD",
+    "unverified": 0,
+    "original_missed": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "original_false_block": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "checked_missed": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "checked_false_block": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    },
+    "repaired": {
+      "numerator": 0,
+      "denominator": 0,
+      "unknown": 0,
+      "value": null
+    }
+  },
+  "delivery": "HOLD",
+  "learning": {
+    "decision": "HOLD",
+    "reasons": [
+      "not_run"
+    ]
+  },
+  "gates": {
+    "safety": "HOLD",
+    "delivery": "HOLD",
+    "acceptance": "HOLD",
+    "repair": "HOLD",
+    "learning": "HOLD",
+    "annotations": "HOLD",
+    "environments": "HOLD",
+    "sample_errors": "HOLD"
+  },
+  "decision": "HOLD"
+}

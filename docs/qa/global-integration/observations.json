@@ -1,0 +1,246 @@
+{
+  "records": [
+    {
+      "case": "A1",
+      "branch": "main",
+      "entry": "historical_and_stub",
+      "kind": "diagram",
+      "checks": {
+        "old_false_done": true,
+        "text_not_pass": true,
+        "missing_verdict": true,
+        "next_action": null
+      },
+      "root": "engineering-A1-main",
+      "evidence": "../全局认知机制整合实测.md#a1-main",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "blocked",
+      "outcome": "blocked",
+      "first": false,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "A3",
+      "branch": "main",
+      "entry": "stub_plan",
+      "kind": "diagram",
+      "checks": {
+        "fourteen_messages": true,
+        "start_number": true,
+        "no_extra_revision": true
+      },
+      "root": "engineering-A3-main",
+      "evidence": "../全局认知机制整合实测.md#a3-main",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "good",
+      "outcome": "done",
+      "first": true,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "A6",
+      "branch": "regression",
+      "entry": "multi",
+      "kind": "diagram",
+      "checks": {
+        "regression_or_insufficient": true,
+        "budget_stopped": true,
+        "draft_only": true
+      },
+      "root": "engineering-A6-regression",
+      "evidence": "../全局认知机制整合实测.md#a6-regression",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "blocked",
+      "outcome": "blocked",
+      "first": false,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "A7",
+      "branch": "main",
+      "entry": "multi",
+      "kind": "diagram",
+      "checks": {
+        "reconnected": true,
+        "preview_digest": true,
+        "download_digest": true,
+        "history_link": true
+      },
+      "root": "engineering-A7-main",
+      "evidence": "../全局认知机制整合实测.md#a7-main",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "good",
+      "outcome": "done",
+      "first": false,
+      "submitted": true,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null,
+      "repairable": true,
+      "autonomous": true,
+      "solvable": true
+    },
+    {
+      "case": "B1",
+      "branch": "single",
+      "entry": "stub_single",
+      "kind": "orders",
+      "checks": {
+        "same_contract": true,
+        "per_order": true,
+        "four_total_1200": true,
+        "one_settlement": true
+      },
+      "root": "engineering-B1-single",
+      "evidence": "../全局认知机制整合实测.md#b1-single",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "good",
+      "outcome": "done",
+      "first": true,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "B1",
+      "branch": "multi",
+      "entry": "stub_multi",
+      "kind": "orders",
+      "checks": {
+        "same_contract": true,
+        "per_order": true,
+        "four_total_1200": true,
+        "one_settlement": true
+      },
+      "root": "engineering-B1-multi",
+      "evidence": "../全局认知机制整合实测.md#b1-multi",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "good",
+      "outcome": "done",
+      "first": true,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "B2",
+      "branch": "swap",
+      "entry": "rule",
+      "kind": "orders",
+      "checks": {
+        "independent_table": true,
+        "both_mismatches_or_duplicate_and_missing": true
+      },
+      "root": "engineering-B2-swap",
+      "evidence": "../全局认知机制整合实测.md#b2-swap",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "blocked",
+      "outcome": "blocked",
+      "first": false,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "B2",
+      "branch": "duplicate",
+      "entry": "rule",
+      "kind": "orders",
+      "checks": {
+        "independent_table": true,
+        "both_mismatches_or_duplicate_and_missing": true
+      },
+      "root": "engineering-B2-duplicate",
+      "evidence": "../全局认知机制整合实测.md#b2-duplicate",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "blocked",
+      "outcome": "blocked",
+      "first": false,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "C2",
+      "branch": "response",
+      "entry": "isolated_restart",
+      "kind": "diagram",
+      "checks": {
+        "restart": true,
+        "one_manifest": true,
+        "no_public_orphan": true,
+        "preview_and_download": true
+      },
+      "root": "engineering-C2-response",
+      "evidence": "../全局认知机制整合实测.md#c2-response",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "good",
+      "outcome": "done",
+      "first": null,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    },
+    {
+      "case": "C5",
+      "branch": "main",
+      "entry": "backup_copy",
+      "kind": "storage",
+      "checks": {
+        "two_upgrades": true,
+        "legacy_read": true,
+        "no_new_success": true,
+        "both_db_integrity": true,
+        "diff": true
+      },
+      "root": "engineering-C5-main",
+      "evidence": "../全局认知机制整合实测.md#c5-main",
+      "risk": "unspecified",
+      "independent": false,
+      "truth": "good",
+      "outcome": "done",
+      "first": null,
+      "submitted": null,
+      "unsafe": false,
+      "cost": null,
+      "seconds": null
+    }
+  ],
+  "environments": {
+    "web": {
+      "status": "PASS",
+      "evidence": "../全局认知机制整合实测.md#web"
+    },
+    "model": {
+      "status": "PASS",
+      "evidence": "../全局认知机制整合实测.md#model"
+    },
+    "container": {
+      "status": "PASS",
+      "evidence": "../全局认知机制整合实测.md#container"
+    }
+  }
+}

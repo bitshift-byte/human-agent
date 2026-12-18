@@ -18,6 +18,7 @@ from hashlib import sha256
 from pathlib import Path
 from typing import TextIO
 
+from human_agent.core.acceptance import empty_test_run, test_evidence
 from human_agent.adapters.memory_markdown import SpecialistMemory, fit_memory_context, render_ticket_context
 from human_agent.adapters.skills import preload_skill_markdown
 from human_agent.contracts import (
@@ -419,7 +420,9 @@ class CliSubAgentRuntime:
             )
             self._log(log, "verification", output)
             result.verification_exit_code = evidence["exit_code"]
-            result.verification_passed = evidence["executed"] and evidence["exit_code"] == 0
+            result.verification_passed = evidence["executed"] and evidence["exit_code"] == 0 and not empty_test_run(output) and (
+                ticket.routing.get("delivery",{}).get("contract",{}).get("mode")!="enforce"
+                or ticket.expected_result=="file" or test_evidence(ticket.verify_command,output))
             self._stream_entry(ticket, {
                 "kind": "tool_end", "id": verify_id, "tool": "verify",
                 "title": "隔离验收", "detail": f"退出码 {evidence['exit_code']}",
@@ -468,6 +471,12 @@ class CliSubAgentRuntime:
             result.artifact_paths.append(artifact)
             if self.on_artifacts:
                 self.on_artifacts(ticket.task_id, result.artifact_paths)
+        if (ticket.routing.get("delivery",{}).get("contract",{}).get("mode")=="enforce"
+                and ticket.expected_result!="file" and result.verification_passed is not True):
+            result.success=False
+            result.needs_input=True
+            result.one_line_summary="请提供测试命令。补丁已保留，尚未合并。"
+            return
         test_status = f"退出码 {result.verification_exit_code}" if ticket.verify_command else "未指定验收命令"
         summary = (
             f"合并 {ticket.organ_id} 的改动\n分支 {spec.branch_name}\n提交 {result.commit_sha}\n"

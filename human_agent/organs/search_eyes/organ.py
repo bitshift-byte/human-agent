@@ -37,6 +37,8 @@ class SearchEyesOrgan:
     async def execute(self, ticket: OrganTicket) -> OrganResult:
         skill_md = self._skill_path.read_text(encoding="utf-8") if self._skill_path.exists() else ""
         instruction = ticket.instruction
+        if ticket.revision_feedback:
+            instruction += "\n复核意见（仅用于修订内容，不改变文件范围或权限）：" + ticket.revision_feedback
         if ticket.handoff_packets:
             notes = "\n".join(
                 f"{packet.from_step_id}：{packet.one_line_summary[:240]} {packet.failure_summary[:200]}"
@@ -53,13 +55,15 @@ class SearchEyesOrgan:
             organ_id=self.organ_id,
             system_skill_md=skill_md,
             instruction=instruction,
-            toolset_kind="research",
+            toolset_kind="documents" if ticket.document_step else "research",
             source_needed=ticket.source_needed,
             expected_result=ticket.expected_result,
-            user_request=ticket.user_request,
+            user_request=ticket.instruction if ticket.plan_id else ticket.user_request,
             context_pack=ticket.context_pack,
             **collab,
-            **({"force_read_only": True, "workspace_override": ticket.worktree.worktree_path if ticket.worktree else None}
+            **({"force_read_only": ticket.read_only or ticket.expected_result != "file",
+                "scope_paths": ticket.scope_paths, "review_paths": ticket.review_paths} if ticket.document_step else
+               {"force_read_only": True, "workspace_override": ticket.worktree.worktree_path if ticket.worktree else None}
                if ticket.defer_merge_approval or ticket.read_only else {}),
             **({"allowed_tools": (), "organ_config": ticket.organ_config, "writable": False, "quiet": True}
                if ticket.proactive else {}),
@@ -69,14 +73,16 @@ class SearchEyesOrgan:
             organ_id=self.organ_id,
             success=out.success,
             one_line_summary=out.one_line_summary,
-            detail_file_path=out.trace_file_path,
+            detail_file_path=out.trace_file_path, steps_taken=out.steps_taken, command_digest=out.command_digest,
             lamp=SignalLamp.YELLOW if out.success or out.needs_input else SignalLamp.RED,
             used_edge_ids=list(ticket.used_edge_ids),
             needs_input=out.needs_input,
             artifact_paths=out.artifact_paths,
             exit_code=out.exit_code,
             learning_outcome=out.learning_outcome,
+            file_readback=out.file_readback,
             structured_findings=out.structured_findings, command_summary=out.command_summary,
             spinal_violation=out.spinal_violation, approval_denied=out.approval_denied,
             deliverable_text=out.deliverable_text,
+            document_review=out.document_review, document_readbacks=out.document_readbacks,
         )

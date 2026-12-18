@@ -37,15 +37,16 @@ function RuntimeSettingsForm({
   firstRun: boolean;
   onApplied: (settings: RuntimeSettings) => void;
 }) {
+  const initialModel = initial.model || "gpt-4o-mini";
   const [draft, setDraft] = useState<DraftSettings>({
     base_url: initial.base_url || "https://api.openai.com/v1",
-    model: initial.model,
+    model: initialModel,
     workspace: initial.workspace,
     sandbox: initial.sandbox || "auto",
     peer_mode: initial.peer_mode || "lan",
     relay_url: initial.relay_url,
   });
-  const [step, setStep] = useState<"model" | "workspace">("model");
+  const [step, setStep] = useState<"model" | "workspace" | "deferred">("model");
   const [keyInput, setKeyInput] = useState("");
   const [clearKey, setClearKey] = useState(false);
   const [roomCode, setRoomCode] = useState("");
@@ -55,6 +56,10 @@ function RuntimeSettingsForm({
   const [notification, setNotification] = useState("");
   const [choosing, setChoosing] = useState(false);
   const [asking, setAsking] = useState(false);
+  const saveModel = step !== "deferred" && (
+    draft.base_url.trim() !== initial.base_url || draft.model.trim() !== initialModel ||
+    Boolean(keyInput.trim()) || clearKey
+  );
 
   function change<Field extends keyof DraftSettings>(field: Field, value: DraftSettings[Field]) {
     setDraft((previous) => ({ ...previous, [field]: value }));
@@ -82,14 +87,18 @@ function RuntimeSettingsForm({
     setError("");
     setBusy(true);
     try {
-      const settings = Object.fromEntries(Object.entries(draft).map(([name, value]) => [name, value.trim()]));
+      const { base_url, model, ...workspaceSettings } = draft;
       const updated = await fetchJson<RuntimeSettings & { restart_required: boolean }>("/api/settings/runtime", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify({
-          ...settings,
-          ...(keyInput.trim() ? { api_key: keyInput.trim() } : {}),
-          ...(clearKey ? { clear_api_key: true } : {}),
+          ...workspaceSettings,
+          ...(saveModel ? {
+            base_url: base_url.trim(),
+            model: model.trim(),
+            ...(keyInput.trim() ? { api_key: keyInput.trim() } : {}),
+            ...(clearKey ? { clear_api_key: true } : {}),
+          } : {}),
           ...(draft.peer_mode === "relay" && roomCode.trim() ? { room_code: roomCode.trim() } : {}),
         }),
       });
@@ -152,8 +161,8 @@ function RuntimeSettingsForm({
     <form onSubmit={(event) => void submit(event)} className="space-y-5">
       {firstRun && (
         <ol aria-label="设置进度" className="flex flex-wrap gap-x-5 gap-y-1 border-b border-[var(--border-subtle)] pb-4 text-xs">
-          <li aria-current={step === "model" ? "step" : undefined} className={step === "model" ? "font-semibold" : "text-[var(--fg-muted)]"}>模型连接</li>
-          <li aria-current={step === "workspace" ? "step" : undefined} className={step === "workspace" ? "font-semibold" : "text-[var(--fg-muted)]"}>工作区与协作</li>
+          <li aria-current={step === "model" ? "step" : undefined} className={step === "model" ? "font-semibold" : "text-[var(--fg-muted)]"}>模型连接（可选）</li>
+          <li aria-current={step !== "model" ? "step" : undefined} className={step !== "model" ? "font-semibold" : "text-[var(--fg-muted)]"}>工作区与协作</li>
         </ol>
       )}
 
@@ -202,9 +211,14 @@ function RuntimeSettingsForm({
         </fieldset>
       )}
 
-      {(!firstRun || step === "workspace") && (
+      {(!firstRun || step !== "model") && (
         <fieldset disabled={busy} className="space-y-4">
           <legend className="sr-only">工作区与协作</legend>
+          {firstRun && !initial.model && !saveModel && (
+            <p className="text-xs leading-relaxed text-[var(--fg-secondary)]">
+              将以本地离线模式启动。之后可在右上角「桌面设置」中连接模型。
+            </p>
+          )}
           <div>
             <label className="mb-1.5 block text-xs font-medium" htmlFor="runtime-workspace">工作区文件夹</label>
             <div className="flex flex-wrap items-center gap-2 sm:flex-nowrap">
@@ -259,8 +273,18 @@ function RuntimeSettingsForm({
 
       {error && <p role="alert" className="text-sm text-[var(--status-danger)]">{error}</p>}
       <div className="flex flex-wrap items-center justify-end gap-2 border-t border-[var(--border-subtle)] pt-4">
-        {firstRun && step === "workspace" && (
-          <Button type="button" disabled={busy} variant="ghost" onClick={() => setStep("model")}>返回</Button>
+        {firstRun && step === "model" && (
+          <Button type="button" variant="secondary" onClick={() => {
+            setKeyInput("");
+            setClearKey(false);
+            setStep("deferred");
+          }}>稍后设置</Button>
+        )}
+        {firstRun && step !== "model" && (
+          <Button type="button" disabled={busy || choosing} variant="ghost" onClick={() => {
+            setError("");
+            setStep("model");
+          }}>返回</Button>
         )}
         <Button type="submit" variant="primary" disabled={busy || choosing}>
           {busy ? "正在保存…" : firstRun && step === "model" ? "下一步" : firstRun ? "保存并启动" : "保存并重启"}
@@ -311,7 +335,7 @@ export function DesktopRuntimeGate({ children }: { children: (openSettings: () =
             <div className="space-y-3">
               <h1 className="max-w-[10em] font-serif text-[28px] font-medium tracking-[-0.02em] sm:text-[32px]">设置桌面工作台</h1>
               <p className="max-w-[22em] text-sm leading-relaxed text-[var(--fg-secondary)]">
-                连接常用模型，选择专员可以使用的工作区文件夹。
+                选择专员可以使用的工作区文件夹。模型可以稍后再设置。
               </p>
             </div>
           </header>

@@ -1,4 +1,4 @@
-"""Tests for scripts/eval_harness.py (15-case offline suite and baseline regression detection)."""
+"""Tests for scripts/eval_harness.py (offline suite and baseline regression detection)."""
 
 from __future__ import annotations
 
@@ -15,18 +15,18 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 
 
 class EvalHarnessTests(unittest.TestCase):
-    def test_offline_suite_passes_all_15_cases_and_meets_latency_budget(self) -> None:
+    def test_offline_suite_passes_all_cases_and_meets_latency_budget(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             out_file = Path(tmp) / "latest.json"
             exit_code = eval_main(["--mode", "offline", "--output", str(out_file)])
             self.assertEqual(exit_code, 0)
             self.assertTrue(out_file.is_file())
             report = json.loads(out_file.read_text(encoding="utf-8"))
-            self.assertEqual(report["total"], 27)
-            self.assertEqual(report["passed"], 27)
+            self.assertEqual(report["total"], 32)
+            self.assertEqual(report["passed"], 32)
             self.assertEqual(report["pass_rate"], 1.0)
             self.assertLess(report["max_context_assembly_ms"], 80.0)
-            self.assertEqual(len(report["cases"]), 27)
+            self.assertEqual(len(report["cases"]), 32)
 
     def test_baseline_regression_gate_exits_nonzero_on_degradation(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

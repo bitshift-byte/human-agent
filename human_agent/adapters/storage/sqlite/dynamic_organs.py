@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -18,7 +19,8 @@ from human_agent.adapters.subagent_runtime.command_sandbox import is_reparse_poi
 from human_agent.contracts import (
     DYNAMIC_ORGAN_EDGE_PREFIX, MAX_ORGAN_MEMORY_CHARS, MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES,
     DynamicOrganSpec, Neuron, NeuronType,
-    OrganCapabilityProfile, OrganLifecycleStatus, OrganOrigin, OrganOutcome, OrganRuntimeConfig, Synapse, SynapseStatus,
+    OrganCapabilityProfile, OrganLifecycleStatus, OrganOrigin, OrganOutcome, OrganRoutingReceipt, OrganRoutingStats,
+    OrganRuntimeConfig, Synapse, SynapseStatus,
 )
 
 from .skill_frontmatter import MAX_SKILL_DOCUMENT_CHARS, parse_document, render_document, skill_header, split_document
@@ -51,8 +53,43 @@ class SQLiteDynamicOrganStore:
             CREATE INDEX IF NOT EXISTS idx_dynamic_memory_pending ON dynamic_organ_outcomes(observed_at)
             WHERE success = 1 AND memory_processed = 0 AND memory_lesson IS NOT NULL
         """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS organ_routing_receipts (
+                sequence INTEGER PRIMARY KEY, project_key TEXT NOT NULL,
+                root_task_id TEXT NOT NULL, task_id TEXT NOT NULL, organ_id TEXT NOT NULL,
+                task_type TEXT NOT NULL, success INTEGER NOT NULL, rework INTEGER NOT NULL,
+                duration_ms INTEGER, steps INTEGER, observed_at TEXT NOT NULL, corrected_at TEXT,
+                UNIQUE(project_key, organ_id, root_task_id)
+            )
+        """)
+        routing_columns = {r["name"] for r in connection.execute("PRAGMA table_info(organ_routing_receipts)")}
+        if "evidence_code" not in routing_columns:
+            connection.execute("ALTER TABLE organ_routing_receipts ADD COLUMN evidence_code TEXT NOT NULL DEFAULT ''")
+        if "project_key" not in routing_columns:
+            connection.execute("ALTER TABLE organ_routing_receipts ADD COLUMN project_key TEXT NOT NULL DEFAULT ''")
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_project_routing_history
+            ON organ_routing_receipts(project_key, task_type, organ_id, sequence DESC)
+        """)
+
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_project_root_receipts
+            ON organ_routing_receipts(project_key, root_task_id)
+        """)
+        connection.execute("""
+            CREATE INDEX IF NOT EXISTS idx_project_recent_receipts
+            ON organ_routing_receipts(project_key, sequence DESC)
+        """)
+        connection.execute("""
+            CREATE TABLE IF NOT EXISTS organ_growth_decisions (
+                project_key TEXT NOT NULL, proposal_id TEXT NOT NULL, kind TEXT NOT NULL,
+                approved INTEGER NOT NULL CHECK(approved IN (0,1)), organ_id TEXT, decided_at TEXT NOT NULL,
+                PRIMARY KEY(project_key, proposal_id)
+            ) WITHOUT ROWID
+        """)
 
     def __init__(self, graph: SQLiteGraphStore, workspace: Path, *, desktop_root: Path | None = None) -> None:
+        self._project = hashlib.sha256(os.fsencode(workspace.resolve())).hexdigest()
         self._graph = graph
         self._conn = graph._conn
         self._lock = graph._lock
@@ -157,6 +194,105 @@ class SQLiteDynamicOrganStore:
                  outcome.spinal_violation, outcome.observed_at, outcome.credited_weight,
                  memory_lesson if outcome.success and not outcome.spinal_violation else None),
             )
+
+    def save_routing_receipt(self, receipt: OrganRoutingReceipt) -> bool:
+        with self.transaction():
+            cursor = self._conn.execute("""
+                INSERT INTO organ_routing_receipts (
+                    project_key, root_task_id, task_id, organ_id, task_type, success, rework, duration_ms, steps, observed_at,
+                    evidence_code
+                ) VALUES (:project, :root_task_id, :task_id, :organ_id, :task_type, :success, :rework,
+                          :duration_ms, :steps, :observed_at, :evidence_code)
+                ON CONFLICT DO NOTHING
+            """, {**asdict(receipt), "project": self._project})
+            return cursor.rowcount == 1
+
+    def correct_routing_receipt(self, organ_id: str, root_task_id: str, corrected_at: str) -> bool:
+        with self.transaction():
+            cursor = self._conn.execute("""
+                UPDATE organ_routing_receipts SET corrected_at = ?
+                WHERE project_key = ? AND organ_id = ? AND root_task_id = ? AND success = 1 AND corrected_at IS NULL
+            """, (corrected_at, self._project, organ_id, root_task_id))
+            return cursor.rowcount == 1
+
+    def routing_stats(
+        self, task_type: str | None, *, window: int, organ_ids: tuple[str, ...] | None = None,
+    ) -> list[OrganRoutingStats]:
+        # On the dispatch path, seek just the newest rows of each eligible specialist's covering index.
+        if organ_ids is not None and task_type is not None:
+            groups = "SELECT DISTINCT :task_type AS task_type, value AS organ_id FROM json_each(:organ_ids)"
+        else:
+            groups = "SELECT DISTINCT task_type, organ_id FROM organ_routing_receipts WHERE project_key = :project"
+            if task_type is not None:
+                groups += " AND task_type = :task_type"
+        with self._lock:
+            rows = self._conn.execute(f"""
+                WITH requested AS ({groups}), recent AS (
+                    SELECT receipt.* FROM requested AS candidate CROSS JOIN organ_routing_receipts AS receipt
+                    WHERE receipt.sequence IN (
+                        SELECT sequence FROM organ_routing_receipts
+                        WHERE project_key = :project AND task_type = candidate.task_type AND organ_id = candidate.organ_id
+                        ORDER BY sequence DESC LIMIT :window
+                    )
+                )
+                SELECT task_type, organ_id, count(*) AS samples,
+                       sum(success AND corrected_at IS NULL) AS successes,
+                       sum(corrected_at IS NOT NULL) AS corrections, sum(rework) AS reworks,
+                       avg(duration_ms) AS mean_duration_ms, count(duration_ms) AS duration_samples,
+                       avg(steps) AS mean_steps, count(steps) AS step_samples,
+                       group_concat(DISTINCT CASE WHEN corrected_at IS NOT NULL THEN 'corrected'
+                                                  ELSE nullif(evidence_code, '') END) AS evidence_codes
+                FROM recent GROUP BY task_type, organ_id ORDER BY task_type, organ_id
+            """, {"project": self._project, "task_type": task_type, "window": window, "organ_ids": json.dumps(organ_ids)}).fetchall()
+        stats = []
+        for row in rows:
+            data = dict(row)
+            codes = data.pop("evidence_codes")
+            stats.append(OrganRoutingStats(**data, evidence_codes=tuple(sorted(codes.split(","))) if codes else ()))
+        return stats
+
+    def unmet_specialist_needs(self) -> list[tuple[str, int]]:
+        # One unsuccessful handoff and its successful replacement are a single resolved root.
+        # Bound the dashboard scan. The most recent two settled roots must both lack a delivery.
+        with self._lock:
+            rows = self._conn.execute("""
+                WITH recent AS (
+                    SELECT task_type, root_task_id, sequence FROM organ_routing_receipts
+                    WHERE project_key = :project ORDER BY sequence DESC LIMIT 512
+                ), roots AS (
+                    SELECT task_type, root_task_id, max(sequence) AS seq
+                    FROM recent GROUP BY task_type, root_task_id
+                ), ranked AS (
+                    SELECT *, row_number() OVER (PARTITION BY task_type ORDER BY seq DESC) AS rank FROM roots
+                )
+                SELECT task_type, max(seq) FROM ranked WHERE rank <= 2 AND NOT EXISTS (
+                    SELECT 1 FROM organ_routing_receipts AS other
+                    WHERE other.project_key = :project AND other.root_task_id = ranked.root_task_id
+                      AND ((other.success AND other.corrected_at IS NULL) OR other.evidence_code = 'boundary')
+                )
+                GROUP BY task_type HAVING count(*) = 2 ORDER BY max(seq) DESC
+            """, {"project": self._project}).fetchall()
+        return [(row[0], row[1]) for row in rows]
+
+    def growth_proposal_id(self, payload: str) -> str:
+        return hashlib.sha256((self._project + payload).encode()).hexdigest()
+
+    def reviewed_growth_ids(self, proposal_ids: list[str]) -> set[str]:
+        with self._lock:
+            rows = self._conn.execute("""
+                SELECT proposal_id FROM organ_growth_decisions
+                WHERE project_key = ? AND proposal_id IN (SELECT value FROM json_each(?))
+            """, (self._project, json.dumps(proposal_ids))).fetchall()
+        return {row[0] for row in rows}
+
+    def save_growth_decision(
+        self, proposal_id: str, kind: str, approved: bool, organ_id: str | None, decided_at: str,
+    ) -> None:
+        with self.transaction():
+            self._conn.execute("""
+                INSERT INTO organ_growth_decisions(project_key, proposal_id, kind, approved, organ_id, decided_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+            """, (self._project, proposal_id, kind, approved, organ_id, decided_at))
 
     def pending_memory_lessons(self, limit: int = 200) -> list[tuple[str, str, str]]:
         with self._lock:

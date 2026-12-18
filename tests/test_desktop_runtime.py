@@ -6,12 +6,15 @@ import os
 import sqlite3
 import sys
 import tempfile
+import tomllib
 import unittest
 from contextlib import closing
 from pathlib import Path
 from unittest.mock import patch
 
 import httpx
+from packaging.requirements import Requirement
+from packaging.utils import canonicalize_name
 
 from human_agent.adapters.credentials import RuntimeSettingsStore
 from human_agent.bootstrap import assemble_system
@@ -33,6 +36,94 @@ class Credentials:
 
 
 class DesktopSettingsTest(unittest.TestCase):
+    def test_workspace_only_setup_survives_restart_and_accepts_a_model_later(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = DesktopPaths.open(root / "app")
+            workspace = root / "project"
+            workspace.mkdir()
+            credentials = Credentials()
+            store = RuntimeSettingsStore(data.configuration, credentials)
+            self.assertFalse(store.read_public()["configured"])
+            with self.assertRaisesRegex(ValueError, "分开"):
+                store.save({"workspace": str(data.root)})
+
+            saved = store.save({"workspace": str(workspace), "peer_mode": "disabled"})
+            self.assertTrue(saved["configured"])
+            self.assertTrue(saved["restart_required"])
+            self.assertEqual(saved["model"], "")
+            self.assertFalse(saved["api_key_configured"])
+            self.assertEqual(credentials.values, {})
+
+            reopened = RuntimeSettingsStore(data.configuration, credentials)
+            self.assertTrue(reopened.read_public()["configured"])
+            self.assertIsNone(reopened.active()[1])
+            self.assertEqual(reopened.save({"sandbox": "native"})["sandbox"], "native")
+            with self.assertRaisesRegex(ValueError, "模型名称"):
+                reopened.save({"base_url": "http://127.0.0.1:11434/v1", "model": " "})
+            with self.assertRaisesRegex(ValueError, "API Key"):
+                reopened.save({"base_url": "https://example.test/v1", "model": "demo"})
+            self.assertTrue(reopened.read_public()["configured"])
+            updated = reopened.save({
+                "base_url": "https://example.test/v1", "model": "demo", "api_key": "later-secret",
+            })
+            self.assertTrue(updated["api_key_configured"])
+            self.assertEqual(updated["workspace"], str(workspace.resolve()))
+            self.assertEqual(updated["peer_mode"], "disabled")
+            self.assertEqual(reopened.active()[1], "later-secret")
+            self.assertNotIn("later-secret", data.configuration.read_text())
+            self.assertTrue(reopened.save({"clear_api_key": True})["configured"])
+            self.assertIsNone(reopened.active()[1])
+
+    def test_deferring_model_does_not_reactivate_a_key_left_by_an_old_installation(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = DesktopPaths.open(root / "app")
+            workspace = root / "project"
+            workspace.mkdir()
+            credentials = Credentials()
+            store = RuntimeSettingsStore(data.configuration, credentials)
+            store.save({"workspace": str(workspace), "api_key": "previous-secret"})
+            data.configuration.unlink()
+            self.assertIsNone(store.active()[1])
+            store.save({"workspace": str(workspace)})
+            self.assertIsNone(store.active()[1])
+            self.assertIn("previous-secret", credentials.values.values())
+            local = store.save({"base_url": "http://127.0.0.1:11434/v1", "model": "local-demo"})
+            self.assertTrue(local["configured"])
+            self.assertTrue(store.is_local_model(store.active()[0]))
+            self.assertFalse(local["api_key_configured"])
+
+    def test_returning_to_a_saved_provider_after_clearing_another_key(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = DesktopPaths.open(root / "app")
+            workspace = root / "project"
+            workspace.mkdir()
+            store = RuntimeSettingsStore(data.configuration, Credentials())
+            first = store.save({"workspace": str(workspace), "api_key": "first-key"})
+            store.save({"base_url": "https://second.test/v1", "api_key": "second-key"})
+            store.save({"clear_api_key": True})
+            store.save({"base_url": first["base_url"]})
+            self.assertEqual(store.active()[1], "first-key")
+
+    def test_desktop_lock_covers_runtime_and_bundled_extras(self):
+        root = Path(__file__).resolve().parents[1]
+        project = tomllib.loads((root / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        lock = (root / "desktop/scripts/requirements.lock").read_text(encoding="utf-8")
+        pinned = {}
+        for line in lock.splitlines():
+            if line and line[0].isalnum() and "==" in line:
+                name, version = line.split()[0].split("==")
+                pinned[canonicalize_name(name)] = version.rstrip(";")
+        extras = project["optional-dependencies"]
+        for raw in project["dependencies"] + extras["desktop"] + extras["microvm"]:
+            requirement = Requirement(raw)
+            with self.subTest(package=requirement.name):
+                version = pinned.get(canonicalize_name(requirement.name))
+                self.assertIsNotNone(version, f"Desktop lock missing {requirement.name}")
+                self.assertIn(version, requirement.specifier)
+
     def test_configuration_is_atomic_and_credentials_are_absent_from_disk_and_responses(self):
         with tempfile.TemporaryDirectory() as directory:
             temp = Path(directory)

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import re
 import selectors
 import shutil
 import subprocess
@@ -28,7 +29,8 @@ _PROXY_VARIABLES = tuple(
     name for key in ("HTTP_PROXY", "HTTPS_PROXY", "FTP_PROXY", "ALL_PROXY", "NO_PROXY")
     for name in (key, key.lower())
 )
-_ENTRYPOINT = 'printf "%s\n" "$1"; exec /usr/bin/timeout -k 1s "${2}s" /bin/sh -c "$3"'
+# Keep command diagnostics after the start marker even when Docker multiplexes stderr first.
+_ENTRYPOINT = 'exec 2>&1; printf "%s\n" "$1"; exec /usr/bin/timeout -k 1s "${2}s" /bin/sh -c "$3"'
 
 
 def _docker_query(docker: str, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -55,7 +57,7 @@ def _docker_ready(docker: str) -> bool:
     return _docker_query(docker, "image", "inspect", "--format", "{{.Id}}", IMAGE).returncode == 0
 
 
-def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: str, timeout_s: int) -> list[str]:
+def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: str, timeout_s: int, image: str = IMAGE) -> list[str]:
     return [
         docker, "run", "--rm", "--name", name, "--pull=never", "--init",
         "--network=none", "--ipc=none", "--cgroupns=private", "--read-only", "--user=65534:65534",
@@ -67,7 +69,7 @@ def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: st
         "--workdir=/workspace", "--env", "HOME=/tmp", "--env", "PYTHONDONTWRITEBYTECODE=1",
         # Docker's client otherwise injects proxy credentials from its configuration.
         *(arg for key in _PROXY_VARIABLES for arg in ("--env", f"{key}=")),
-        "--entrypoint=/bin/sh", IMAGE, "-c", _ENTRYPOINT, "human-agent", marker, str(timeout_s), command,
+        "--entrypoint=/bin/sh", image, "-c", _ENTRYPOINT, "human-agent", marker, str(timeout_s), command,
     ]
 
 
@@ -108,7 +110,7 @@ def _remove_container(docker: str, name: str) -> bool:
 
 
 def execute_workspace_command(
-    workspace: CommandWorkspace, command: str, *, timeout_s: int | None = None,
+    workspace: CommandWorkspace, command: str, *, timeout_s: int | None = None, pin_image: bool=False,
 ) -> tuple[str, CommandArtifact]:
     timeout_s = COMMAND_TIMEOUT if timeout_s is None else timeout_s
     if invalid_request(command, timeout_s):
@@ -121,6 +123,11 @@ def execute_workspace_command(
     try:
         if not _docker_ready(docker):
             return command_refusal(command, unavailable)
+        image=IMAGE
+        if pin_image:
+            image=_docker_query(docker,"image","inspect","--format","{{.Id}}",IMAGE).stdout.strip()
+            if not re.fullmatch(r"sha256:[0-9a-f]{64}",image):
+                return command_refusal(command, unavailable)
     except (OSError, subprocess.TimeoutExpired):
         return command_refusal(command, unavailable)
 
@@ -130,7 +137,7 @@ def execute_workspace_command(
     try:
         with workspace.snapshot() as snapshot:
             try:
-                exit_code, raw = _read_output(_invocation(docker, name, snapshot, marker, command, timeout_s), timeout_s)
+                exit_code, raw = _read_output(_invocation(docker, name, snapshot, marker, command, timeout_s, image), timeout_s)
             finally:
                 removed = _remove_container(docker, name)
     except WorkspaceBoundaryError as exc:
@@ -145,6 +152,8 @@ def execute_workspace_command(
     if not started:
         return command_refusal(command, unavailable)
     artifact: CommandArtifact = {"executed": True, "exit_code": exit_code, "command": command}
+    if pin_image:
+        artifact["image"]=image
     if exit_code is None:
         return "容器命令超时，已清理容器。", artifact
     return f"[exit_code={exit_code}]\n{stdout.strip()[:3500]}", artifact

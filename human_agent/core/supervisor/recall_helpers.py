@@ -122,9 +122,9 @@ def build_context_pack(
         neuron = lit_habits.get(hid)
         if neuron is not None and hid not in seen_habits:
             seen_habits.add(hid)
-            habits.append(HabitContextItem(neuron.title, neuron.core_summary, neuron.doc_path))
+            habits.append(HabitContextItem(neuron.title, neuron.core_summary, neuron.doc_path, neuron.neuron_id))
     if new_habit is not None and new_habit.neuron_id not in seen_habits:
-        habits.append(HabitContextItem(new_habit.title, new_habit.core_summary, new_habit.doc_path))
+        habits.append(HabitContextItem(new_habit.title, new_habit.core_summary, new_habit.doc_path, new_habit.neuron_id))
     habits = habits[:3]
 
     paths = [path for note in reversed(desktop.recalled_notes) for path in note.artifact_paths]

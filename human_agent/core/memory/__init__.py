@@ -1,6 +1,6 @@
 """Public entrypoint for HCME v2 core memory engine."""
 
-from .engine import HippocampalMemoryEngine
+from .engine import HippocampalMemoryEngine, stated_choices
 from .markdown_codec import (
     SYNC_END,
     SYNC_START,
@@ -12,7 +12,7 @@ from .markdown_codec import (
 )
 
 __all__ = [
-    "HippocampalMemoryEngine",
+    "HippocampalMemoryEngine", "stated_choices",
     "SYNC_END",
     "SYNC_START",
     "parse_memory_markdown",

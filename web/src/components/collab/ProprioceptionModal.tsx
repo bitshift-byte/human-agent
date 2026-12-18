@@ -224,11 +224,16 @@ export function ProprioceptionModal({
                     )}
                   </dd>
 
-                  <dt className="text-[var(--fg-secondary)]">隔离分支</dt>
+                  <dt className="text-[var(--fg-secondary)]">执行位置</dt>
                   <dd className="flex items-center gap-1 truncate font-mono text-[11px] text-[var(--fg-primary)]" title={selectedStep.branch_name ?? ""}>
                     <GitBranch className="size-3 shrink-0 text-[var(--fg-muted)]" />
-                    <span className="truncate">{selectedStep.branch_name ?? "主工作区只读"}</span>
+                    <span className="truncate">{selectedStep.branch_name ?? (selectedStep.expected_result === "file" ? "工作区产物目录" : "主工作区只读")}</span>
                   </dd>
+
+                  {selectedStep.source_needed && <>
+                    <dt className="text-[var(--fg-secondary)]">核对材料</dt>
+                    <dd className="max-h-24 overflow-y-auto whitespace-pre-line break-all font-mono text-[11px]">{selectedStep.source_needed}</dd>
+                  </>}
 
                   <dt className="text-[var(--fg-secondary)]">负责文件</dt>
                   <dd className="flex flex-wrap gap-1 font-mono text-[11px]">

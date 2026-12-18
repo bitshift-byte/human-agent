@@ -139,6 +139,7 @@ class ChatApproval:
     allow_session_grant: bool = False
     decision_feedback: str | None = None
     grant_scope: Literal["once", "session_rule"] | None = None
+    resolved_at: str | None = None
 
 
 @dataclass(slots=True)
@@ -156,6 +157,13 @@ class ChatTurn:
     approvals: list[ChatApproval] = field(default_factory=list)
     attachments: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+
+    @property
+    def effective_text(self) -> str:
+        if not self.attachments:
+            return self.user_text
+        files = "\n".join(f"- {item['name']} ({item['rel_path']})" for item in self.attachments)
+        return f"{self.user_text}\n\n[附带文件]\n{files}"
 
     @property
     def pending_approvals(self) -> int:

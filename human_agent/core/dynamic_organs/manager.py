@@ -16,26 +16,15 @@ from human_agent.contracts import (
 )
 from human_agent.ports import DynamicOrganStore
 
+from .capabilities import PROFILE_TOOLS, default_runtime_backend
 from .cli_policy import validate_cli_runtime_config
 from .config import merge_runtime_config, require_secret_free
+from .growth import SpecialistGrowth
 from .plasticity import WRITE_RESULTS, OrganPlasticityEngine
+from .routing import AdaptiveOrganRouter
 
 Profile = OrganCapabilityProfile
 Status = OrganLifecycleStatus
-_READ = frozenset({"list_workspace_dir", "rg_search", "read_file_slice", "view_file_outline"})
-_AUXILIARY = frozenset({"request_missing_input", "confirm_task_source"})
-_ECOSYSTEM_TOOLS = frozenset({
-    "mcp_search_tools", "mcp_call_tool", "skill_search", "skill_load", "skill_read_reference",
-    "organ_memory_recall",
-})
-PROFILE_TOOLS = {
-    Profile.RESEARCH_READONLY: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS | {"fetch_webpage_text", "web_search"},
-    Profile.WORKSPACE_INSPECT: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS,
-    Profile.ENGINEERING_SANDBOX: _READ | _AUXILIARY | _ECOSYSTEM_TOOLS | {
-        "apply_patch", "write_workspace_file", "run_workspace_command", "save_organ_memory",
-    },
-    Profile.CLI_DELEGATE: frozenset(),
-}
 CLI_BACKENDS = frozenset({"codex", "claude_code", "opencode"})
 MAX_TRIAL_ORGANS = 5
 MAX_LIVE_DYNAMIC_ORGANS = 20
@@ -139,13 +128,6 @@ def validate_proposal(raw: Mapping) -> SpecialistProposal:
     )
 
 
-def effective_tools(spec: DynamicOrganSpec) -> frozenset[str]:
-    allowed = PROFILE_TOOLS[spec.capability_profile]
-    if not spec.allowed_tools:
-        return allowed
-    return (allowed & frozenset(spec.allowed_tools)) | {"request_missing_input"}
-
-
 class DynamicOrganManager:
     def __init__(
         self, store: DynamicOrganStore, *, cli_backends: Collection[str] = (),
@@ -157,6 +139,8 @@ class DynamicOrganManager:
         if auto_spawn not in {"auto", "confirm", "off"}:
             raise ValueError("HUMAN_AGENT_AUTO_SPAWN_ORGAN 请选择 auto、confirm 或 off。")
         self.store = store
+        self.routing = AdaptiveOrganRouter(store)
+        self.growth = SpecialistGrowth(self)
         self.auto_spawn = auto_spawn
         self.auto_spawn_cli = auto_spawn_cli
         self.plasticity = OrganPlasticityEngine()
@@ -216,7 +200,7 @@ class DynamicOrganManager:
         if not isinstance(value, str) or (
             (profile == Profile.CLI_DELEGATE and value not in self._cli_backends)
             or (profile != Profile.CLI_DELEGATE
-                and value != ("builtin_code" if profile == Profile.ENGINEERING_SANDBOX else "langgraph"))
+                and value != default_runtime_backend(profile))
         ):
             raise ValueError("能力模板与可用执行器不匹配。")
         return value
@@ -258,7 +242,7 @@ class DynamicOrganManager:
         proposal = validate_proposal(values)
         pinned = _flag(values.get("pinned", True))
         profile = proposal.capability_profile
-        default_backend = "builtin_code" if profile == Profile.ENGINEERING_SANDBOX else "langgraph"
+        default_backend = default_runtime_backend(profile)
         backend = self._runtime_backend(values.get("runtime_backend", default_backend), profile)
         allowed = _allowed_tools(values.get("allowed_tools", []), profile)
         config = None
@@ -341,19 +325,25 @@ class DynamicOrganManager:
         if self.auto_spawn == "confirm" and not approved:
             raise SpawnRejected("需要人工批准生成试用专员。")
         with self.store.transaction():
-            proposal, backend = self.check_trial(proposal, expected_result=expected_result, read_only=read_only)
-            if self._check_config_secrets:
-                self._check_config_secrets({
-                    "display_name": proposal.display_name, "topic_key": proposal.topic_key,
-                    "trigger_cues": proposal.trigger_cues, "core_summary": proposal.core_summary,
-                })
-            spec = self._create(
-                proposal, origin=OrganOrigin.BRAIN_GENERATED, status=Status.TRIAL, weight=0.62,
-                pinned=False, backend=backend, tools=[],
-                config=OrganRuntimeConfig(skills=SkillBindingConfig(mode="none"), mcp=McpBindingConfig(mode="none")),
-            )
+            spec = self._create_checked_trial(proposal, expected_result=expected_result, read_only=read_only)
         self.changed()
         return spec
+
+    def _create_checked_trial(
+        self, proposal: SpecialistProposal, *, expected_result: str, read_only: bool = False,
+    ) -> DynamicOrganSpec:
+        """Called only after authorization, inside the registry transaction."""
+        proposal, backend = self.check_trial(proposal, expected_result=expected_result, read_only=read_only)
+        if self._check_config_secrets:
+            self._check_config_secrets({
+                "display_name": proposal.display_name, "topic_key": proposal.topic_key,
+                "trigger_cues": proposal.trigger_cues, "core_summary": proposal.core_summary,
+            })
+        return self._create(
+            proposal, origin=OrganOrigin.BRAIN_GENERATED, status=Status.TRIAL, weight=0.62,
+            pinned=False, backend=backend, tools=[],
+            config=OrganRuntimeConfig(skills=SkillBindingConfig(mode="none"), mcp=McpBindingConfig(mode="none")),
+        )
 
     def mark_used(self, organ_id: str) -> None:
         with self.store.transaction():
@@ -383,6 +373,7 @@ class DynamicOrganManager:
 
     def correct_outcome(self, organ_id: str, root_task_id: str) -> None:
         with self.store.transaction():
+            self.routing.correct(organ_id, root_task_id)
             spec = self.get_spec(organ_id)
             receipt = self.store.get_outcome(organ_id, root_task_id)
             if not spec or spec.status not in ROUTABLE_ORGAN_STATUSES or not receipt or not receipt.success:

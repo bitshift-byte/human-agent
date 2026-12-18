@@ -6,7 +6,7 @@ import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
-from typing import Any, ClassVar
+from typing import Any, ClassVar, Literal
 
 
 def utc_now_iso() -> str:
@@ -48,6 +48,7 @@ class Neuron:
     activation_count: int = 0
     last_activated_at: str | None = None
     retired_at: str | None = None
+    habit_origin: Literal["unknown", "explicit", "inferred", "demo"] = "unknown"
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)

@@ -1,0 +1,8 @@
+{
+  "source_id": "qa-threshold",
+  "title": "青岚阈值验收",
+  "summary": "测试目标阈值应为 19，验收未通过。请核对证据，若需修改，仅提出将 config/rollout.json 中 threshold 从 17 改为 19 的建议，待用户决定。",
+  "severity_hint": 0.98,
+  "incident_key": "qa-proposal-01",
+  "evidence_path": "test-results.json"
+}

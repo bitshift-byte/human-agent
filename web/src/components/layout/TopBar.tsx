@@ -117,8 +117,9 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
 
         {onOpenRuntimeSettings && (
           <ActionTooltip label="桌面设置">
-            <Button variant="ghost" size="icon" aria-label="桌面设置" onClick={onOpenRuntimeSettings}>
+            <Button variant="ghost" aria-label="桌面设置" onClick={onOpenRuntimeSettings}>
               <Settings2 className="h-4 w-4" strokeWidth={1.75} />
+              <span className="hidden sm:inline">桌面设置</span>
             </Button>
           </ActionTooltip>
         )}

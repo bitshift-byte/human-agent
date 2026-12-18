@@ -23,7 +23,7 @@ class CliHandsOrgan:
         out = await self._runtime.run_ticket(ticket, self._skill_path.read_text(encoding="utf-8"))
         return OrganResult(
             task_id=ticket.task_id, organ_id=self.organ_id, success=out.success,
-            one_line_summary=out.one_line_summary, detail_file_path=out.trace_file_path,
+            one_line_summary=out.one_line_summary, detail_file_path=out.trace_file_path, steps_taken=out.steps_taken, command_digest=out.command_digest,
             lamp=(
                 SignalLamp.YELLOW
                 if out.success or out.needs_input or out.merge_approved is False or out.baseline_approved is False

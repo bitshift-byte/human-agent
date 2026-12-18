@@ -1,0 +1,4 @@
+{
+  "exit_code": 1,
+  "summary": "配置校验失败。config/rollout.json 的 threshold 实际为 17，验收要求为 19。其他字段正确。"
+}

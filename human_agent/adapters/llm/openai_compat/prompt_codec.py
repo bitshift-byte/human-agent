@@ -89,6 +89,8 @@ def build_review_messages(
             "客观失败、用户拒绝或未实际合并，不得声称成功。merge_completed 由程序确认实际合并，"
             "verification_passed 为 true 表示指定的验收已在隔离环境真实通过。"
             "两者均为 true 且改动匹配目标时直接交付，无需重复合并或复跑同一验收。"
+            "合并范围依据 changed_files（最多展示八项），审批记录由界面保留，不要求用户或专员找内部日志。"
+            "未指定验收命令时 verification_passed 可为空，不能据此声称已运行测试。"
             "若结果完整，deliver 并直接给用户简洁结论和可交付内容，先写核心结果。"
             "当 report.deliverable_text 包含专员产出的有价值内容（如报告、统计表格、分析、结论或建议）时，"
             "user_reply 必须直接把这些核心结果与关键数据/表格/建议完整清晰地呈现给用户，不能只回复‘已完成编排/步骤’等过程套话。"
@@ -101,6 +103,7 @@ def build_review_messages(
             "capability_profile、5 至 10 个 trigger_cues、core_summary、skill_markdown。工具及模板还有程序闸门。"
             "已停止时如实汇报。工作区文件和运行日志见任务详情。"
             "仅输出一个 JSON 对象，action 为字符串，其他字段用 user_reply、followup_instruction、target_organ、gap_reason。"
+            "gap_reason 只写尚缺的证据，限 120 字，无缺口时留空。完整结论写在 user_reply 中。"
         )},
         {"role": "user", "content": json.dumps(
             {"report": packet.to_dict(), "allowed_actions": sorted(allowed), "available_organs": candidates},
@@ -120,9 +123,14 @@ class LimbStepArgs(BaseModel):
     organ_id: NonBlank
     instruction: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=4000)]
     depends_on: list[NonBlank] = Field(default_factory=list, description="必须先完成的步骤名")
-    scope_paths: list[NonBlank] = Field(default_factory=list, max_length=30, description="仓库相对路径")
-    expected_result: Literal["inspect", "code_change", "verify"] = "code_change"
-    verify_command: Annotated[str, StringConstraints(max_length=8000)] | None = None
+    source_needed: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=3000)] | None = Field(
+        default=None, description="本步必读原文的完整相对路径，多个用换行分隔。无需读原文则填 null。")
+    scope_paths: list[NonBlank] = Field(default_factory=list, max_length=30,
+        description="仅填写本步输出。file 逐个列出 data/artifacts/ 下的完整文件名，inspect 留空。")
+    expected_result: Literal["inspect", "file", "code_change", "verify"] = Field(
+        default="code_change", description="必填。阅读和独立复核用 inspect，报告表格用 file，修改源码用 code_change，命令验收用 verify。")
+    verify_command: Annotated[str, StringConstraints(max_length=8000)] | None = Field(
+        default=None, description="仅 verify 必须提供实际验收命令，其他步骤填 null。")
     on_failure_retry_step: NonBlank | None = Field(default=None, description="验收失败时回打的上游写步骤")
     max_retries: int = Field(default=1, ge=0, le=3)
 
@@ -334,7 +342,7 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
             "type": "function",
             "function": {
                 "name": "memory_fetch",
-                "description": "仅在需要查看当前任务记忆卡或近 72 小时背景中 `mem://ep/...` 指针背后的"
+                "description": "仅在需要查看当前任务记忆卡或自动关联的背景中 `mem://ep/...` 指针背后的"
                                "精确原文、代码或文件路径时单独调用，按 URI 无损还原原始对话记录。",
                 "parameters": MemoryFetchArgs.model_json_schema(),
             },
@@ -350,7 +358,13 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
         })
     if desktop.plan_organ_ids and not _GREETING.fullmatch(desktop.current_input.strip()):
         schema = DispatchPlanArgs.model_json_schema()
-        schema["$defs"]["LimbStepArgs"]["properties"]["organ_id"]["enum"] = sorted(desktop.plan_organ_ids)
+        step_schema = schema["$defs"]["LimbStepArgs"]
+        step_schema["properties"]["organ_id"]["enum"] = sorted(desktop.plan_organ_ids)
+        step_schema["required"].append("expected_result")
+        field = step_schema["properties"]["expected_result"]
+        field.pop("default", None)
+        if desktop.protected_project:
+            field["enum"].remove("code_change")
         if habits:
             schema["properties"]["applied_habit_ids"]["items"]["enum"] = sorted(habits)
         tools.append({
@@ -359,7 +373,7 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
                 "name": "dispatch_plan",
                 "description": "提交多专员编排。无依赖的步骤并行。并行写操作必须使用互不重叠的 scope_paths。"
                                "需要接力时显式填写 depends_on。只有存在下游依赖的步骤可写交接备忘。"
-                               "需要多名写专员共享接口时，安排依赖它们的汇总或验收步骤。统一验收后等待合并批准。",
+                               "文档使用 file 和 inspect。只有修改源码才走 Git 合并批准。",
                 "parameters": schema,
             },
         })
@@ -459,11 +473,18 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
     if desktop.plan_organ_ids and not greeting:
         system += (
             "\n用户指定多个专员、串行接力或并行执行时使用 dispatch_plan。"
-            "没有指定外部助手时，可用多个 organ_code_hands 并行写不同文件。为并行写步骤给出互不重叠的 scope_paths。"
+            "文档和数据分析只用内置 organ_search_eyes、organ_code_hands。先 inspect 调查，分阶段时用 depends_on 保证顺序。"
+            "每步 source_needed 只列本步要读的完整路径，每行一份，不含未来阶段材料或本步输出。"
+            "用 file 保存报告、表格和规则。每个输出仅写一次，scope_paths 逐一列出 data/artifacts/ 下的 .md、.csv、.txt、.json 或 .tsv 文件名。"
+            "另起 inspect 步骤独立读回核对，明确依赖上游文件。文档步骤只有读取、原文核对、交接及新建产物工具，不能执行脚本、修改代码或覆盖文件。最后安排一个依赖全部成品的独立 inspect，并列出成品和必要原文。需要源码核对时明确列出授权的源码路径。若验收指出问题，程序会安排一次新版本修订和复验。"
+            "用户未指定输出路径时，优先使用 document_output_dir。"
+            "只有运行实际验收命令才用 verify。为并行写步骤给出互不重叠的 scope_paths。"
             "相关偏好中有已验证的专员协作顺序时，任务适用即可复用。"
             "用户给出联合验收命令时原样填写编排级 verify_command。"
             "只有明确需要验收失败后续修时才填写 on_failure_retry_step。"
         )
+        if desktop.protected_project:
+            system += "\n工作区包含正在运行的应用。禁止改源码，若用户要修改代码请提示使用独立项目。普通文档可正常交付。"
     if desktop.recall_available and not greeting:
         system += (
             "\n用户指代历史、要求继续讲解或把上文改成图，而近期对话和已挂载背景缺少对应内容时，"
@@ -476,7 +497,7 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
         )
     if desktop.memory_fetch_available and not greeting:
         system += (
-            "\n需要还原记忆卡或近 72 小时背景中 `mem://ep/...` 指针的完整原始对话、代码片段或精确参数时，"
+            "\n需要还原记忆卡或自动关联的背景中 `mem://ep/...` 指针的完整原始对话、代码片段或精确参数时，"
             "单独调用 memory_fetch。"
         )
     if desktop.schedules_available and not greeting:
@@ -532,13 +553,21 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
                     f"- [{age_label} · {ep.get('reason', '近期相关')} · mem://ep/{ep.get('episode_id', '')}] "
                     f"{ep.get('summary', '')}"
                 )
-            history_sections.append("【近 72 小时自动关联的相关背景】\n" + "\n".join(ep_lines))
+            history_sections.append("【自动关联的相关背景】\n" + "\n".join(ep_lines))
 
         active_facts = mc.get("active_facts") or []
         if active_facts:
             fact_lines = [f"- {f.get('fact_text', '')}" for f in active_facts[:8] if f.get("fact_text")]
             if fact_lines:
                 history_sections.append("【当前生效的双时态事实】\n" + "\n".join(fact_lines))
+
+        historical = [
+            f"- [已失效，{fact.get('valid_from') or '起始时间未知'} 至 {fact['valid_until']}] {fact['fact_text']}"
+            for fact in (mc.get("historical_facts") or [])[:4]
+            if fact.get("valid_until") and fact.get("fact_text")
+        ]
+        if historical:
+            history_sections.append("【历史事实，仅供回顾，不能作为当前约束】\n" + "\n".join(historical))
 
     if desktop.recalled_notes and not greeting:
         notes = [
@@ -563,6 +592,8 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
         "recent_turns": [] if greeting else desktop.recent_turns,
         "current_input": desktop.current_input,
     }
+    if desktop.plan_organ_ids and not greeting and re.fullmatch(r"[a-zA-Z0-9_-]{8,96}", desktop.request_id or ""):
+        user_payload["document_output_dir"] = f"data/artifacts/{desktop.request_id[:12]}/"
     if not greeting and desktop.topic_title:
         user_payload["current_topic"] = desktop.topic_title
     if not greeting and desktop.current_goal:
@@ -718,7 +749,8 @@ def parse_response(message: ChatCompletionMessage, desktop: DesktopSnapshot) -> 
                     raise ValueError("每轮只能提交一次可用的编排或单独工单")
                 plan_args = DispatchPlanArgs.model_validate_json(call.function.arguments)
                 plan_steps = [LimbStepSpec(**step.model_dump()) for step in plan_args.steps]
-                validate_limb_steps(plan_steps, desktop.plan_organ_ids)
+                validate_limb_steps(plan_steps, desktop.plan_organ_ids, verify_command=plan_args.verify_command,
+                                    protected_project=desktop.protected_project)
             elif name == "remember_habit":
                 if not is_remember_request(desktop.current_input):
                     raise ValueError("只有用户明确要求保存长期偏好时才能调用 remember_habit")

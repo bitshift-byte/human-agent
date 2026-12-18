@@ -171,7 +171,14 @@ export function SettingsPage() {
     setError("");
     setSaveToast("");
     try {
-      const providersPayload = snapshot.providers.map((p) => {
+      const providersPayload = snapshot.providers.filter((p) => {
+        if (!snapshot.desktop_mode || p.provider_id !== "primary") return true;
+        const draft = providerDrafts[p.provider_id];
+        return draft && (
+          draft.clear_api_key || Boolean(draft.api_key.trim()) ||
+          draft.model.trim() !== p.model || draft.base_url.trim() !== p.base_url
+        );
+      }).map((p) => {
         const d = providerDrafts[p.provider_id];
         return {
           provider_id: p.provider_id,
@@ -318,7 +325,9 @@ export function SettingsPage() {
                           API 密钥与模型路由
                         </h2>
                         <p className="text-[13px] text-[var(--fg-secondary)]">
-                          密钥仅保存在本地受保护配置文件中，用于驱动 Supervisor 大脑与各 ReAct 专员器官。
+                          {snapshot.desktop_mode
+                            ? "主模型密钥保存在系统凭据库中。更改模型后，请重启桌面应用。"
+                            : "密钥仅保存在本地受保护配置文件中，用于驱动 Supervisor 大脑与各 ReAct 专员器官。"}
                         </p>
                       </div>
                       <Button type="button" size="xs" variant="secondary" onClick={() => void loadAll()}>

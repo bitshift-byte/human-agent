@@ -30,6 +30,8 @@ from human_agent.core.skill_evolution import (
 )
 from human_agent.ports import SkillDraftStore, SkillRegistryPort
 
+from .skill_growth import VerifiedSkillGrowth, is_growth
+
 _LOG = logging.getLogger(__name__)
 _SAFE_DIR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
 _TRACE_DIGEST_LIMIT = 3500
@@ -79,7 +81,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
         os.replace(tmp.name, path)
 
 
-class TrajectorySkillDistiller:
+class TrajectorySkillDistiller(VerifiedSkillGrowth):
     """Sleep-time distiller that converts verified/failing traces into pending SKILL.md drafts."""
 
     def __init__(
@@ -95,6 +97,7 @@ class TrajectorySkillDistiller:
         model: str | None = None,
         semantic_refiner: Callable[[SkillDraftProposal, dict[str, Any]], str | None] | None = None,
     ) -> None:
+        super().__init__(workspace_dir, draft_store)
         self._logs_dir = Path(logs_dir)
         self._draft_store = draft_store
         self._workspace_dir = Path(workspace_dir)
@@ -197,7 +200,7 @@ class TrajectorySkillDistiller:
             raw_traces[path.name] = raw
             ev = extract_trace_evidence(raw, path.name)
             evidences.append(ev)
-            processed_outcomes.append((path.name, "succeeded" if ev.succeeded else "failed"))
+            processed_outcomes.append((path.name, ev.verification_status))
 
         if not processed_outcomes:
             return []
@@ -220,10 +223,11 @@ class TrajectorySkillDistiller:
         return refined_proposals
 
     def list_drafts(self, *, status: SkillDraftStatus | None = None) -> list[SkillDraftProposal]:
-        return self._draft_store.list_drafts(status=status)
+        return [d for d in self._draft_store.list_drafts(status=status) if not is_growth(d)]
 
     def get_draft(self, draft_id: str) -> SkillDraftProposal | None:
-        return self._draft_store.get_draft(draft_id)
+        draft = self._draft_store.get_draft(draft_id)
+        return None if draft and is_growth(draft) else draft
 
     def _safe_managed_skill_path(self, skill_id: str) -> Path:
         safe_id = sanitize_skill_id(skill_id)
@@ -258,7 +262,7 @@ class TrajectorySkillDistiller:
         return None
 
     def approve_draft(self, draft_id: str, *, note: str | None = None) -> SkillDraftProposal:
-        draft = self._draft_store.get_draft(draft_id)
+        draft = self.get_draft(draft_id)
         if draft is None:
             raise KeyError(f"找不到技能草案：{draft_id}")
         if draft.status != "pending":
@@ -300,7 +304,7 @@ class TrajectorySkillDistiller:
         )
 
     def reject_draft(self, draft_id: str, *, note: str | None = None) -> SkillDraftProposal:
-        draft = self._draft_store.get_draft(draft_id)
+        draft = self.get_draft(draft_id)
         if draft is None:
             raise KeyError(f"找不到技能草案：{draft_id}")
         if draft.status != "pending":

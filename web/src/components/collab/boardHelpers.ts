@@ -20,6 +20,9 @@ export function getStepRoleLabel(step: Pick<MergedStep, "read_only" | "expected_
   if (!step.read_only && step.expected_result === "code_change") {
     return { label: "修改代码", isWrite: true };
   }
+  if (!step.read_only && step.expected_result === "file") {
+    return { label: "交付文件", isWrite: true };
+  }
   if (step.expected_result === "verify") {
     return { label: "测试验证", isWrite: false };
   }
@@ -60,6 +63,7 @@ export interface MergedStep {
   instruction: string;
   depends_on: string[];
   scope_paths: string[];
+  source_needed: string | null;
   expected_result: string;
   verify_command: string | null;
   on_failure_retry_step: string | null;
@@ -96,6 +100,7 @@ export function mergePlanSteps(board: PlanBoardSnapshot): MergedStep[] {
       depends_on: spec?.depends_on ?? [],
       scope_paths: (rec?.scope_paths?.length ? rec.scope_paths : spec?.scope_paths) ?? [],
       expected_result: spec?.expected_result ?? "code_change",
+      source_needed: spec?.source_needed ?? null,
       verify_command: spec?.verify_command ?? null,
       on_failure_retry_step: spec?.on_failure_retry_step ?? null,
       max_retries: spec?.max_retries ?? 1,
@@ -156,7 +161,7 @@ export function scopePathsOverlap(a: string, b: string): boolean {
 }
 
 export function countParallelScopeOverlaps(steps: MergedStep[]): number {
-  const writers = steps.filter((s) => !s.read_only && s.expected_result === "code_change");
+  const writers = steps.filter((s) => getStepRoleLabel(s).isWrite);
   const layers = computeStepLayers(steps);
   const layerOf = new Map<string, number>();
   layers.forEach((group, idx) => group.forEach((s) => layerOf.set(s.step_id, idx)));

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from human_agent.contracts import (
     ROUTABLE_ORGAN_STATUSES,
@@ -43,13 +43,29 @@ class SpreadingActivator:
     def activate(
         self, store: GraphStore, cue_text: str, top_k: int = 3,
         *, organ_specs: Mapping[str, DynamicOrganSpec] | None = None, local_only: bool = False,
+        rank_candidates: Callable[[list[ActivatedNode]], list[ActivatedNode]] | None = None,
     ) -> ActivationTrace:
         organ_specs = organ_specs or {}
         inactive = {organ_id for organ_id, spec in organ_specs.items() if spec.status not in ROUTABLE_ORGAN_STATUSES}
         t0 = time.perf_counter()
         search = getattr(store, "search_local_dendrite_seeds", None) if local_only else store.search_dendrite_seeds
         semantic_hits = search(cue_text, limit=self._CANDIDATE_LIMIT) if search else {}
-        neuron_map = {n.neuron_id: n for n in store.get_neurons(semantic_hits) if n.retired_at is None and n.neuron_id not in inactive}
+        def eligible(ids: set[str]) -> dict[str, Neuron]:
+            nodes = {n.neuron_id: n for n in store.get_neurons(ids - inactive)
+                     if n.retired_at is None and n.neuron_id not in inactive}
+            if rank_candidates:
+                habits = [ActivatedNode(n, 0.0) for n in nodes.values() if n.neuron_type == NeuronType.HABIT]
+                if habits:
+                    live = {item.neuron.neuron_id for item in rank_candidates(habits)}
+                    for item in habits:
+                        key = item.neuron.neuron_id
+                        if key not in live:
+                            inactive.add(key)
+                            nodes.pop(key, None)
+            return nodes
+
+        # Disabled habits cannot seed or relay energy, including review-only gap checks.
+        neuron_map = eligible(set(semantic_hits))
 
         # Score exact cues only within the store's indexed candidate set.
         query_lower = cue_text.lower()
@@ -76,10 +92,7 @@ class SpreadingActivator:
                 break
             synapses = store.get_adjacent_synapses(frontier, limit_per_direction=self._EDGES_PER_DIRECTION)
             neighbor_ids = {node_id for syn in synapses for node_id in (syn.from_id, syn.to_id)}
-            neuron_map.update({
-                n.neuron_id: n for n in store.get_neurons(neighbor_ids - neuron_map.keys())
-                if n.retired_at is None and n.neuron_id not in inactive
-            })
+            neuron_map.update(eligible(neighbor_ids - neuron_map.keys()))
             adj: dict[str, list[tuple[str, Synapse, float]]] = defaultdict(list)
             for syn in synapses:
                 if syn.is_habit_feedback:
@@ -129,7 +142,7 @@ class SpreadingActivator:
         ranked = sorted(
             ((nid, val) for nid, val in energy.items() if val >= 0.18 and nid in neuron_map),
             key=lambda item: (-item[1], item[0]),
-        )[: max(0, min(top_k, 3))]
+        )[: self._CANDIDATE_LIMIT]
 
         top_nodes = [
             ActivatedNode(
@@ -140,6 +153,9 @@ class SpreadingActivator:
             for nid, val in ranked
         ]
 
+        if rank_candidates and top_k > 0 and any(n.neuron.neuron_type == NeuronType.HABIT for n in top_nodes):
+            top_nodes = rank_candidates(top_nodes)
+        top_nodes = top_nodes[:max(0, min(top_k, 3))]
         if top_nodes:
             store.record_activation([item.neuron.neuron_id for item in top_nodes], utc_now_iso())
 

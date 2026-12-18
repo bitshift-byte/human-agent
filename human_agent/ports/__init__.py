@@ -1,10 +1,13 @@
 """Public abstract port sockets."""
 
+from .acceptance import AcceptancePort
+from .publication import PublicationPort
 from .assistant import IMGatewayPort, MemoryMarkdownPort, UserSchedulePort
 from .command_sandbox import CommandSandboxPort, CommandWorkspace
 from .conversation_store import ConversationStore
 from .dynamic_organ_store import DynamicOrganStore
 from .embedder import EmbeddingProvider
+from .goals import GoalPlanner
 from .graph_store import GraphStore
 from .llm_client import LLMClient, ObservationAppraiser, OrganResultReviewer, TopicRouter
 from .mcp_client import MCPConfigStore, MCPRegistryPort
@@ -27,6 +30,7 @@ from .subagent_runtime import CliTicketRuntime, SubAgentRuntime, TicketRuntime
 from .worktree import WorktreeError, WorktreeManagerPort
 
 __all__ = [
+    "AcceptancePort", "PublicationPort",
     "CommandSandboxPort",
     "CommandWorkspace",
     "CredentialStore",
@@ -36,6 +40,7 @@ __all__ = [
     "ConversationStore",
     "CliTicketRuntime",
     "EmbeddingProvider",
+    "GoalPlanner",
     "GraphStore",
     "DynamicOrganStore",
     "OrganResultReviewer",
@@ -70,3 +75,7 @@ __all__ = [
     "WorktreeError",
     "WorktreeManagerPort",
 ]
+from .cognition import CognitionJournal, ObservationReader
+from .trials import TrialRunner
+
+__all__ += ["TrialRunner"]

@@ -7,16 +7,19 @@ import json
 import os
 import sqlite3
 import tempfile
+import threading
 import unittest
 from contextlib import AsyncExitStack, closing
 from pathlib import Path
 from unittest.mock import patch
+from uuid import uuid4
 
 import httpx
 
 from human_agent.bootstrap import assemble_system
 from human_agent.contracts import (
-    ActionType, ActiveTaskItem, BrainDecision, ChatReply, ChatTurn, EventKind, NeuralEvent, OrganResult, SignalLamp,
+    ActionType, ActiveTaskItem, BrainDecision, ChatReply, ChatTurn, EventKind, NeuralEvent, OrganResult,
+    RecalledContextItem, SignalLamp,
 )
 
 
@@ -69,6 +72,314 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
         response = await client.get(f"/api/sessions/{session}")
         self.assertEqual(response.status_code, 200, response.text)
         return response.json()["turns"]
+
+    async def test_different_sessions_run_concurrently_but_turns_and_cancellation_stay_scoped(self):
+        bundle, client = await self.start()
+        entered = {key: asyncio.Event() for key in ("a", "b", "next")}
+        release = asyncio.Event()
+
+        async def decide(desktop):
+            entered[desktop.current_input].set()
+            if desktop.current_input != "next":
+                await release.wait()
+            return BrainDecision(ActionType.REPLY_NOW, "收到 " + desktop.current_input)
+
+        bundle.brain._llm.decide = decide
+        try:
+            for name in ("alpha", "beta"):
+                await self.create(client, name)
+            await self.send(client, "alpha", "a")
+            await asyncio.wait_for(entered["a"].wait(), 2)
+            await self.send(client, "alpha", "next", "second")
+            await self.send(client, "beta", "b")
+            await asyncio.wait_for(entered["b"].wait(), 2)
+            self.assertFalse(entered["next"].is_set())
+            url = "/api/turns/same-id/cancel"
+            self.assertEqual((await client.post(url)).status_code, 409)
+            cancel = await client.post(url, json={"session_id": "alpha"})
+            self.assertEqual(cancel.json()["status"], "cancelling")
+            await asyncio.wait_for(entered["next"].wait(), 2)
+            self.assertFalse(bundle.brain.is_idle())
+            release.set()
+            await bundle.bus.drain_until_idle()
+            self.assertEqual([turn["replies"][-1]["text"] for turn in await self.turns(client, "alpha")],
+                             ["已停止本次生成。", "收到 next"])
+            self.assertEqual((await self.turns(client, "beta"))[0]["replies"][-1]["text"], "收到 b")
+        finally:
+            release.set()
+            await bundle.bus.drain_until_idle()
+            await self.stop(bundle, client)
+
+    async def test_shutdown_while_waiting_for_a_reply_needs_only_one_cancellation(self):
+        bundle, client = await self.start()
+        started = asyncio.Event()
+
+        async def decide(desktop):
+            started.set()
+            await asyncio.Event().wait()
+
+        bundle.brain._llm.decide = decide
+        try:
+            await self.create(client, "waiting")
+            await self.send(client, "waiting", "等待")
+            await asyncio.wait_for(started.wait(), 2)
+            await bundle.brain.stop()
+            await asyncio.wait_for(bundle.bus.stop(), 1)
+            self.assertFalse((await self.turns(client, "waiting"))[0]["replies"])
+        finally:
+            await self.stop(bundle, client)
+
+    async def test_store_close_releases_both_databases(self):
+        bundle, client = await self.start()
+        engine = bundle.brain.memory_engine
+        await self.stop(bundle, client)
+        with self.assertRaises(sqlite3.ProgrammingError):
+            engine.fetch_episode("missing")
+
+    async def test_assembling_context_cannot_recreate_a_deleted_topic(self):
+        bundle, client = await self.start()
+        try:
+            await self.create(client, "erased")
+            url = "/api/memory/context?session_id=erased"
+            card = (await client.get(url)).json()["memory_context"]["working_state"]
+            topic = card["topic_id"]
+            self.assertIsNotNone(bundle.brain.memory_engine.update_working_state(topic, goal="editable"))
+            self.assertEqual((await client.delete("/api/sessions/erased")).status_code, 200)
+            self.assertIsNone((await client.get(url)).json()["memory_context"])
+            self.assertIsNone(bundle.store.open_memory().get_topic_state(topic))
+        finally:
+            await self.stop(bundle, client)
+
+    async def test_queued_stop_does_not_call_model_and_shutdown_does_not_launch_waiters(self):
+        bundle, client = await self.start()
+        started = []
+        full = asyncio.Event()
+        release = asyncio.Event()
+
+        async def decide(desktop):
+            started.append(desktop.current_input)
+            if len(started) == 4:
+                full.set()
+            await release.wait()
+            return BrainDecision(ActionType.REPLY_NOW, "收到")
+
+        bundle.brain._llm.decide = decide
+        try:
+            for i in range(6):
+                await self.create(client, f"parallel{i}")
+                await self.send(client, f"parallel{i}", f"turn{i}")
+            await asyncio.wait_for(full.wait(), 3)
+            response = await client.post("/api/turns/same-id/cancel", json={"session_id": "parallel4"})
+            self.assertEqual(response.json()["status"], "cancelling")
+            self.assertEqual((await self.turns(client, "parallel4"))[0]["replies"][-1]["text"], "已停止本次生成。")
+            await bundle.brain.stop()
+            release.set()
+            await bundle.bus.drain_until_idle()
+            self.assertEqual(len(started), 4)
+        finally:
+            release.set()
+            await self.stop(bundle, client)
+
+    async def test_deleting_source_removes_notes_already_pinned_in_another_session(self):
+        bundle, client = await self.start()
+        try:
+            await self.create(client, "source")
+            await self.create(client, "reader")
+            await self.send(client, "reader", "普通提问")
+            await bundle.bus.drain_until_idle()
+            desktop = bundle.brain._context("reader").desktop
+            desktop.pin_recalled_note(RecalledContextItem(None, "原文", "GINKGO7436", source_session_id="source"))
+            bundle.brain._save_context("reader")
+            graph = bundle.store.open_conversations()
+            self.assertIn("GINKGO7436", str(graph.get_context("reader")))
+            self.assertEqual((await client.delete("/api/sessions/source")).status_code, 200)
+            self.assertNotIn("GINKGO7436", str(graph.get_context("reader")))
+            self.assertNotIn("GINKGO7436", str(desktop.export_state()))
+            self.assertEqual(len(await self.turns(client, "reader")), 1)
+        finally:
+            await self.stop(bundle, client)
+
+    async def test_episode_keys_separate_ambiguous_request_and_session_pairs(self):
+        bundle, client = await self.start()
+        try:
+            for sid, rid in [("c", "a__b"), ("b__c", "a")]:
+                await self.create(client, sid)
+                await self.send(client, sid, f"message for {sid}", rid)
+                await bundle.bus.drain_until_idle()
+                await bundle.brain.wait_for_memory_writes(sid)
+            memory = bundle.store.open_memory()
+            self.assertEqual({ep.session_id for ep in memory.list_recent_episodes()}, {"c", "b__c"})
+            self.assertEqual((await client.delete("/api/sessions/b__c")).status_code, 200)
+            self.assertEqual([ep.user_text for ep in memory.list_recent_episodes()], ["message for c"])
+        finally:
+            await self.stop(bundle, client)
+
+    async def test_unlinked_legacy_web_memory_is_hidden_without_rewriting_old_rows(self):
+        sid, rid = str(uuid4()), str(uuid4())
+        eid = f"ep_{rid}__{sid}"
+        bundle, client = await self.start()
+        try:
+            await self.create(client, "kept")
+            engine = bundle.brain.memory_engine
+            for scope in ("global", "organ:reader"):
+                engine.ingest_episode(
+                    session_id=sid, topic_id=f"{sid}::topic", sequence=1, namespace=scope,
+                    user_text="GINKGO7436 shared.py", assistant_text="旧记录", episode_id=eid,
+                )
+            engine.ingest_episode(session_id="kept", topic_id="kept::topic", sequence=1,
+                                  user_text="shared.py", assistant_text="保留", episode_id="other")
+            engine.record_fact(src_id=f"workspace:{self.workspace.name}", relation="workspace_digest",
+                               dst_id="ws_digest:legacy", fact_text="GINKGO7436")
+            desktop = bundle.brain._context("kept").desktop
+            desktop.pin_recalled_note(RecalledContextItem(None, "原文", "GINKGO7436", source_session_id=sid))
+            bundle.brain._save_context("kept")
+        finally:
+            await self.stop(bundle, client)
+        bundle, client = await self.start()
+        try:
+            memory = bundle.store.open_memory()
+            self.assertEqual((await client.get(f"/api/memory/episodes/{eid}")).status_code, 404)
+            self.assertFalse(memory.search_episodes_fts("GINKGO7436"))
+            self.assertNotIn(eid, memory.list_episode_embeddings())
+            self.assertIsNone(memory.get_topic_state(f"{sid}::topic"))
+            self.assertIsNone(memory.get_node(f"ep:{eid}"))
+            self.assertIsNone(memory.get_node("ws_digest:legacy"))
+            self.assertIsNotNone(memory.get_node("ent:shared.py"))
+            self.assertIsNotNone(memory.get_episode(eid, namespace="organ:reader"))
+            self.assertEqual([ep.episode_id for ep in memory.list_recent_episodes()], ["other"])
+            self.assertNotIn("GINKGO7436", str(memory.list_edges(include_historical=True)))
+            self.assertNotIn("GINKGO7436", str(bundle.brain._context("kept").desktop.export_state()))
+            self.assertNotIn("GINKGO7436", str(bundle.brain.get_latest_memory_context("kept")))
+            with closing(sqlite3.connect(self.workspace / "data/memory.db")) as db:
+                saved = db.execute("SELECT user_text FROM memory_episodes WHERE episode_id = ?", (eid,)).fetchone()
+                self.assertEqual(saved, ("GINKGO7436 shared.py",))
+            fresh = bundle.brain.memory_engine.record_fact(
+                src_id=f"workspace:{self.workspace.name}", relation="workspace_digest",
+                dst_id="ws_digest:rebuilt", fact_text="新摘要",
+            )
+            self.assertIsNotNone(memory.get_node(fresh.src_id))
+        finally:
+            await self.stop(bundle, client)
+        bundle, client = await self.start()
+        try:
+            memory = bundle.store.open_memory()
+            self.assertIsNone(memory.get_episode(eid))
+            self.assertIsNotNone(memory.get_node(fresh.dst_id))
+            self.assertIn(fresh.edge_id, [e.edge_id for e in memory.list_active_edges()])
+        finally:
+            await self.stop(bundle, client)
+
+    async def test_delete_removes_session_memory_and_indexes_without_touching_other_scopes(self):
+        bundle, client = await self.start()
+        secret = "GINKGO7436"
+        try:
+            engine = bundle.brain.memory_engine
+            for sid in ("s_1", "sx1"):
+                await self.create(client, sid)
+            for sid, namespace, text in (
+                ("s_1", "global", f"决定采用 PostgreSQL，代号 {secret}，检查 shared.py"),
+                ("sx1", "global", "保留 shared.py 中的记录"),
+                ("s_1", "organ:reader", "独立专员记录"),
+            ):
+                engine.ingest_episode(session_id=sid, topic_id=f"{sid}::topic", sequence=1,
+                                      user_text=text, assistant_text="已记录", episode_id=f"ep_{sid}", namespace=namespace)
+            engine.record_fact(src_id=f"workspace:{self.workspace.name}", relation="workspace_rules",
+                               dst_id="ws_rules:derived", fact_text=secret)
+            self.assertTrue(bundle.store.open_memory().search_episodes_fts(secret))
+            response = await client.delete("/api/sessions/s_1")
+            self.assertEqual(response.status_code, 200, response.text)
+            self.assertEqual((await client.get("/api/memory/episodes/ep_s_1")).status_code, 404)
+            self.assertEqual((await client.delete("/api/sessions/s_1")).status_code, 404)
+        finally:
+            await self.stop(bundle, client)
+        bundle, client = await self.start()
+        try:
+            memory = bundle.store.open_memory()
+            self.assertIsNone(memory.get_topic_state("s_1::topic"))
+            self.assertIsNone(memory.get_node("ep:ep_s_1"))
+            self.assertIsNone(memory.get_node("ws_rules:derived"))
+            self.assertFalse(memory.search_episodes_fts(secret))
+            self.assertIsNotNone(memory.get_node("ent:shared.py"))
+            self.assertIsNotNone(memory.get_episode("ep_sx1"))
+            self.assertIsNotNone(memory.get_episode("ep_s_1", namespace="organ:reader"))
+            self.assertFalse(any(e.source_episode_id == "ep_s_1" for e in memory.list_edges(include_historical=True)))
+            context = bundle.brain.memory_engine.assemble_context(session_id="sx1", topic_id="sx1::topic", query=secret)
+            self.assertNotIn(secret, str(context.to_dict()))
+        finally:
+            await self.stop(bundle, client)
+
+    async def test_delete_waits_for_background_ingest_and_clears_reused_session(self):
+        bundle, client = await self.start()
+        gate = threading.Event()
+        started = asyncio.Event()
+        loop = asyncio.get_running_loop()
+        engine = bundle.brain.memory_engine
+        original = engine.ingest_episode
+
+        def ingest(**values):
+            loop.call_soon_threadsafe(started.set)
+            gate.wait(3)
+            return original(**values)
+
+        async def reply(desktop):
+            return BrainDecision(ActionType.REPLY_NOW, "已记录")
+
+        bundle.brain._llm.decide = reply
+        try:
+            with patch.object(engine, "ingest_episode", side_effect=ingest):
+                await self.create(client, "reused")
+                await self.send(client, "reused", "银杏项目代号 GINKGO7436", "memo")
+                await bundle.bus.drain_until_idle()
+                await asyncio.wait_for(started.wait(), 2)
+                deleting = asyncio.create_task(client.delete("/api/sessions/reused"))
+                done, _ = await asyncio.wait({deleting}, timeout=0.1)
+                gate.set()
+                self.assertEqual((await deleting).status_code, 200)
+                self.assertFalse(done, "DELETE returned before the pending writer finished")
+            await self.create(client, "reused")
+            self.assertIsNone(engine.fetch_episode("ep_memo__reused"))
+            self.assertNotIn("GINKGO7436", str(bundle.brain.get_latest_memory_context("reused")))
+            self.assertNotIn("reused", bundle.brain._contexts)
+        finally:
+            gate.set()
+            await self.stop(bundle, client)
+
+    async def test_delete_rejects_inflight_work_until_stopped(self):
+        bundle, client = await self.start()
+        ready, release = asyncio.Event(), asyncio.Event()
+
+        async def waiting(desktop):
+            ready.set()
+            await release.wait()
+            return BrainDecision(ActionType.REPLY_NOW, "收到")
+
+        bundle.brain._llm.decide = waiting
+        try:
+            await self.create(client, "keep")
+            await self.send(client, "keep", "进行中")
+            await asyncio.wait_for(ready.wait(), 2)
+            self.assertEqual((await client.delete("/api/sessions/keep")).status_code, 409)
+            self.assertEqual(len(await self.turns(client, "keep")), 1)
+        finally:
+            release.set()
+            await bundle.bus.drain_until_idle()
+            await self.stop(bundle, client)
+
+    async def test_nightly_replay_ignores_deleted_turns_even_if_session_id_is_reused(self):
+        bundle, client = await self.start()
+        try:
+            await self.create(client, "privacy")
+            await self.send(client, "privacy", "银杏项目代号 GINKGO7436", "private")
+            await bundle.bus.drain_until_idle()
+            self.assertEqual((await client.delete("/api/sessions/privacy")).status_code, 200)
+            await self.create(client, "privacy")
+            bundle.consolidator._api_key = "offline-test"
+            with patch("human_agent.adapters.sleep.consolidator.worker.AsyncOpenAI") as model:
+                model.side_effect = AssertionError("deleted prompt would have reached the sleep model")
+                await bundle.consolidator._distill_from_episodic_logs()
+                model.assert_not_called()
+        finally:
+            await self.stop(bundle, client)
 
     async def test_specialist_stream_is_scoped_and_tools_survive_reconnect(self) -> None:
         bundle, client = await self.start()
@@ -306,7 +617,7 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
     async def test_same_request_id_in_two_sessions_preserves_turns_and_model_context(self) -> None:
         old_db = self.workspace / "data" / "brain.db"
         old_db.parent.mkdir()
-        with sqlite3.connect(old_db) as db:
+        with closing(sqlite3.connect(old_db)) as db, db:
             db.executescript("""
                 CREATE TABLE neurons (
                     neuron_id TEXT PRIMARY KEY, neuron_type TEXT NOT NULL, title TEXT NOT NULL,

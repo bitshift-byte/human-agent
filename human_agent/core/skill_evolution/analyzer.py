@@ -14,6 +14,7 @@ from human_agent.contracts import (
     SkillDraftProposal,
     TraceEvidence,
     conversation_keywords,
+    is_test_command,
     utc_now_iso,
 )
 
@@ -72,96 +73,92 @@ def _yaml_scalar(value: str) -> str:
     return json.dumps(_one_line(value, 240), ensure_ascii=False)
 
 
+_READ_TOOLS = {"list_workspace_dir", "read_file_slice", "view_file_outline", "rg_search", "fetch_webpage_text", "web_search"}
+_COMMAND_TOOLS = {"run_workspace_command", "run_shell_command"}
+_EVIDENCE_LABELS = {
+    "read_observed": "读取工具返回了内容",
+    "write_observed": "写入工具报告成功，未独立核对目标产物",
+    "command_succeeded": "执行回执显示命令退出码为 0",
+}
+
+
 def extract_trace_evidence(trace_data: dict[str, Any], trace_name: str) -> TraceEvidence:
-    """Extract deterministic structural & outcome evidence from a react trace payload."""
-    task_id = str(trace_data.get("task_id") or trace_name.removesuffix("_react_trace.json"))
-    organ_id = str(trace_data.get("organ_id") or "organ_unknown")
-    instruction = str(trace_data.get("instruction") or "").strip()
+    """Record only observed tool outcomes. The trace precedes the runtime's final task verdict."""
     messages = trace_data.get("messages")
     if not isinstance(messages, list):
         messages = []
-
-    raw_steps = trace_data.get("step_count")
-    step_count = int(raw_steps) if isinstance(raw_steps, int) and raw_steps >= 0 else 0
+    expected = str(trace_data.get("expected_result") or "")
+    last = messages[-1] if messages and isinstance(messages[-1], dict) else {}
+    final_summary = ""
+    if last.get("type") == "ai" and not last.get("tool_calls") and isinstance(last.get("content"), str):
+        final_summary = last["content"].strip()
 
     tool_sequence: list[str] = []
-    commands: list[str] = []
-    cmd_exit_codes: list[int] = []
+    command_results: dict[str, int] = {}
     error_signatures: list[str] = []
-    final_summary = ""
-    last_tool_had_error = False
-
+    blocked = False
+    failed = False
     for msg in messages:
-        if not isinstance(msg, dict):
+        if not isinstance(msg, dict) or msg.get("type") != "tool":
             continue
-        mtype = str(msg.get("type") or "")
-        if mtype == "ai":
-            tool_calls = msg.get("tool_calls")
-            if isinstance(tool_calls, list):
-                for tc in tool_calls:
-                    if not isinstance(tc, dict):
-                        continue
-                    tname = str(tc.get("name") or "").strip()
-                    if tname:
-                        tool_sequence.append(tname)
-                    args = tc.get("args")
-                    if isinstance(args, dict):
-                        for key in ("command", "cmd"):
-                            cmd_val = args.get(key)
-                            if isinstance(cmd_val, str) and cmd_val.strip():
-                                cmd_line = _one_line(cmd_val, 160)
-                                if cmd_line not in commands:
-                                    commands.append(cmd_line)
-            content = msg.get("content")
-            if isinstance(content, str) and content.strip():
-                final_summary = content.strip()
-        elif mtype == "tool":
-            tname = str(msg.get("name") or "").strip()
-            if tname and not tool_sequence:
-                tool_sequence.append(tname)
-            content = str(msg.get("content") or "")
-            cmd_res = msg.get("command_result")
-            exit_code: int | None = None
-            if isinstance(cmd_res, dict):
-                raw_code = cmd_res.get("exit_code")
-                if isinstance(raw_code, int):
-                    exit_code = raw_code
-                    cmd_exit_codes.append(raw_code)
-                cmd_val = cmd_res.get("command")
-                if isinstance(cmd_val, str) and cmd_val.strip():
-                    cmd_line = _one_line(cmd_val, 160)
-                    if cmd_line not in commands:
-                        commands.append(cmd_line)
-            sigs = _extract_error_signatures(content, exit_code=exit_code)
-            for sig in sigs:
-                if sig not in error_signatures:
-                    error_signatures.append(sig)
-            last_tool_had_error = bool(sigs) or (exit_code is not None and exit_code != 0)
+        name = str(msg.get("name") or "")
+        content = str(msg.get("content") or "").strip()
+        status = msg.get("status")
+        if name == "request_missing_input":
+            blocked = True
+            continue
+        if status == "error":
+            failed = True
+            error_signatures.extend(_extract_error_signatures(content))
+            continue
+        if name in _COMMAND_TOOLS:
+            receipt = msg.get("command_result")
+            # Older traces omitted tool status, but still carried structured execution receipts.
+            if status not in (None, "success") or not isinstance(receipt, dict) or receipt.get("executed") is not True:
+                blocked = True
+                continue
+            command, code = receipt.get("command"), receipt.get("exit_code")
+            if not isinstance(command, str) or not command.strip() or type(code) is not int:
+                blocked = True
+                continue
+            if expected == "tests" and not is_test_command(command):
+                continue
+            command_results[command] = code
+            if code != 0:
+                error_signatures.extend(_extract_error_signatures(content, exit_code=code))
+                continue
+            if expected == "tests" and re.search(r"\bRan 0 tests?\b", content):
+                blocked = True
+                continue
+        elif status != "success" or not name or not content:
+            continue
+        tool_sequence.append(name)
 
-    if not isinstance(raw_steps, int):
-        step_count = max(len(tool_sequence), 1 if final_summary else 0)
-
-    has_fatal_summary = bool(final_summary) and _FATAL_SUMMARY_RE.search(final_summary) is not None
-    if not final_summary or has_fatal_summary:
-        succeeded = False
-    elif cmd_exit_codes:
-        # Recovered runs (earlier non-zero exit fixed later with exit_code == 0) count as verified success.
-        succeeded = cmd_exit_codes[-1] == 0
-    else:
-        succeeded = not last_tool_had_error
-
-    return TraceEvidence(
+    raw_steps = trace_data.get("step_count")
+    ev = TraceEvidence(
         trace_file=trace_name,
-        task_id=task_id,
-        organ_id=organ_id,
-        instruction=instruction,
-        step_count=step_count,
+        task_id=str(trace_data.get("task_id") or trace_name.removesuffix("_react_trace.json")),
+        organ_id=str(trace_data.get("organ_id") or "organ_unknown"),
+        instruction=str(trace_data.get("instruction") or "").strip(),
+        step_count=raw_steps if type(raw_steps) is int and raw_steps >= 0 else len(tool_sequence),
         tool_sequence=tool_sequence,
-        commands=commands,
-        succeeded=succeeded,
-        error_signatures=error_signatures,
+        commands=[_one_line(command, 160) for command, code in command_results.items() if code == 0],
+        error_signatures=list(dict.fromkeys(error_signatures)),
         final_summary=_one_line(final_summary, 280),
     )
+    # A successful retry supersedes only that same command's failure.
+    if failed or any(command_results.values()):
+        ev.verification_status = "failure_observed"
+    elif not blocked and not trace_data.get("error") and final_summary and not _FATAL_SUMMARY_RE.search(final_summary):
+        if expected == "inspect" and _READ_TOOLS.intersection(tool_sequence):
+            ev.verification_status = "read_observed"
+        elif (expected == "file" and "write_workspace_file" in tool_sequence
+              or expected == "code_change" and "apply_patch" in tool_sequence):
+            ev.verification_status = "write_observed"
+        elif expected in ("", "command", "tests", "inspect") and ev.commands:
+            ev.verification_status = "command_succeeded"
+    ev.succeeded = ev.verification_status in _EVIDENCE_LABELS
+    return ev
 
 
 def _derive_skill_title(instruction: str, tool_sequence: list[str]) -> str:
@@ -233,9 +230,9 @@ def evaluate_skill_candidates(
     seen_fps = set(known_fingerprints)
     existing_ids = {s.skill_id.casefold() for s in existing_skills}
 
-    # 1. Verified multi-step trajectories -> new_skill drafts
+    # 1. Multi-step trajectories with observed results can be submitted for review.
     for ev in evidences:
-        if not ev.succeeded:
+        if not ev.succeeded or ev.verification_status not in _EVIDENCE_LABELS:
             continue
         unique_tools = list(dict.fromkeys(ev.tool_sequence))
         if ev.step_count < 3 and len(unique_tools) < 2:
@@ -249,7 +246,7 @@ def evaluate_skill_candidates(
             continue
 
         title = _derive_skill_title(ev.instruction, unique_tools)
-        desc = f"从已验证 {ev.step_count} 步轨迹沉淀：{title}（工具：{'、'.join(unique_tools[:4]) or '标准工具'}）。"[:240]
+        desc = f"参考 {ev.step_count} 步操作记录生成的待审流程。{title}（工具：{'、'.join(unique_tools[:4]) or '标准工具'}）。"[:240]
         if any(
             _jaccard(f"{title} {ev.instruction[:120]}", f"{s.name} {s.description}") >= 0.72
             for s in existing_skills
@@ -263,7 +260,7 @@ def evaluate_skill_candidates(
         skill_md = _render_new_skill_markdown(ev, title, desc)
         evidence_summary = (
             f"基于轨迹 {ev.trace_file}（{ev.organ_id}，共 {ev.step_count} 步，"
-            f"工具序列：{' -> '.join(unique_tools[:6]) or '无'}，客观验收通过）。"
+            f"工具序列：{' -> '.join(unique_tools[:6]) or '无'}，{_EVIDENCE_LABELS[ev.verification_status]}）。尚未验证复用效果。"
         )
         seen_fps.add(fingerprint)
         existing_ids.add(raw_id.casefold())
@@ -280,6 +277,7 @@ def evaluate_skill_candidates(
                 target_skill_path=None,
                 source_traces=[ev.trace_file],
                 evidence_summary=evidence_summary,
+                verification_status=ev.verification_status,
                 confidence=0.82 if ev.commands else 0.72,
                 status="pending",
                 created_at=ts,
@@ -335,6 +333,7 @@ def evaluate_skill_candidates(
                 target_skill_path=target_path,
                 source_traces=traces,
                 evidence_summary=evidence_summary,
+                verification_status="failure_observed",
                 confidence=0.85,
                 status="pending",
                 created_at=ts,

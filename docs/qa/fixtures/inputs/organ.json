@@ -1,0 +1,14 @@
+{
+  "topic_key": "qa_metrics",
+  "display_name": "青岚核对员",
+  "core_summary": "只读核对青岚指标，输出合计和风险。",
+  "trigger_cues": [
+    "青岚核对",
+    "指标复核",
+    "东区统计",
+    "西区统计",
+    "成功率"
+  ],
+  "capability_profile": "workspace_inspect",
+  "skill_markdown": "# 青岚指标复核\n只读 records/metrics.csv。按区域核对分母、分子和成功率。合计按总成功数除以总数计算。"
+}

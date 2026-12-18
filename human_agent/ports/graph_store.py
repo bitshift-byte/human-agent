@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Collection
+from collections.abc import Callable, Collection
+from pathlib import Path
 from typing import Protocol, runtime_checkable
 
-from human_agent.contracts import Neuron, PeerObservation, Synapse
+from human_agent.contracts import HabitExperience, HabitFeedback, Neuron, PeerObservation, Synapse
 
 
 @runtime_checkable
 class GraphStore(Protocol):
+    def evaluation_receipts(self, workspace: Path, roots: list[str], session_id: str) -> dict: ...
+
     def upsert_neuron(self, neuron: Neuron) -> None: ...
 
     def get_neuron(self, neuron_id: str) -> Neuron | None: ...
@@ -26,6 +29,28 @@ class GraphStore(Protocol):
 
     def get_synapses(self, edge_ids: Collection[str]) -> list[Synapse]:
         """Fetch connections whose validity has not ended."""
+        ...
+
+    def settle_habit_feedback(
+        self, feedback: HabitFeedback, summary: str, edge_ids: Collection[str], apply: Callable[[Synapse, HabitFeedback], None],
+    ) -> list[Synapse]:
+        """Record one decision per root and live rule, with its weight changes, atomically."""
+        ...
+
+    def get_habit_experience(
+        self, project_key: str, *, habit_ids: Collection[str] | None = None, root_task_id: str | None = None,
+    ) -> list[HabitExperience]:
+        """Project totals with either the latest or the requested task's own evidence."""
+        ...
+
+    def record_habit_review(
+        self, project_key: str, root_task_id: str, habit_id: str, outcome: str, reviewed_at: str,
+    ) -> bool:
+        """Review a delivered, current rule once, independently of its compliance verdict."""
+        ...
+
+    def experienced_habit_ids(self) -> set[str]:
+        """Live inferred rules with evidence that must survive idle nights."""
         ...
 
     def get_adjacent_synapses(

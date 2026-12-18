@@ -1,0 +1,8 @@
+{
+  "source_id": "qa-settlement",
+  "title": "青岚结算复核",
+  "summary": "结算测试异常，请依据本机回执核实是否仍有失败。",
+  "severity_hint": 0.98,
+  "incident_key": "qa-check-01",
+  "evidence_path": "test-results.json"
+}

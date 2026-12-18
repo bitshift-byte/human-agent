@@ -25,26 +25,62 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         os.replace(tmp.name, path)
 
 
+def _valid_state(raw: Any) -> bool:
+    if not isinstance(raw, dict):
+        return False
+    traces, keys, drafts = raw.get("processed_traces", {}), raw.get("known_fingerprints", []), raw.get("drafts", [])
+    if not (isinstance(traces, dict) and all(isinstance(t, dict) for t in traces.values())
+            and isinstance(keys, list) and all(isinstance(key, str) for key in keys) and isinstance(drafts, list)):
+        return False
+    for row in drafts:
+        required = ("draft_id", "fingerprint", "skill_id", "name", "description", "skill_markdown")
+        if not isinstance(row, dict) or not all(isinstance(row.get(k), str) for k in required):
+            return False
+        sources = row.get("source_traces", [])
+        usage = row.get("usage", {})
+        if not (isinstance(sources, list) and all(isinstance(s, str) for s in sources)
+                and isinstance(usage, dict) and all(v in ("passed", "failed", "unknown") for v in usage.values())):
+            return False
+        try:
+            SkillDraftProposal.from_dict(row)
+        except (TypeError, ValueError, KeyError, OverflowError):
+            return False
+    return True
+
+
 class JSONSkillDraftStore:
     """Thread-safe JSON persistence satisfying `SkillDraftStore`."""
 
+    _locks: dict[Path, threading.RLock] = {}
+    _guard = threading.Lock()
+
     def __init__(self, path: Path) -> None:
         self._path = Path(path)
-        self._lock = threading.RLock()
+        with self._guard:
+            self._lock = self._locks.setdefault(self._path.resolve(), threading.RLock())
+
+    def transaction(self):
+        """Serialize whole review/revocation cycles across workspace adapters of the same desktop."""
+        return self._lock
 
     @property
     def path(self) -> Path:
         return self._path
 
-    def _load(self) -> dict[str, Any]:
-        if not self._path.is_file():
-            return {"version": 1, "processed_traces": {}, "known_fingerprints": [], "drafts": []}
+    def _load(self, *, strict: bool = False) -> dict[str, Any]:
+        empty = {"version": 1, "processed_traces": {}, "known_fingerprints": [], "drafts": []}
         try:
             raw = json.loads(self._path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            return {"version": 1, "processed_traces": {}, "known_fingerprints": [], "drafts": []}
-        if not isinstance(raw, dict):
-            return {"version": 1, "processed_traces": {}, "known_fingerprints": [], "drafts": []}
+        except FileNotFoundError:
+            return empty
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
+            if strict:
+                raise OSError("技能记录不可读，无法确认撤销状态。") from exc
+            return empty
+        if not _valid_state(raw):
+            if strict:
+                raise OSError("技能记录格式无效，无法确认撤销状态。")
+            return empty
         return {
             "version": 1,
             "processed_traces": dict(raw.get("processed_traces") or {}),
@@ -86,7 +122,7 @@ class JSONSkillDraftStore:
 
     def upsert_draft(self, draft: SkillDraftProposal) -> None:
         with self._lock:
-            state = self._load()
+            state = self._load(strict=True)
             drafts: list[dict[str, Any]] = [
                 raw for raw in state["drafts"]
                 if isinstance(raw, dict) and raw.get("draft_id") != draft.draft_id
@@ -99,6 +135,24 @@ class JSONSkillDraftStore:
             state["known_fingerprints"] = fps
             self._save(state)
 
+    def forget_session_drafts(self, session_id: str) -> None:
+        """Revoke every scoped version in one replace, preserving all other review and trace receipts."""
+        if not session_id:
+            return
+        with self._lock:
+            state = self._load(strict=True)
+            removed = {
+                raw.get("fingerprint") for raw in state["drafts"]
+                if isinstance(raw, dict) and raw.get("project_key") and raw.get("session_id") == session_id
+            }
+            if not removed:
+                return
+            state["drafts"] = [raw for raw in state["drafts"] if not (
+                isinstance(raw, dict) and raw.get("project_key") and raw.get("session_id") == session_id
+            )]
+            state["known_fingerprints"] = [fp for fp in state["known_fingerprints"] if fp not in removed]
+            self._save(state)
+
     def is_trace_processed(self, trace_name: str) -> bool:
         with self._lock:
             state = self._load()
@@ -106,7 +160,7 @@ class JSONSkillDraftStore:
 
     def mark_trace_processed(self, trace_name: str, *, outcome: str) -> None:
         with self._lock:
-            state = self._load()
+            state = self._load(strict=True)
             state["processed_traces"][trace_name] = {
                 "outcome": outcome,
                 "at": utc_now_iso(),
@@ -133,7 +187,7 @@ class JSONSkillDraftStore:
         applied_path: str | None = None,
     ) -> SkillDraftProposal:
         with self._lock:
-            state = self._load()
+            state = self._load(strict=True)
             updated: SkillDraftProposal | None = None
             new_drafts: list[dict[str, Any]] = []
             for raw in state["drafts"]:

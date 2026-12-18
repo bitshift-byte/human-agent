@@ -17,6 +17,7 @@ import type { PlanBoardSnapshot } from "@/types/neural";
 import {
   computeStepLayers,
   getBoardStatusMeta,
+  getStepRoleLabel,
   mergePlanSteps,
   shortBranchLabel,
   type MergedStep,
@@ -64,7 +65,7 @@ function LimbStepNode({ data }: NodeProps<Node<StepNodeData>>) {
   const meta = getBoardStatusMeta(step.status);
   const isVerify = step.expected_result === "verify";
   const isRunning = step.status === "running";
-  const isWrite = !step.read_only && step.expected_result === "code_change";
+  const { isWrite } = getStepRoleLabel(step);
 
   return (
     <div
@@ -280,6 +281,7 @@ export function CerebellumDagCanvas({
   const { nodes, edges } = useMemo(() => {
     const steps = mergePlanSteps(board);
     const layers = computeStepLayers(steps);
+    const documents = steps.some((step) => step.expected_result === "file");
     const builtNodes: Node[] = [];
     const builtEdges: Edge[] = [];
 
@@ -306,7 +308,7 @@ export function CerebellumDagCanvas({
             type: "joinNode",
             position: { x, y: currentY },
             data: {
-              label: `${joinId} 集成合并 (Worktree Merge)`,
+              label: documents ? "汇集上游结果" : `${joinId} 集成合并 (Worktree Merge)`,
               active: allParentsDone && target.status !== "completed",
             },
           });
@@ -341,7 +343,7 @@ export function CerebellumDagCanvas({
           position: { x, y },
           data: {
             step,
-            branchTag: shortBranchLabel(step.branch_name, stepGlobalIndex),
+            branchTag: documents ? getStepRoleLabel(step).label : shortBranchLabel(step.branch_name, stepGlobalIndex),
             selected: selectedStepId === step.step_id,
             pulsing: pulsingStepId === step.step_id,
             onSelect: onSelectStep,
@@ -404,7 +406,7 @@ export function CerebellumDagCanvas({
 
     // Terminal spinal approval gate
     const hasWriters = steps.some((s) => !s.read_only && s.expected_result === "code_change");
-    if (steps.length > 0 && (board.require_merge_approval || hasWriters)) {
+    if (!documents && steps.length > 0 && (board.require_merge_approval || hasWriters)) {
       const gateId = "__approval_gate__";
       builtNodes.push({
         id: gateId,

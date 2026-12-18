@@ -1,3 +1,4 @@
+import { ArtifactGallery } from "./ArtifactGallery";
 import { useState } from "react";
 import {
   AlertTriangle,
@@ -276,6 +277,14 @@ function TaskExecutionCard({ task }: { task: ActiveTaskItem }) {
               )}
             </div>
           ))}
+        </div>
+      )}
+      {isOrchestration && task.status === "completed" && task.artifact_paths?.some(
+        (path) => /^(data\/artifacts|app-artifacts)\//.test(path)
+      ) && !task.artifact_paths.some((path) => path.endsWith(".patch")) && (
+        <div className="@container border-t border-[var(--border-subtle)] px-3 py-2">
+          <h4 className="mb-1 text-xs font-medium text-[var(--fg-secondary)]">交付文件</h4>
+          <ArtifactGallery taskId={task.task_id} paths={task.artifact_paths} compact />
         </div>
       )}
     </div>

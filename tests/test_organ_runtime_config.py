@@ -106,6 +106,26 @@ class _ToolModel(FakeMessagesListChatModel):
 
 
 class RuntimeSkillEvidenceTests(unittest.IsolatedAsyncioTestCase):
+    async def test_file_receipt_without_a_prior_habit(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            runtime = LangGraphSubAgentRuntime(root, api_key="test")
+            model = _ToolModel(responses=[
+                AIMessage("", tool_calls=[{"id": "write", "name": "write_workspace_file",
+                                           "args": {"rel_path": "first.md", "content": "蓝杉初场\n12月17日"}}]),
+                AIMessage("已保存 first.md。"),
+            ])
+            with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model):
+                result = await runtime.run_task(
+                    task_id="first", organ_id="organ_search_eyes", system_skill_md="按要求生成卡片。",
+                    instruction="写入 first.md", expected_result="file", user_request="写入 first.md",
+                )
+            self.assertTrue(result.success, result.one_line_summary)
+            self.assertIsNotNone(result.file_readback)
+            self.assertEqual(result.file_readback().lines[0], "蓝杉初场")
+            (root / "first.md").write_text("另一份内容")
+            self.assertIsNone(result.file_readback())
+
     async def test_only_the_successfully_loaded_exact_skill_satisfies_named_source(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

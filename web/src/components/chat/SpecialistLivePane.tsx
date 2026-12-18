@@ -19,6 +19,7 @@ import {
   ShieldAlert,
   Square,
 } from "lucide-react";
+import { TaskLearning } from "@/components/chat/TaskLearning";
 import { ArtifactGallery } from "@/components/chat/ArtifactGallery";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { Badge, Button } from "@/components/ui/primitives";
@@ -558,6 +559,10 @@ function TaskLiveView({
               </section>
             )}
             {entries.length > 0 && <Timeline entries={entries} structured={structured} />}
+            {visible && turn.sessionId && turn.requestId && ["completed", "failed"].includes(task.status) && (
+              <TaskLearning key={"learning-" + task.task_id} session={turn.sessionId} request={turn.requestId}
+                root={task.task_id} completed={task.status === "completed"} />
+            )}
             {result && <TaskOutput key={stepId ?? task.task_id} label={step ? "步骤结果" : "任务结果"} text={result} />}
             {draft && (
               <TaskOutput key={stepId ?? task.task_id} label="草稿" text={draft} streaming={task.status === "running" && (!step || step.status === "running")} />

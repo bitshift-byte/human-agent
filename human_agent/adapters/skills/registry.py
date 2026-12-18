@@ -11,6 +11,7 @@ from typing import Any, Literal
 from human_agent.contracts import MAX_SKILL_CHARS, AgentSkillDocument, AgentSkillMetadata
 
 from .parser import parse_allowed_tools, parse_skill_frontmatter
+from .scoped import active_scope
 
 SkillSource = Literal["workspace", "user_home", "custom"]
 _MAX_SKILL_FILE_BYTES = 128 * 1024
@@ -79,7 +80,12 @@ class AgentSkillRegistry:
         discovered: dict[str, AgentSkillMetadata] = {}
         if allowed_skill_ids is not None and not allowed_skill_ids:
             return discovered
-        for source, root_dir in self._roots:
+        scope = active_scope.get()
+        roots = list(self._roots)
+        if scope and scope.versions and ("workspace", scope.root) in roots:
+            roots.insert(0, ("workspace", scope.root / ".verified"))
+        for source, root_dir in roots:
+            managed = root_dir.name == ".verified"
             if not root_dir.is_dir() or root_dir.is_symlink():
                 continue
             try:
@@ -89,6 +95,11 @@ class AgentSkillRegistry:
                 continue
             for entry in children:
                 skill_id = re.sub(r"[^a-z0-9_-]+", "_", entry.name.lower()).strip("_") or "skill"
+                # Reserved IDs cannot fall through to a same-named user or workspace skill on revocation.
+                if not managed and re.fullmatch(r"learned_[a-f0-9]{20}", skill_id):
+                    continue
+                if managed and (not scope or entry.name not in scope.versions):
+                    continue
                 if skill_id in discovered or (allowed_skill_ids is not None and skill_id not in allowed_skill_ids):
                     continue
                 if entry.name.startswith(".") or entry.is_symlink() or not entry.is_dir():
@@ -102,17 +113,19 @@ class AgentSkillRegistry:
                         continue
                     if skill_md.stat().st_size > _MAX_SKILL_FILE_BYTES:
                         continue
-                    raw = skill_md.read_text(encoding="utf-8", errors="replace")
+                    raw = skill_md.read_bytes().decode("utf-8", errors="replace")
                 except OSError:
                     continue
 
+                if managed and (not scope or not scope.accepts(skill_md, raw)):
+                    continue
                 fm, body = parse_skill_frontmatter(raw)
                 name = str(fm.get("name") or entry.name).strip()[:80] or entry.name
                 desc = str(fm.get("description") or "").strip()[:300] or _first_summary_line(body)
                 allowed = parse_allowed_tools(fm.get("allowed-tools") or fm.get("allowed_tools"))
-                refs = _list_subfiles(entry, "references")
-                assets = _list_subfiles(entry, "assets")
-                scripts = _list_subfiles(entry, "scripts")
+                refs = [] if managed else _list_subfiles(entry, "references")
+                assets = [] if managed else _list_subfiles(entry, "assets")
+                scripts = [] if managed else _list_subfiles(entry, "scripts")
                 discovered[skill_id] = AgentSkillMetadata(
                     skill_id=skill_id,
                     name=name,
@@ -159,7 +172,11 @@ class AgentSkillRegistry:
         path = Path(meta.skill_md_path)
         if not path.is_file() or path.is_symlink():
             return None
-        raw = path.read_text(encoding="utf-8", errors="replace")
+        raw = path.read_bytes().decode("utf-8", errors="replace")
+        if path.parent.parent.name == ".verified":
+            scope = active_scope.get()
+            if not scope or not scope.accepts(path, raw):
+                return None
         fm, body = parse_skill_frontmatter(raw)
         return AgentSkillDocument(
             metadata=meta,
@@ -172,6 +189,8 @@ class AgentSkillRegistry:
         meta = self._scan(allowed_skill_ids={skill_id}).get(skill_id)
         if meta is None:
             raise KeyError(f"未找到外部技能：{skill_id}")
+        if Path(meta.skill_dir).parent.name == ".verified":
+            raise ValueError("自动提炼的技能只允许读取已批准的技能正文。")
         clean_rel = rel_path.strip().replace("\\", "/")
         if not clean_rel or "\0" in clean_rel or clean_rel.startswith("/"):
             raise ValueError("参考文件路径必须为相对路径。")
@@ -202,6 +221,8 @@ class AgentSkillRegistry:
         if doc is None:
             raise KeyError(f"未找到外部技能：{skill_id}")
         meta = doc.metadata
+        if Path(meta.skill_dir).parent.name == ".verified":
+            raise ValueError("当前对话的技能不能转为长期专员，请在技能成长中单独授权迁移。")
         topic_raw = re.sub(r"[^a-z0-9_]+", "_", f"skill_{meta.skill_id}".lower()).strip("_")
         if not topic_raw or not topic_raw[0].isalpha():
             topic_raw = f"skill_{topic_raw}"

@@ -10,9 +10,17 @@ from threading import RLock
 from typing import Any
 
 from human_agent.contracts import (
-    ChatSession, ChatTurn, SessionSummary, cjk_fts_tokens, conversation_keywords, conversation_literal_patterns,
+    ChatSession, ChatTurn, LongTermGoal, OrganTicket, SessionSummary, cjk_fts_tokens, conversation_keywords, conversation_literal_patterns,
     conversation_word_patterns, is_substantive_exchange, utc_now_iso,
 )
+
+from contextlib import nullcontext
+from .decisions import DecisionStorage
+from .operations import Operations
+from .report_methods import MethodBindings
+from .model_ledger import ModelLedger
+from .report_learning import ReportLearning
+from .memory_store import SQLiteMemoryStore
 
 _SESSION_SELECT = """
     SELECT s.session_id, s.title, s.created_at, s.updated_at,
@@ -90,10 +98,13 @@ def _index_values(turn: ChatTurn) -> tuple[int, str, str, str] | None:
     return turn.sequence, user_tokens, reply_tokens, artifact_tokens
 
 
-class SQLiteConversationStore:
-    def __init__(self, connection: sqlite3.Connection, lock: RLock) -> None:
+class SQLiteConversationStore(DecisionStorage, ReportLearning, ModelLedger, MethodBindings, Operations):
+    def __init__(
+        self, connection: sqlite3.Connection, lock: RLock, *, memory: SQLiteMemoryStore | None = None,
+    ) -> None:
         self._conn = connection
         self._lock = lock
+        self._memory = memory
         schema = Path(__file__).with_name("conversations.sql").read_text(encoding="utf-8")
         with self._lock, self._conn:
             self._conn.create_function("conversation_casefold", 1, str.casefold, deterministic=True)
@@ -104,7 +115,17 @@ class SQLiteConversationStore:
                 self._conn.execute("ALTER TABLE workspace_artifacts ADD COLUMN revision TEXT")
             if "pinned" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(workspace_sessions)")}:
                 self._conn.execute("ALTER TABLE workspace_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            if "generation" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(workspace_sessions)")}:
+                self._conn.execute("ALTER TABLE workspace_sessions ADD COLUMN generation TEXT")
+            self._conn.execute("UPDATE workspace_sessions SET generation=lower(hex(randomblob(16))) WHERE generation IS NULL")
+            if "round_id" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(report_feedback)")}:
+                self._conn.execute("ALTER TABLE report_feedback ADD COLUMN round_id TEXT")
+            if "reserved_micros" not in {r["name"] for r in self._conn.execute("PRAGMA table_info(model_calls)")}:
+                self._conn.execute("ALTER TABLE model_calls ADD COLUMN reserved_micros INTEGER")
             self._backfill_turn_index()
+            self._unlinked_sources = memory.hide_unlinked_web_chats({
+                row[0] for row in self._conn.execute("SELECT session_id FROM workspace_sessions")
+            }) if memory is not None else set()
 
     def _backfill_turn_index(self) -> None:
         indexed = {
@@ -140,6 +161,163 @@ class SQLiteConversationStore:
         raw["pinned"] = bool(raw.get("pinned", 0))
         return ChatSession(**raw)
 
+    def reserve_publication(self, goal: LongTermGoal, generation: str, root: str, repairs: int,
+                            digest: str) -> bool:
+        step = goal.current
+        if not step or not step.step_key or not goal.inflight or (repairs and not goal.allow_repair):
+            return False
+        with self._lock, self._conn:
+            cursor = self._conn.execute("""
+                INSERT INTO acceptance_intents(project_key,session_id,goal_id,step_key,root,request_id,repairs,digest)
+                SELECT :p,:s,:g,:step,:root,:request,:n,:digest
+                FROM workspace_goals g JOIN workspace_sessions s USING(session_id)
+                WHERE g.project_key=:p AND g.session_id=:s AND g.goal_id=:g AND g.revision=:v
+                  AND g.inflight=:request AND s.generation=:gen
+                  AND (:n=0 OR json_extract(g.state_json,'$.allow_repair')=1)
+                  AND (SELECT COALESCE(sum(repairs),0) FROM acceptance_intents
+                       WHERE project_key=:p AND goal_id=:g)+:n<=3
+                  AND (SELECT COALESCE(sum(repairs),0) FROM acceptance_intents
+                       WHERE project_key=:p AND goal_id=:g AND step_key=:step)+:n<=2
+                ON CONFLICT DO NOTHING
+            """, dict(p=goal.project_key, s=goal.session_id, g=goal.goal_id, step=step.step_key,
+                      root=root, request=goal.inflight, n=repairs, digest=digest, v=goal.revision, gen=generation))
+            return cursor.rowcount == 1
+
+    def publication_digest(self, goal: LongTermGoal) -> str | None:
+        with self._lock:
+            row = self._conn.execute("""
+                SELECT digest FROM acceptance_intents
+                WHERE project_key=? AND session_id=? AND goal_id=? AND request_id=?
+            """, (goal.project_key, goal.session_id, goal.goal_id, goal.inflight)).fetchone()
+            return row[0] if row else None
+
+    def confirm_publication(self, goal: LongTermGoal, generation: str, root: str, digest: str) -> bool:
+        with self._lock, self._conn:
+            return self._conn.execute("""
+                UPDATE acceptance_intents SET digest=:digest
+                WHERE project_key=:p AND session_id=:s AND goal_id=:g AND root=:root AND request_id=:r
+                  AND digest='' AND EXISTS (
+                      SELECT 1 FROM workspace_goals g JOIN workspace_sessions s USING(session_id)
+                      WHERE g.project_key=:p AND g.session_id=:s AND g.goal_id=:g AND g.revision=:v
+                        AND g.inflight=:r AND s.generation=:gen AND json_extract(g.state_json,'$.allow_repair')=1
+                  ) AND :r=(SELECT request_id FROM workspace_turns WHERE session_id=:s ORDER BY sequence DESC LIMIT 1)
+            """, dict(digest=digest, p=goal.project_key, s=goal.session_id, g=goal.goal_id, v=goal.revision,
+                      root=root, r=goal.inflight, gen=generation)).rowcount == 1
+
+    def settle_acceptance(self, project: str, generation: str, ticket: OrganTicket,
+                          task_type: str, report: dict) -> bool:
+        session = ticket.session_id or ""
+        root = ticket.root_task_id or ticket.task_id
+        with self._lock, self._conn:
+            if self._conn.execute("""SELECT 1 FROM decision_events WHERE project_key=? AND session_id=?
+                    AND generation=? AND kind='settings' AND json_extract(payload,'$.training')=1""",
+                    (project,session,generation)).fetchone():
+                report["learning_version"]=6
+                report["lesson"]=ticket.routing.get("lesson",report.get("lesson"))
+            cursor = self._conn.execute("""
+                INSERT INTO acceptance_settlements(project_key,session_id,root,task_id,organ_id,task_type,outcome,state_json)
+                SELECT ?,?,?,?,?,?,?,? FROM workspace_sessions WHERE session_id=? AND generation=?
+                ON CONFLICT DO NOTHING
+            """, (project, session, root, ticket.task_id, ticket.organ_id, task_type,
+                  report["outcome"], json.dumps(report, ensure_ascii=False), session, generation))
+            if not cursor.rowcount:
+                return False
+            # Retain every attempt for audit, but only the most recent one contributes to a step.
+            if step_key := report.get("step_key"):
+                prior = self._conn.execute("""
+                    SELECT root, state_json FROM acceptance_settlements WHERE project_key=? AND session_id=?
+                      AND root<>? AND json_extract(state_json,'$.step_key')=? ORDER BY sequence DESC LIMIT 1
+                """, (project, session, root, step_key)).fetchone()
+                if prior:
+                    previous = json.loads(prior[1])
+                    first = previous.get("first_checks") or previous["checks"]
+                    report.update(first_checks=first, first_failed=previous.get("first_failed", False))
+                    self._conn.execute("""
+                        UPDATE acceptance_settlements SET state_json=json_set(state_json,'$.superseded',1)
+                        WHERE project_key=? AND root=?
+                    """, (project, prior[0]))
+                    self._conn.execute("UPDATE acceptance_settlements SET state_json=? WHERE project_key=? AND root=?",
+                                       (json.dumps(report, ensure_ascii=False), project, root))
+            self._record_method_result(project, session, report)
+            # Count the original mistake once even when the final version was repaired.
+            checks = report.get("first_checks") or report["checks"]
+            self._conn.executemany("""
+                INSERT INTO acceptance_checks(project_key,session_id,root,organ_id,task_type,item,status)
+                VALUES(?,?,?,?,?,?,?)
+            """, [(project, session, root, ticket.organ_id, task_type, item, status)
+                  for item, status in {c["key"]:c["status"] for c in checks}.items()])
+            return True
+
+    def revoke_acceptance(self, project: str, root: str) -> bool:
+        with self._lock, self._conn:
+            self.withdraw_observation(project,root)
+            return self._conn.execute("""
+                UPDATE acceptance_settlements SET corrected=1
+                WHERE project_key=? AND root=? AND corrected=0
+            """, (project,root)).rowcount == 1
+
+    def acceptance_history(self, project: str, organ: str, task_type: str) -> list[dict]:
+        with self._lock:
+            rows = self._conn.execute("""
+                WITH ranked AS (
+                    SELECT c.sequence,c.item AS key,
+                           CASE WHEN s.corrected THEN 'unknown' ELSE c.status END AS status,
+                           row_number() OVER (PARTITION BY c.item ORDER BY c.sequence DESC) AS pos
+                    FROM acceptance_checks c JOIN acceptance_settlements s USING(project_key,root)
+                    WHERE c.project_key=? AND c.organ_id=? AND c.task_type=?
+                      AND json_extract(s.state_json,'$.superseded') IS NULL
+                )
+                SELECT key,status FROM ranked WHERE pos<=32 ORDER BY sequence
+            """, (project,organ,task_type)).fetchall()
+            return [dict(r) for r in rows]
+
+    def list_goals(self, project: str, session: str | None, *, inflight: str | None = None) -> list[LongTermGoal]:
+        sql = "SELECT state_json FROM workspace_goals WHERE project_key=?"
+        args = [project]
+        if session is not None:
+            sql += " AND session_id=?"
+            args.append(session)
+        else:  # Recovery only reads interrupted runs.
+            sql += " AND (inflight<>'' OR json_extract(state_json,'$.auto')=1)"
+        if inflight is not None:
+            sql += " AND inflight=?"
+            args.append(inflight)
+        with self._lock:
+            rows = self._conn.execute(sql + " ORDER BY rowid DESC", args).fetchall()
+        return [LongTermGoal.model_validate_json(row[0]) for row in rows]
+
+    def session_generation(self, session: str) -> str | None:
+        with self._lock:
+            row = self._conn.execute("SELECT generation FROM workspace_sessions WHERE session_id=?", (session,)).fetchone()
+            return row[0] if row else None
+
+    def save_goal(self, goal: LongTermGoal, expected_revision: int, generation: str | None = None) -> bool:
+        key = (goal.project_key, goal.session_id, goal.goal_id)
+        state = (goal.revision, goal.inflight, goal.model_dump_json())
+        if goal.revision != expected_revision + 1:
+            raise ValueError("目标版本不连续。")
+        with self._lock, (nullcontext() if self._decision_key else self._conn):
+            if not expected_revision:
+                cursor = self._conn.execute("""
+                    INSERT INTO workspace_goals(project_key,session_id,goal_id,revision,inflight,state_json)
+                    SELECT ?,?,?,?,?,? WHERE EXISTS (SELECT 1 FROM workspace_sessions WHERE session_id=? AND generation=?)
+                    ON CONFLICT DO NOTHING
+                """, (*key, *state, goal.session_id, generation))
+            else:
+                cursor = self._conn.execute("""
+                    UPDATE OR IGNORE workspace_goals SET revision=?, inflight=?, state_json=?
+                    WHERE project_key=? AND session_id=? AND goal_id=? AND revision=?
+                """, (*state, *key, expected_revision))
+            if cursor.rowcount and (not expected_revision or (goal.history and
+                    goal.history[-1].startswith(("已重新规划","已更新来源")))):
+                graph = [dict(key=s.step_key,artifact=s.artifact,sources=s.requirements.get("sources",[]))
+                         for s in goal.steps]
+                self._conn.execute("INSERT INTO goal_dependencies VALUES(?,?,?,?,?)",
+                                   (*key,goal.revision,json.dumps(graph,ensure_ascii=False)))
+            if cursor.rowcount:
+                self.settle_decision(goal)
+            return cursor.rowcount == 1
+
     def list_sessions(self) -> list[ChatSession]:
         with self._lock:
             rows = self._conn.execute(
@@ -156,8 +334,8 @@ class SQLiteConversationStore:
         now = utc_now_iso()
         with self._lock, self._conn:
             cursor = self._conn.execute(
-                """INSERT INTO workspace_sessions (session_id, title, created_at, updated_at)
-                   VALUES (?, ?, ?, ?) ON CONFLICT (session_id) DO NOTHING""",
+                """INSERT INTO workspace_sessions (session_id, title, created_at, updated_at, generation)
+                   VALUES (?, ?, ?, ?, lower(hex(randomblob(16)))) ON CONFLICT (session_id) DO NOTHING""",
                 (session_id, title, now, now),
             )
             session = self.get_session(session_id)
@@ -204,8 +382,25 @@ class SQLiteConversationStore:
                     "DELETE FROM workspace_turns_fts WHERE rowid = ?", [(seq,) for seq in seqs],
                 )
             self._conn.execute("DELETE FROM workspace_turns WHERE session_id = ?", (session_id,))
+            for table in ("decision_events", "operation_receipts", "goal_dependencies", "method_grants", "method_bindings", "model_calls", "report_preferences", "report_feedback", "acceptance_checks", "acceptance_settlements", "acceptance_intents", "workspace_goals"):
+                self._conn.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))
             self._conn.execute("DELETE FROM workspace_context WHERE session_id = ?", (session_id,))
+            # Explicit recall can pin a source excerpt in a different session's desktop.
+            others = self._conn.execute(
+                "SELECT session_id, state_json FROM workspace_context WHERE instr(state_json, ?) > 0",
+                (json.dumps(session_id),),
+            ).fetchall()
+            for row in others:
+                state = json.loads(row["state_json"])
+                self._remove_excerpts(state, {session_id})
+                self._conn.execute(
+                    "UPDATE workspace_context SET state_json = ? WHERE session_id = ?",
+                    (json.dumps(state, ensure_ascii=False), row["session_id"]),
+                )
             self._conn.execute("DELETE FROM workspace_sessions WHERE session_id = ?", (session_id,))
+            # Leave the original session available for retry if the memory transaction fails.
+            if self._memory is not None:
+                self._memory.forget_session(session_id)
             return True
 
     def search_sessions(self, query: str, limit: int = 20) -> list[dict[str, Any]]:
@@ -510,12 +705,31 @@ class SQLiteConversationStore:
             ).fetchone()
         return (row["path"], row["revision"]) if row else None
 
+    @staticmethod
+    def _remove_excerpts(state: dict[str, Any], sources: set[str]) -> None:
+        notes = state.get("desktop", {}).get("recalled_notes", {})
+        for items in notes.values():
+            items[:] = [item for item in items if item.get("source_session_id") not in sources]
+
+    def pending_reflection_sessions(self) -> list[str]:
+        """At startup, load only sessions that still have an outstanding check."""
+        with self._lock:
+            return [row[0] for row in self._conn.execute(
+                """SELECT session_id FROM workspace_context
+                   WHERE json_valid(state_json) AND json_extract(state_json, '$.reflection_pending') = 1"""
+            )]
+
     def get_context(self, session_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
                 "SELECT state_json FROM workspace_context WHERE session_id = ?", (session_id,),
             ).fetchone()
-        return json.loads(row["state_json"]) if row else None
+        if row is None:
+            return None
+        state = json.loads(row["state_json"])
+        if self._unlinked_sources:
+            self._remove_excerpts(state, self._unlinked_sources)
+        return state
 
     def save_context(self, session_id: str, state: dict[str, Any]) -> None:
         with self._lock, self._conn:
@@ -525,6 +739,35 @@ class SQLiteConversationStore:
                 (session_id, json.dumps(state, ensure_ascii=False)),
             )
 
+    def _restore_publication(self, turn, task) -> bool:
+        if any(a.status == "pending" for a in turn.approvals):
+            return False
+        records = self._conn.execute("""
+            SELECT e.payload FROM decision_events e
+            JOIN workspace_sessions s USING(session_id, generation)
+            WHERE e.session_id=? AND kind='delivery_root' AND event_key=?
+              AND json_extract(payload,'$.request')=?""",
+            (turn.session_id, task.task_id, turn.request_id)).fetchall()
+        if len(records) != 1:
+            return False
+        receipt = json.loads(records[0]["payload"])
+        audit = receipt.get("audit", {})
+        manifest = audit.get("manifest")
+        if (receipt["contract"]["mode"] != "enforce" or not manifest
+                or audit.get("outcome") != "passed"):
+            return False
+        indexes = self._conn.execute(
+            "SELECT file_index,path,revision FROM workspace_artifacts WHERE task_id=? ORDER BY file_index",
+            (receipt["attempt"],)).fetchall()
+        if [tuple(r) for r in indexes] != [
+                (i, item["path"], "sha256:"+item["digest"]) for i,item in enumerate(manifest)]:
+            return False
+        task.artifact_paths = [item["path"] for item in manifest]
+        task.acceptance = audit
+        task.status = "completed"
+        task.one_line_status = task.final_text = "服务重启后已恢复验收通过的文件。"
+        return True
+
     def interrupt_unfinished(self) -> None:
         with self._lock, self._conn:
             rows = self._conn.execute(
@@ -532,11 +775,16 @@ class SQLiteConversationStore:
             ).fetchall()
             for row in rows:
                 turn = self._turn(row)
-                if turn.status == "pending":
+                restored = False
+                pending = turn.status == "pending"
+                if pending:
                     turn.status = "interrupted"
                     turn.error = "服务已重启，这条消息未处理完。"
                 for task in turn.tasks:
                     if task.status == "running" or task.status == "held":
+                        if self._restore_publication(turn, task):
+                            restored = True
+                            continue
                         task.status = "interrupted"
                         task.one_line_status = "服务重启，任务已中断。"
                         for entry in task.feed:
@@ -546,6 +794,8 @@ class SQLiteConversationStore:
                             if step["status"] in {"pending", "running"}:
                                 step["status"] = "interrupted"
                                 step["detail"] = "服务重启，步骤已中断。"
+                if restored and pending and all(t.status == "completed" for t in turn.tasks):
+                    turn.status, turn.error = "replied", ""
                 for approval in turn.approvals:
                     if approval.status == "pending":
                         approval.status = "interrupted"

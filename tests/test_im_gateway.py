@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import tempfile
 import unittest
@@ -11,11 +12,111 @@ import httpx
 
 from human_agent.bootstrap import assemble_system
 from human_agent.channels.im_gateway import IMChannelGateway, JSONIMChannelStore, compute_feishu_signature
-from human_agent.contracts import SECRET_MASK, EventKind, IMChannelConfig, NeuralEvent, SignalLamp
+from human_agent.channels.scheduler import UserScheduleManager
+from human_agent.contracts import SECRET_MASK, EventKind, IMChannelConfig, NeuralEvent, SignalLamp, UserScheduleSpec
 from human_agent.core.bus import NerveBus
 
 
 class IMGatewayTests(unittest.IsolatedAsyncioTestCase):
+    async def test_schedule_routes_only_its_own_replies_to_original_destinations(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sent = []
+            delivered = asyncio.Event()
+
+            async def receive(request):
+                body = json.loads(request.content)
+                sent.append((body["text"], body["chat_id"]))
+                if len(sent) == 3:
+                    delivered.set()
+                return httpx.Response(200, json={"ok": True})
+
+            bus = NerveBus()
+            gateway = IMChannelGateway(
+                store=JSONIMChannelStore(Path(folder) / "im.json"), bus=bus, http_transport=httpx.MockTransport(receive),
+            )
+            manager = UserScheduleManager(db_path=Path(folder) / "brain.db", bus=bus)
+            scopes = []
+
+            def capture(event):
+                if event.kind == EventKind.USER_MESSAGE:
+                    scopes.append({key: event.payload[key] for key in ("session_id", "request_id")})
+
+            def channel(chat):
+                gateway.upsert_channel(IMChannelConfig(
+                    channel_id="ops", kind="telegram", display_name="Ops", bot_token="test", default_chat_id=chat,
+                ))
+
+            def reply(scope, text, **extra):
+                bus.emit_nowait(NeuralEvent(EventKind.BRAIN_REPLY, SignalLamp.YELLOW, "supervisor",
+                                            {**scope, "text": text, **extra}))
+
+            bus.tap(capture)
+            gateway.start()
+            channel("123")
+            try:
+                spec = manager.upsert_schedule(UserScheduleSpec(
+                    "daily", "日报", "检查进度", "0 9 * * *", session_id="work", deliver_to_im=True,
+                ))
+                await manager.trigger_now(spec.schedule_id)
+                await manager.trigger_now(spec.schedule_id)
+                first, second = scopes
+                reply(first, "接单", dispatched_task_id="job")
+                reply(second, "第二次")
+                reply({"session_id": "work", "request_id": "web"}, "私人回复")
+                reply({**first, "session_id": "other"}, "其他会话")
+                reply(first, "交付", task_id="job")
+                reply(first, "重复交付")
+                await manager.trigger_now(spec.schedule_id)
+                manager.delete_schedule(spec.schedule_id)
+                reply({"session_id": "work", "request_id": "later"}, "删除后的普通对话")
+                reply({"session_id": "work"}, "缺少请求编号")
+                await asyncio.wait_for(delivered.wait(), 2)
+                channel("456")
+                reply(scopes[-1], "不能转给新的收件人")
+            finally:
+                await manager.stop()
+                await gateway.stop()
+            self.assertEqual(sent, [("接单", "123"), ("第二次", "123"), ("交付", "123")])
+
+    async def test_schedule_in_an_im_session_cannot_bypass_opt_out_or_destination_change(self):
+        with tempfile.TemporaryDirectory() as folder:
+            sent = []
+
+            async def receive(request):
+                sent.append(json.loads(request.content)["content"]["text"])
+                return httpx.Response(200, json={"code": 0})
+
+            bus = NerveBus()
+            gateway = IMChannelGateway(
+                store=JSONIMChannelStore(Path(folder) / "im.json"), bus=bus, http_transport=httpx.MockTransport(receive),
+            )
+            gateway.start()
+            self.addAsyncCleanup(gateway.stop)
+
+            def configure(target):
+                gateway.upsert_channel(IMChannelConfig(
+                    channel_id="ops", kind="feishu", display_name="Ops", verification_token="test",
+                    webhook_url=f"https://open.feishu.cn/open-apis/bot/v2/hook/{target}",
+                ))
+
+            configure("first")
+            code, body = await gateway.handle_webhook("ops", {}, {
+                "header": {"token": "test"}, "event": {
+                    "sender": {"sender_id": {"open_id": "who"}},
+                    "message": {"message_id": "m", "chat_id": "chat", "content": '{"text":"任务"}'},
+                },
+            })
+            self.assertEqual(code, 200)
+            for rid, enabled in [("off", False), ("on", True)]:
+                scope = {"session_id": body["session_id"], "request_id": rid}
+                bus.emit_nowait(NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "user_schedule",
+                                            {**scope, "deliver_to_im": enabled}))
+                if enabled:
+                    configure("second")
+                bus.emit_nowait(NeuralEvent(EventKind.BRAIN_REPLY, SignalLamp.YELLOW, "supervisor", {**scope, "text": rid}))
+            await gateway.stop()
+            self.assertEqual(sent, [])
+
     async def test_feishu_telegram_inbound_auth_dedup_and_outbound_signing(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

@@ -55,13 +55,15 @@ class CodeHandsOrgan:
             organ_id=self.organ_id,
             success=out.success,
             one_line_summary=out.one_line_summary,
-            detail_file_path=out.trace_file_path,
+            detail_file_path=out.trace_file_path, steps_taken=out.steps_taken, command_digest=out.command_digest,
             lamp=SignalLamp.YELLOW if out.success or out.needs_input or False in (out.merge_approved, out.baseline_approved)
             else SignalLamp.RED,
             used_edge_ids=list(ticket.used_edge_ids),
             needs_input=out.needs_input,
             artifact_paths=out.artifact_paths,
             learning_outcome=out.learning_outcome,
+            file_readback=out.file_readback,
+            regression_readback=out.regression_readback,
             structured_findings=out.structured_findings, command_summary=out.command_summary,
             spinal_violation=out.spinal_violation, approval_denied=out.approval_denied,
             branch_name=out.branch_name,
@@ -75,4 +77,5 @@ class CodeHandsOrgan:
             verification_message=out.verification_message,
             baseline_approved=out.baseline_approved,
             deliverable_text=out.deliverable_text,
+            document_review=out.document_review, document_readbacks=out.document_readbacks,
         )

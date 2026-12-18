@@ -26,6 +26,35 @@ class ObservationSourceKind(StrEnum):
     WEBHOOK = "webhook"
     IM_AMBIENT = "im_ambient"
     PROSPECTIVE_DUE = "prospective_due"
+    REFLECTION = "reflection"
+
+
+class ReflectionKind(StrEnum):
+    OPEN_GOAL = "open_goal"
+    DECISION_CONFLICT = "decision_conflict"
+    RECURRING_PROBLEM = "recurring_problem"
+    SKILL_OPPORTUNITY = "skill_opportunity"
+
+
+@dataclass(frozen=True, slots=True)
+class ReflectionEvidence:
+    """One scoped fact, request or task receipt from a current supervisor snapshot.
+
+    The subject identifies the goal, decision slot, error signature or procedure.
+    evidence_id identifies the independent source, never an individual retry.
+    An inactive problem is a recovery marker. Skills require verified outcomes.
+    """
+
+    kind: ReflectionKind
+    project_key: str
+    session_id: str
+    evidence_id: str
+    subject: str
+    detail: str = ""
+    active: bool = True
+    verified: bool = False
+    occurred_at: float = 0.0
+    group_key: str = field(default="", repr=False)
 
 
 class AppraisalLevel(StrEnum):

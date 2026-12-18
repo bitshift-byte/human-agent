@@ -322,7 +322,7 @@ export function Sidebar() {
                       aria-label="删除对话"
                       title="删除对话"
                       onClick={() => {
-                        if (window.confirm(`确定删除对话「${session.title}」吗？`)) {
+                        if (window.confirm(`删除对话「${session.title}」及其关联的对话记忆？\n已单独保存的偏好、文件和运行日志会保留。此操作无法撤销。`)) {
                           void deleteSession(session.session_id);
                         }
                       }}

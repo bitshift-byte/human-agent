@@ -52,6 +52,6 @@ def workbench(
             counts=store.workspace_counts(session_id, _today(zone)),
             journal=[_journal(row) for row in store.workspace_observations(session_id)],
             intentions=[asdict(item) for item in store.list_intentions(session_id)],
-            thresholds=store.attention_overrides(),
+            thresholds=store.attention_overrides(session_id),
         )
     return payload

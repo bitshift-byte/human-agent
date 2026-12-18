@@ -15,13 +15,17 @@ from human_agent.contracts import (
     ObservationAdmission, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode, ProspectiveIntention,
     SalienceVerdict, utc_now_iso,
 )
-from human_agent.core.proactive import ProactiveBudgetTracker, ProspectiveTracker, SalienceGate, ThresholdCalibrator
+from human_agent.core.proactive import (
+    ProactiveBudgetTracker, ProspectiveTracker, ReflectionEngine, SalienceGate, ThresholdCalibrator,
+)
 
 
 class SQLiteProactiveStore:
-    def __init__(self, connection: sqlite3.Connection, lock: RLock) -> None:
+    def __init__(self, connection: sqlite3.Connection, lock: RLock, project_key: str | None = None) -> None:
         self._conn = connection
         self._lock = lock
+        self._project_key = project_key
+        self._project_match = "%" + ReflectionEngine.project_token(project_key) + "%" if project_key else "%"
 
     def mode(self) -> ProactiveMode:
         with self._lock:
@@ -62,18 +66,27 @@ class SQLiteProactiveStore:
                 return ObservationAdmission(mode, AttentionThreshold(), BudgetUsage())
             row = self._attention_row(observation.source_kind, observation.source_id)
             attention = self._threshold(row)
-            duplicate = self._conn.execute(
-                """SELECT 1 FROM observation_journal
-                   WHERE fingerprint = ? AND recorded_at > ? AND drop_reason != 'duplicate' LIMIT 1""",
-                (observation.fingerprint, now - SalienceGate.DUPLICATE_SECONDS),
-            ).fetchone()
+            reflection = observation.source_kind == ObservationSourceKind.REFLECTION
+            if reflection:
+                # Replaying a snapshot must not repeat a notice, even after restart or cooldown.
+                duplicate = self._conn.execute(
+                    """SELECT 1 FROM observation_journal WHERE fingerprint = ? AND recorded_at > ?
+                       AND (notice_delivered = 1 OR stage IN ('appraising', 'notified_l2')) LIMIT 1""",
+                    (observation.fingerprint, now - ReflectionEngine.MAX_AGE_SECONDS),
+                ).fetchone()
+            else:
+                duplicate = self._conn.execute(
+                    """SELECT 1 FROM observation_journal
+                       WHERE fingerprint = ? AND recorded_at > ? AND drop_reason != 'duplicate' LIMIT 1""",
+                    (observation.fingerprint, now - SalienceGate.DUPLICATE_SECONDS),
+                ).fetchone()
             cooling = self._conn.execute(
                 """SELECT 1 FROM observation_journal
                    WHERE fingerprint = ? AND recorded_at > ? AND appraisal_at IS NOT NULL LIMIT 1""",
                 (observation.fingerprint, now - attention.cooldown_sec),
             ).fetchone()
             source_cooling = (
-                row is not None and attention.cooldown_sec > AttentionThreshold().cooldown_sec
+                row is not None and (reflection or attention.cooldown_sec > AttentionThreshold().cooldown_sec)
                 and row["last_triggered_at"] is not None and row["last_triggered_at"] > now - attention.cooldown_sec
             )
             return ObservationAdmission(
@@ -105,6 +118,18 @@ class SQLiteProactiveStore:
             verdict = assess(state)
             reserve = verdict.passed and state.mode == ProactiveMode.ACTIVE
             stage = "appraising" if reserve else "observed" if verdict.passed else "filtered_system1"
+            gate = {"matched_intentions": verdict.matched_intentions, "lit_neuron_ids": verdict.lit_neuron_ids}
+            if observation.source_kind == ObservationSourceKind.REFLECTION:
+                if not reserve:
+                    previous = self._conn.execute(
+                        """SELECT stage, drop_reason FROM observation_journal WHERE fingerprint = ?
+                           ORDER BY recorded_at DESC, rowid DESC LIMIT 1""", (observation.fingerprint,),
+                    ).fetchone()
+                    if previous and tuple(previous) == (stage, verdict.drop_reason):
+                        return False
+                gate.update({key: observation.metadata[key] for key in (
+                    "reflection_kind", "evidence_count", "evidence_ids",
+                )})
             created = datetime.fromtimestamp(now, timezone.utc).isoformat(timespec="seconds")
             written = self._conn.execute(
                 """INSERT INTO observation_journal(
@@ -116,7 +141,7 @@ class SQLiteProactiveStore:
                     observation.observation_id, observation.source_kind, observation.source_id,
                     observation.fingerprint, observation.title, observation.summary, observation.session_id,
                     observation.raw_ref, verdict.salience_score, verdict.threshold, verdict.drop_reason, stage,
-                    json.dumps({"matched_intentions": verdict.matched_intentions, "lit_neuron_ids": verdict.lit_neuron_ids}),
+                    json.dumps(gate, ensure_ascii=False),
                     now if reserve else None, created, now,
                 ),
             ).rowcount
@@ -149,7 +174,8 @@ class SQLiteProactiveStore:
             row = self._conn.execute(
                 """SELECT t.muted, j.stage, j.approval_state FROM observation_journal AS j
                    LEFT JOIN attention_thresholds AS t USING(source_kind, source_id)
-                   WHERE j.observation_id = ?""",
+                   WHERE j.observation_id = ?
+                     AND (j.source_kind != 'reflection' OR j.stage IN ('appraising', 'notified_l2'))""",
                 (observation_id,),
             ).fetchone()
             return (
@@ -163,7 +189,8 @@ class SQLiteProactiveStore:
                 return False
             return bool(self._conn.execute(
                 """UPDATE observation_journal SET notice_delivered = 1
-                   WHERE observation_id = ? AND notice_delivered = 0""",
+                   WHERE observation_id = ? AND notice_delivered = 0
+                     AND (source_kind != 'reflection' OR stage = 'notified_l2')""",
                 (observation_id,),
             ).rowcount)
 
@@ -196,7 +223,8 @@ class SQLiteProactiveStore:
     def observation(self, observation_id: str) -> dict[str, Any] | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM observation_journal WHERE observation_id = ?", (observation_id,),
+                """SELECT * FROM observation_journal WHERE observation_id = ?
+                   AND (source_kind != 'reflection' OR source_id LIKE ?)""", (observation_id, self._project_match),
             ).fetchone()
             return self._journal_entry(row) if row else None
 
@@ -290,6 +318,13 @@ class SQLiteProactiveStore:
         with self._lock, self._conn:
             self._conn.execute("DELETE FROM prospective_intentions WHERE session_id = ?", (session_id,))
             self._conn.execute(
+                "DELETE FROM attention_thresholds WHERE source_kind = 'reflection' AND source_id LIKE ?",
+                ("%" + ReflectionEngine.session_suffix(session_id),),
+            )
+            self._conn.execute(
+                "DELETE FROM observation_journal WHERE source_kind = 'reflection' AND session_id = ?", (session_id,),
+            )
+            self._conn.execute(
                 """UPDATE observation_journal
                    SET approval_state = CASE WHEN approval_state = 'pending' THEN 'cancelled' ELSE approval_state END,
                        stage = CASE WHEN notice_delivered = 0 THEN 'notice_suppressed' ELSE stage END
@@ -351,7 +386,12 @@ class SQLiteProactiveStore:
             )
             return updated
 
-    def unmute(self, source_kind: ObservationSourceKind, source_id: str) -> bool:
+    def unmute(self, source_kind: ObservationSourceKind, source_id: str, *, session_id: str | None = None) -> bool:
+        if source_kind == ObservationSourceKind.REFLECTION and (
+            not session_id or not source_id.endswith(ReflectionEngine.session_suffix(session_id))
+            or (self._project_key and not ReflectionEngine.in_scope(source_id, self._project_key, session_id))
+        ):
+            return False
         with self._lock, self._conn:
             return bool(self._conn.execute(
                 """UPDATE attention_thresholds SET muted = 0, updated_at = ?
@@ -359,13 +399,15 @@ class SQLiteProactiveStore:
                 (utc_now_iso(), source_kind, source_id),
             ).rowcount)
 
-    def attention_overrides(self) -> list[dict[str, Any]]:
+    def attention_overrides(self, session_id: str | None = None) -> list[dict[str, Any]]:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT source_kind, source_id, threshold, cooldown_sec, muted, helpful_count, dismissed_count
                    FROM attention_thresholds WHERE source_kind != 'settings'
+                   AND (source_kind != 'reflection' OR (source_id LIKE ? AND source_id LIKE ?))
                    AND (muted = 1 OR threshold != 0.55 OR cooldown_sec != 1800)
                    ORDER BY muted DESC, updated_at DESC LIMIT 200""",
+                ("%" + ReflectionEngine.session_suffix(session_id) if session_id else None, self._project_match),
             ).fetchall()
             return [{**dict(row), "muted": bool(row["muted"])} for row in rows]
 
@@ -373,10 +415,11 @@ class SQLiteProactiveStore:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT * FROM observation_journal WHERE (session_id IS NULL OR session_id IS ?)
+                   AND (source_kind != 'reflection' OR source_id LIKE ?)
                    AND (? = 0 OR notice_delivered = 1)
                    ORDER BY CASE WHEN ? AND approval_state IN ('pending', 'approved') THEN 0 ELSE 1 END,
                        recorded_at DESC LIMIT ?""",
-                (session_id, notices, notices, 30 if notices else 80),
+                (session_id, self._project_match, notices, notices, 30 if notices else 80),
             ).fetchall()
             return [self._journal_entry(row) for row in rows]
 
@@ -385,8 +428,9 @@ class SQLiteProactiveStore:
             row = self._conn.execute(
                 """SELECT COUNT(*) AS observed, COUNT(CASE WHEN stage = 'filtered_system1' THEN 1 END) AS filtered,
                           COUNT(CASE WHEN action = 'silent_log' THEN 1 END) AS silent
-                   FROM observation_journal WHERE recorded_at >= ? AND (session_id IS NULL OR session_id IS ?)""",
-                (since, session_id),
+                   FROM observation_journal WHERE recorded_at >= ? AND (session_id IS NULL OR session_id IS ?)
+                   AND (source_kind != 'reflection' OR source_id LIKE ?)""",
+                (since, session_id, self._project_match),
             ).fetchone()
             return dict(row)
 
@@ -394,7 +438,8 @@ class SQLiteProactiveStore:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT * FROM observation_journal WHERE notice_delivered = 0
-                   AND stage IN ('notified_l2', 'proposed_l3') ORDER BY recorded_at""",
+                   AND (source_kind != 'reflection' OR source_id LIKE ?)
+                   AND stage IN ('notified_l2', 'proposed_l3') ORDER BY recorded_at""", (self._project_match,),
             ).fetchall()
             return [self._journal_entry(row) for row in rows]
 
@@ -433,6 +478,7 @@ class SQLiteProactiveStore:
                 """SELECT j.source_kind, j.source_id FROM observation_journal AS j
                    JOIN attention_thresholds AS t USING(source_kind, source_id)
                    WHERE j.feedback = 'helpful' AND j.notice_delivered = 1 AND t.muted = 0
+                   AND j.source_kind != 'reflection'
                    GROUP BY j.source_kind, j.source_id HAVING COUNT(DISTINCT j.fingerprint) >= 3
                    ORDER BY COUNT(DISTINCT j.fingerprint) DESC, j.source_id LIMIT 10""",
             ).fetchall()

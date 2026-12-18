@@ -93,6 +93,12 @@ class DesktopBuilder:
     def note_missing_input(self, topic_id: str) -> None:
         self._needs_input_topic = topic_id
 
+    def forget_source(self, session_id: str) -> None:
+        for notes in self._recalled_notes.values():
+            for note in tuple(notes):
+                if note.source_session_id == session_id:
+                    notes.remove(note)
+
     def export_state(self) -> dict[str, Any]:
         return {
             "topic": self._topic,

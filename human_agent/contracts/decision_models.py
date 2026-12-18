@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
 from enum import Enum
 from typing import Any, Literal
@@ -49,6 +50,11 @@ class ActiveTaskItem:
     organ_status: str = "active"
     organ_origin: str = "builtin"
     last_progress_at: str | None = None
+    routing: dict[str, Any] = field(default_factory=dict)
+    goal_check: str = ""
+    acceptance: dict[str, Any] = field(default_factory=dict)
+    skill_match: dict[str, Any] = field(default_factory=dict)
+    specialist_tokens: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -161,6 +167,7 @@ class DesktopSnapshot:
     pinned_user_profile: str = ""
     schedules_available: bool = False
     prospective_available: bool = False
+    protected_project: bool = False
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -175,6 +182,7 @@ class DesktopSnapshot:
             "topic_title": self.topic_title,
             "current_goal": self.current_goal,
             "plan_organ_ids": list(self.plan_organ_ids),
+            "protected_project": self.protected_project,
             "active_combo_ids": list(self.active_combo_ids),
             "other_topics": [
                 {"topic_id": item.topic_id, "topic": item.topic, "summary": item.last_assistant}
@@ -290,11 +298,20 @@ class OrganTicket:
     restricted_tools: list[str] | None = None
     require_isolated_write: bool = False
     organ_config: OrganRuntimeConfig | None = None
+    goal_step: bool = False
+    requirements: dict[str, Any] = field(default_factory=dict)
+    method_card_title: str = ""
+    acceptance_generation: str = ""
+    stage_file: bool = False
     proactive: bool = False
     proactive_observation_id: str | None = None
     max_steps: int | None = None
     timeout_sec: float | None = None
     approved_command: str | None = None
+    routing: dict[str, Any] = field(default_factory=dict)
+    document_step: bool = False
+    review_paths: tuple[str, ...] = ()
+    revision_feedback: str = ""
 
     @property
     def approval_instruction(self) -> str:
@@ -305,6 +322,85 @@ class OrganTicket:
         if self.source_needed:
             text += f"\n需要核对的共享资料　{self.source_needed}"
         return text
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedFile:
+    """Transient data from the authorized writer. Only the digest is persisted."""
+
+    path: str
+    digest: str
+    lines: tuple[str, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class HabitFeedback:
+    root_task_id: str
+    task_id: str
+    habit_id: str
+    verdict: Literal["met", "violated", "unknown", "not_applicable"]
+    evidence_kind: str
+    artifact_digest: str
+    created_at: str
+    project_key: str = "default"
+    verification: Literal["passed", "failed", "unknown"] = "unknown"
+
+
+@dataclass(frozen=True, slots=True)
+class HabitExperience:
+    """Totals for a live rule revision, plus the requested or most recent receipt."""
+
+    habit_id: str
+    title: str
+    summary: str
+    origin: str
+    met: int
+    violated: int
+    accepted: int
+    corrected: int
+    passed: int
+    failed: int
+    verified_met: int
+    last_root_task_id: str
+    last_task_id: str
+    last_verdict: str
+    last_outcome: str
+    verification: str
+    evidence_kind: str
+    artifact_digest: str
+    updated_at: str
+
+    @property
+    def score(self) -> int:
+        """Ranking evidence, not a probability or a causal estimate.
+
+        A direct review supersedes the proxy on the same root. A correction
+        offsets two successful uses, so one new pass cannot erase it.
+        """
+        return self.accepted + self.verified_met - 2 * self.corrected
+
+    @property
+    def status(self) -> str:
+        if self.origin != "inferred":
+            return "protected"
+        if self.corrected >= 2 and self.score <= -2:
+            return "disabled"
+        if self.score < 0:
+            return "demoted"
+        return "active" if self.score >= 2 else "trial"
+
+    @property
+    def reviewable(self) -> bool:
+        return (not self.last_outcome and self.last_verdict != "not_applicable"
+                and self.verification != "failed" and self.status != "disabled")
+
+
+@dataclass(frozen=True, slots=True)
+class DocumentReview:
+    verdict: Literal["pass", "revise", "blocked"]
+    summary: str
+    fix_paths: tuple[str, ...] = ()
+    issues: tuple[str, ...] = ()
 
 
 @dataclass(slots=True)
@@ -336,6 +432,18 @@ class OrganResult:
     spinal_violation: bool = False
     approval_denied: bool = False
     deliverable_text: str = ""
+    steps_taken: int = 0
+    prepared_repair: Callable[[], tuple[str, str, float]] | None = field(default=None, repr=False, compare=False)
+    regression_readback: Callable[[], dict | None] | None = field(default=None, repr=False, compare=False)
+    file_readback: Callable[[], VerifiedFile | None] | None = field(default=None, repr=False, compare=False)
+    document_review: DocumentReview | None = None
+    document_readbacks: tuple[Callable[[], VerifiedFile | None], ...] = field(default=(), repr=False, compare=False)
+    command_digest: str = ""
+    acceptance_outcome: str = ""
+    source_group: str = ""
+    bundle_checks: list[dict] = field(default_factory=list)
+    initial_checks: list[dict] = field(default_factory=list)
+    repair_count: int = 0
 
 
 class BrainReviewAction(str, Enum):
@@ -353,6 +461,7 @@ class BrainReviewDecision:
     target_organ: str | None = None
     gap_reason: str = ""
     spawn_specialist: SpecialistProposal | None = None
+    review_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -411,6 +520,11 @@ class SubAgentRunOutput:
     spinal_violation: bool = False
     approval_denied: bool = False
     deliverable_text: str = ""
+    regression_readback: Callable[[], dict | None] | None = field(default=None, repr=False, compare=False)
+    file_readback: Callable[[], VerifiedFile | None] | None = field(default=None, repr=False, compare=False)
+    document_review: DocumentReview | None = None
+    document_readbacks: tuple[Callable[[], VerifiedFile | None], ...] = field(default=(), repr=False, compare=False)
+    command_digest: str = ""
 
 
 @dataclass(slots=True)

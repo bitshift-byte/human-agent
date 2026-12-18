@@ -12,7 +12,7 @@ import re
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 from uuid import uuid4
 
 import httpx
@@ -42,6 +42,12 @@ def compute_feishu_signature(secret: str, timestamp: str) -> str:
     return base64.b64encode(digest).decode("utf-8")
 
 
+class _Recipient(NamedTuple):
+    channel_id: str
+    revision: str
+    chat_id: str | None = None
+
+
 class IMChannelGateway:
     """Bridges inbound Feishu/Telegram messages to NerveBus and relays BRAIN_REPLY/SPINAL_HOLD outbound."""
 
@@ -60,8 +66,8 @@ class IMChannelGateway:
         self._http_transport = http_transport
         self._observe_ambient = observe_ambient
         self._seen_messages: deque[str] = deque(maxlen=512)
-        self._session_targets: dict[str, tuple[str, str]] = {}
-        self._broadcast_sessions: set[str] = set()
+        self._session_targets: dict[str, _Recipient] = {}
+        self._reply_targets: dict[tuple[str, str], tuple[_Recipient, ...]] = {}
         self._unsub_tap: Callable[[], None] | None = None
         self._outbound_tasks: set[asyncio.Task[Any]] = set()
         self._stopping = False
@@ -74,6 +80,8 @@ class IMChannelGateway:
 
     async def stop(self) -> None:
         self._stopping = True
+        self._reply_targets.clear()
+        self._session_targets.clear()
         if self._unsub_tap is not None:
             self._unsub_tap()
             self._unsub_tap = None
@@ -103,39 +111,63 @@ class IMChannelGateway:
         self._outbound_tasks.add(task)
         task.add_done_callback(self._outbound_tasks.discard)
 
+    def discard_session(self, session_id: str) -> None:
+        self._session_targets.pop(session_id, None)
+        for key in tuple(self._reply_targets):
+            if key[0] == session_id:
+                self._reply_targets.pop(key)
+
     def _on_bus_event(self, event: NeuralEvent) -> None:
         payload = event.payload
         if payload.get("proactive_observation_id"):
             return
-        if event.kind == EventKind.USER_MESSAGE:
-            if payload.get("deliver_to_im") and payload.get("session_id"):
-                self._broadcast_sessions.add(str(payload["session_id"]))
-            return
-
         session_id = str(payload.get("session_id") or "")
         if not session_id:
             return
-
-        if event.kind == EventKind.BRAIN_REPLY:
-            text = str(payload.get("text") or "").strip()
-            if not text:
+        request_id = str(payload.get("request_id") or payload.get("reply_to") or "")
+        key = (session_id, request_id)
+        direct = self._session_targets.get(session_id)
+        if event.kind == EventKind.USER_MESSAGE:
+            self._reply_targets.pop(key, None)
+            if not request_id:
                 return
-            target = self._session_targets.get(session_id)
-            if target is not None:
-                channel_id, chat_id = target
-                self._spawn(self.send_message(channel_id, text, chat_id=chat_id))
-            elif session_id in self._broadcast_sessions:
-                for ch in self._store.list_channels():
-                    if ch.enabled and (ch.webhook_url or ch.default_chat_id):
-                        self._spawn(self.send_message(ch.channel_id, text))
-        elif event.kind == EventKind.SPINAL_HOLD:
-            target = self._session_targets.get(session_id)
-            if target is not None:
-                channel_id, chat_id = target
-                organ_name = str(payload.get("organ_name") or payload.get("organ_id") or "专员")
-                reason = str(payload.get("reason") or "高风险操作待批准")
-                alert = f"[需要审批] {organ_name} 触发安全拦截：{reason}。请前往 Human Agent 工作台确认批准或拒绝。"
-                self._spawn(self.send_message(channel_id, alert, chat_id=chat_id))
+            targets: tuple[_Recipient, ...] = ()
+            if event.source == "user_schedule" and payload.get("deliver_to_im") is True:
+                if direct is not None:
+                    targets = (direct,)
+                elif not session_id.startswith("im_"):
+                    # Pin recipients at trigger time. Never broadcast a lost IM conversation.
+                    targets = tuple(
+                        _Recipient(ch.channel_id, target[1]) for ch in self._store.list_channels()
+                        if (target := self._approval_destination(ch)) is not None
+                    )
+            elif direct is not None and event.source in ("im_feishu", "im_telegram"):
+                targets = (direct,)
+            if targets:
+                # Silent tasks may never produce a final BRAIN_REPLY.
+                if len(self._reply_targets) >= 512:
+                    self._reply_targets.pop(next(iter(self._reply_targets)))
+                self._reply_targets[key] = targets
+            return
+        if ((event.kind == EventKind.SPINAL_RELEASED and payload.get("interrupted"))
+                or (event.kind == EventKind.ORGAN_PROGRESS and payload.get("task", {}).get("status") == "cancelled")):
+            self._reply_targets.pop(key, None)
+            return
+
+        recipients = self._reply_targets.get(key, ())
+        if not request_id and direct is not None:
+            recipients = (direct,)  # Legacy direct IM events lack a request identifier.
+        if event.kind == EventKind.BRAIN_REPLY:
+            if not (payload.get("held_task_id") or payload.get("dispatched_task_id")):
+                self._reply_targets.pop(key, None)
+            if text := str(payload.get("text") or "").strip():
+                for target in recipients:
+                    self._spawn(self._send_pinned(target, text))
+        elif event.kind == EventKind.SPINAL_HOLD and direct is not None and direct in recipients:
+            organ_name = str(payload.get("organ_name") or payload.get("organ_id") or "专员")
+            reason = str(payload.get("reason") or "高风险操作待批准")
+            alert = f"[需要审批] {organ_name} 触发安全拦截：{reason}。请前往 Human Agent 工作台确认批准或拒绝。"
+            self._spawn(self._send_pinned(direct, alert))
 
     @staticmethod
     def _parse_feishu_inbound(payload: dict[str, Any]) -> tuple[str, str, str, str]:
@@ -268,7 +300,10 @@ class IMChannelGateway:
             self._seen_messages.append(dedup_key)
         session_id = f"im_{channel.kind}_{session_digest}"
         request_id = f"im_{uuid4().hex[:10]}"
-        self._session_targets[session_id] = (channel.channel_id, target_chat)
+        if target := self._approval_destination(channel, target_chat):
+            self._session_targets[session_id] = _Recipient(channel.channel_id, target[1], target_chat)
+        else:
+            self._session_targets.pop(session_id, None)
 
         if self._conversations is not None:
             self._conversations.create_session(session_id, f"{channel.display_name} ({target_chat})")
@@ -294,10 +329,10 @@ class IMChannelGateway:
         return self._approval_destination(channel)
 
     @staticmethod
-    def _approval_destination(channel: IMChannelConfig | None) -> tuple[str, str] | None:
+    def _approval_destination(channel: IMChannelConfig | None, chat_id: str | None = None) -> tuple[str, str] | None:
         if channel is None or not channel.enabled:
             return None
-        target = channel.webhook_url if channel.kind == "feishu" else channel.default_chat_id
+        target = channel.webhook_url if channel.kind == "feishu" else (chat_id or channel.default_chat_id)
         if not target:
             return None
         revision = hashlib.sha256(
@@ -307,11 +342,14 @@ class IMChannelGateway:
         return label, revision
 
     async def send_approved(self, channel_id: str, revision: str, text: str) -> bool:
-        channel = self._store.get_channel(channel_id)
-        target = self._approval_destination(channel)
-        if channel is None or target is None or not hmac.compare_digest(target[1], revision):
+        return await self._send_pinned(_Recipient(channel_id, revision), text)
+
+    async def _send_pinned(self, recipient: _Recipient, text: str) -> bool:
+        channel = self._store.get_channel(recipient.channel_id)
+        target = self._approval_destination(channel, recipient.chat_id)
+        if channel is None or target is None or not hmac.compare_digest(target[1], recipient.revision):
             return False
-        return await self._send_message(channel, text)
+        return await self._send_message(channel, text, chat_id=recipient.chat_id)
 
     async def send_message(self, channel_id: str, text: str, *, chat_id: str | None = None) -> bool:
         channel = self._store.get_channel(channel_id)

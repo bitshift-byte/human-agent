@@ -1,3 +1,4 @@
+import { DiagramPreview } from "./DiagramPreview";
 import { useMemo, useState, type ReactNode } from "react";
 import { Streamdown, type Components } from "streamdown";
 import { cjk } from "@streamdown/cjk";
@@ -488,6 +489,9 @@ export function MarkdownView({
         const match = codeClass?.match(/language-([\w+-]+)/);
         const isBlock = "data-block" in props;
         const raw = extractNodeText(children);
+        if (isDocument && match?.[1]?.toLowerCase() === "mermaid") {
+          return <DiagramPreview source={raw} />;
+        }
         if (isBlock || match || raw.includes("\n")) {
           return (
             <CodeBlock lang={match?.[1] ?? ""} collapsible={collapsibleCode}>

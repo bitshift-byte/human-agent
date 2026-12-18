@@ -289,7 +289,7 @@ class TestNeuralSupervisorFlow(unittest.IsolatedAsyncioTestCase):
                 self.assertIn("organ_search_eyes", organ_ids)
                 self.assertIn("organ_code_hands", organ_ids)
 
-                # 2. Dispatch weekly report task -> verify non-blocking organ execution + Hebbian reinforcement
+                # 2. Dispatch weekly report task -> verify non-blocking execution without evidence for style
                 before_syn = {s.edge_id: s.weight for s in bundle.store.list_synapses()}
                 await bundle.bus.publish(
                     NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "u", {"text": "帮我整理本周周报"})
@@ -298,7 +298,7 @@ class TestNeuralSupervisorFlow(unittest.IsolatedAsyncioTestCase):
                 await bundle.bus.drain_until_idle()
 
                 after_syn = {s.edge_id: s.weight for s in bundle.store.list_synapses()}
-                self.assertGreater(after_syn["syn_weekly_to_style"], before_syn["syn_weekly_to_style"])
+                self.assertEqual(after_syn["syn_weekly_to_style"], before_syn["syn_weekly_to_style"])
                 log_files = list((ws / "data" / "logs").glob("*_report.md"))
                 self.assertEqual(len(log_files), 1)
 

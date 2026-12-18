@@ -208,6 +208,27 @@ class BrainDecisionFormatTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual([e["tool_call_id"] for e in errors], ["call_dispatch_organ"])
                 self.assertIn(reason.lower(), errors[0]["content"].lower())
 
+    async def test_plan_review_without_command_repairs_or_explains_why_nothing_was_dispatched(self):
+        self.desktop.plan_organ_ids = ["organ_code_hands"]
+        self.desktop.current_input = "核对订单并生成审计报告"
+        self.desktop.protected_project = True
+        write = dict(step_id="report", organ_id="organ_code_hands", instruction="写报告",
+                     source_needed="orders.csv", expected_result="file", scope_paths=["data/artifacts/report.md"])
+        review = dict(step_id="review", organ_id="organ_code_hands", instruction="独立核验",
+                      source_needed="data/artifacts/report.md", depends_on=["report"], expected_result="verify")
+        bad = completion(call("dispatch_plan", {"steps": [write, review]}))
+        good = completion(call("dispatch_plan", {"steps": [write, dict(review, expected_result="inspect")]}))
+        self.create.side_effect = [bad, bad, bad, good]
+        rejected = await self.brain.decide(self.desktop)
+        self.assertEqual(rejected.action, ActionType.REPLY_NOW)
+        self.assertIn("没有可运行的命令", rejected.reply_text)
+        self.assertFalse(rejected.plan_steps)
+        accepted = await self.brain.decide(self.desktop)
+        self.assertEqual(accepted.action, ActionType.DISPATCH_PLAN)
+        self.assertEqual(accepted.plan_steps[0].source_needed, "orders.csv")
+        self.assertIn("inspect", self.create.await_args.kwargs["messages"][-1]["content"])
+        self.assertEqual(self.create.await_count, 4)
+
     async def test_repeated_invalid_batch_cannot_dispatch_or_persist_valid_sibling(self):
         self.desktop.current_input = "记住这个格式，并运行统计脚本"
         self.create.return_value = completion(call("remember_habit", HABIT), call("dispatch_organ", {}))

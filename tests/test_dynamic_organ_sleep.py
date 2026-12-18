@@ -89,7 +89,7 @@ class DynamicSleepTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(revived.status.value, "active")
         self.assertIn(old.organ_id, self.db.search_dendrite_seeds(old.display_name))
 
-    async def test_high_overlap_and_same_topic_merge_but_never_retire_pinned(self):
+    async def test_high_overlap_and_same_topic_require_confirmation_and_never_retire_pinned(self):
         winner = self.create("same", pinned=True)
         loser = self.create("same", weight=.9)
         overlap = self.create("other")
@@ -97,7 +97,13 @@ class DynamicSleepTests(unittest.IsolatedAsyncioTestCase):
         self.store.upsert_spec(replace(overlap, trigger_cues=[*winner.trigger_cues[:4], "additional cue"]))
         self.store.upsert_spec(replace(another_pinned, weight=.25))
         changes = self.sleep.run("2026-12-09")
-        self.assertEqual(sum("合并" in item for item in changes), 2)
+        self.assertFalse(any("合并" in item for item in changes))
+        for item in (loser, overlap):
+            self.assertEqual(self.store.get_spec(item.organ_id).status.value, "active")
+        self.assertNotIn("additional cue", self.store.get_spec(winner.organ_id).trigger_cues)
+        for _ in range(2):
+            proposals = self.manager.growth.snapshot()["proposals"]
+            self.manager.growth.decide(proposals[0]["proposal_id"], approved=True)
         for item in (loser, overlap):
             saved = self.store.get_spec(item.organ_id)
             self.assertEqual((saved.status.value, saved.retired_reason), ("retired", f"merged_into:{winner.organ_id}"))
@@ -118,7 +124,7 @@ class DynamicSleepTests(unittest.IsolatedAsyncioTestCase):
         self.sleep.run("2026-12-09")
         self.assertEqual(self.store.get_spec(trial.organ_id).weight, .527)
 
-    async def test_same_night_does_not_discover_new_duplicates_from_the_previous_merge(self):
+    async def test_new_overlap_after_confirmed_merge_requires_its_own_confirmation(self):
         first = self.create("a", weight=.9)
         middle = self.create("b", weight=.8)
         third = self.create("c", weight=.7)
@@ -127,6 +133,13 @@ class DynamicSleepTests(unittest.IsolatedAsyncioTestCase):
         self.store.upsert_spec(replace(middle, trigger_cues=[*common, "b1", "b2"]))
         self.store.upsert_spec(replace(third, trigger_cues=[*common[:2], "a1", "a2", "b1", "b2"]))
         first_changes = self.sleep.run("2026-12-09")
-        second_changes = self.sleep.run("2026-12-09")
-        self.assertEqual(sum("合并" in item for item in first_changes), 2)
-        self.assertEqual(second_changes, [])
+        self.assertFalse(any("合并" in item for item in first_changes))
+        (proposal,) = self.manager.growth.snapshot()["proposals"]
+        self.manager.growth.decide(proposal["proposal_id"], approved=True)
+        self.assertEqual(self.store.get_spec(middle.organ_id).status.value, "retired")
+        self.assertEqual(self.sleep.run("2026-12-09"), [])
+        self.assertEqual(self.store.get_spec(third.organ_id).status.value, "active")
+        (new_overlap,) = self.manager.growth.snapshot()["proposals"]
+        self.assertNotEqual(proposal["proposal_id"], new_overlap["proposal_id"])
+        self.manager.growth.decide(new_overlap["proposal_id"], approved=True)
+        self.assertEqual(self.store.get_spec(third.organ_id).status.value, "retired")

@@ -1,0 +1,95 @@
+"""Bounded observations and study designs. Predictions cannot be supplied as verdicts."""
+
+from typing import Annotated, Literal
+from pydantic import BaseModel, ConfigDict, Field, model_validator
+
+Label = Annotated[str, Field(min_length=1, max_length=90, pattern=r"^[^\x00-\x1f]+$")]
+Number = Annotated[float, Field(ge=-1e12, le=1e12, allow_inf_nan=False)]
+
+
+class StrictModel(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True, str_strip_whitespace=True)
+
+
+class Observation(StrictModel):
+    subject: Label
+    context: Label
+    metric: Label
+    unit: Label
+    source: Label
+    line: int = Field(ge=1, le=10000000)
+    start: int = Field(ge=0)
+    end: int = Field(ge=1)
+    value: Number
+    ttl: int = Field(ge=1, le=86400 * 30)
+
+    @model_validator(mode="after")
+    def interval(self):
+        if self.end <= self.start:
+            raise ValueError("结束时间应晚于开始时间。")
+        return self
+
+
+class Study(StrictModel):
+    versions: list[Label] = Field(min_length=2, max_length=2)
+    loads: list[Number] = Field(min_length=2, max_length=2)
+    matched: bool
+    controlled: bool
+    samples: list[Annotated[list[Number], Field(min_length=1, max_length=100)]] = Field(
+        min_length=4, max_length=4
+    )
+    control_drift: bool = False
+    failure_rate_exceeded: bool = False
+
+    @model_validator(mode="after")
+    def distinct(self):
+        if self.versions[0] == self.versions[1] or not 0 <= self.loads[0] < self.loads[1]:
+            raise ValueError("需要两个版本和递增的负载。")
+        return self
+
+class SourceGrant(StrictModel):
+    """Input field names match the session board. Other purposes require fresh consent."""
+    kind: Literal["file", "receipts"]
+    path: str = Field(default="", max_length=90)
+    ttl: int = Field(ge=1, le=2592000)
+    first_line: int = Field(default=1, ge=1, le=10000)
+    last_line: int = Field(default=10000, ge=1, le=10000)
+
+    @model_validator(mode="after")
+    def confined(self):
+        import re
+        if self.kind == "file":
+            if (not self.path.endswith((".txt", ".csv", ".md")) or
+                    re.search(r"[\\:\x00-\x1f]", self.path) or
+                    any(not s or s.startswith(".") for s in self.path.split("/")) or
+                    self.first_line > self.last_line):
+                raise ValueError("请选择工作区内的文本或指标表。")
+        elif self.path:
+            raise ValueError("回执不需要文件。")
+        return self
+
+
+
+class DevelopmentPolicy(StrictModel):
+    learning: bool = False
+    planning: bool = False
+    team: bool = False
+    adaptive: bool = False
+    disabled: list[Literal["skills","experiments","forecast","curriculum","memory","world",
+                           "simulation","hierarchy","evolution","transfer"]] = Field(default_factory=list,max_length=10)
+
+
+class TrialScope(StrictModel):
+    method_version: Label
+    purpose: Literal["trial"]
+    max_uses: int = Field(ge=1, le=5)
+    valid_days: int = Field(ge=1, le=7)
+
+
+class ReviewAction(StrictModel):
+    """Pure transforms on a finite packet. There is no command or tool field."""
+    operation: Literal["version_pair", "unique_entity", "partition_keys", "currency", "duration", "mass", "compare"]
+    accepts: Literal["rows", "versions", "pair", "normalized"]
+    produces: Literal["rows", "versions", "pair", "normalized", "finding"]
+    effect: Literal["read_only"] = "read_only"
+    max_rows: Literal[100] = 100

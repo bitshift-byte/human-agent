@@ -713,7 +713,8 @@ export interface PlanStepSpec {
   instruction: string;
   depends_on: string[];
   scope_paths: string[];
-  expected_result: "inspect" | "code_change" | "verify" | string;
+  expected_result: "inspect" | "file" | "code_change" | "verify" | string;
+  source_needed?: string | null;
   verify_command: string | null;
   on_failure_retry_step: string | null;
   max_retries: number;

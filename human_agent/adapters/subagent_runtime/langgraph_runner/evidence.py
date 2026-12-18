@@ -2,13 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import re
 from collections.abc import Sequence
 from typing import NamedTuple
 
 from langchain_core.messages import BaseMessage, ToolMessage
 
-from .targets import arguments, matches_command
+from human_agent.contracts import is_test_command
+from human_agent.core.acceptance import test_evidence
+
+from .targets import matches_command
 
 _RUN_TESTS = re.compile(
     r"(?:运行|跑(?:一[遍下次])?|执行)[^\n。；，]{0,22}(?:测试|单测|用例|unittest|pytest)|"
@@ -32,28 +36,13 @@ def resolve_expected_result(expected: str, user_request: str) -> str:
     return expected
 
 
-def _is_test_command(command: str) -> bool:
-    if re.search(r"[;&|<>\n`]|\$\(", command):
-        return False
-    parts = arguments(command)
-    if parts[:2] == ["uv", "run"]:
-        parts = parts[2:]
-    if not parts or any(p in {"-h", "--help", "--version", "--collect-only", "--co", "--list", "--listTests"}
-                        for p in parts):
-        return False
-    return (
-        parts[0] == "pytest"
-        or (re.fullmatch(r"python(?:3(?:\.\d+)?)?", parts[0]) is not None
-            and parts[1:3] in (["-m", "unittest"], ["-m", "pytest"]))
-        or parts[:2] in (["npm", "test"], ["pnpm", "test"], ["yarn", "test"], ["go", "test"], ["cargo", "test"])
-    )
-
-
 class CommandOutcome(NamedTuple):
     success: bool | None
     display_text: str
     receipt: str
     exit_code: int = -1
+    digest: str = ""
+    verified: bool = False
 
 
 def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request: str) -> CommandOutcome:
@@ -67,7 +56,7 @@ def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request
             continue
         command = artifact.get("command")
         if (not isinstance(command, str) or command in verdicts or not matches_command(command, user_request)
-                or (expected == "tests" and not _is_test_command(command))):
+                or (expected == "tests" and not is_test_command(command))):
             continue
         if artifact.get("executed") is not True:
             refusal = refusal or message.text.strip()
@@ -87,7 +76,10 @@ def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request
         summary = f"已运行「{command}」，退出码 {code}。"
         if stdout:
             summary += f"\n\n{stdout[:560]}"
-        receipt = CommandOutcome(code == 0, summary, f"{label}退出码 {code}。", code)
+        receipt = CommandOutcome(
+            code == 0, summary, f"{label}退出码 {code}。", code, hashlib.sha256(command.strip().encode()).hexdigest(),
+            expected == "tests" and code == 0 and test_evidence(command, stdout),
+        )
         if expected == "command":
             return receipt
         verdicts[command] = receipt

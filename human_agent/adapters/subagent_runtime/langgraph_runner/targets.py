@@ -14,7 +14,7 @@ _SOURCE_FILE = re.compile(rf"(?<![\w:/])({_QUALIFIED_PATH}|{_KNOWN_PATH})(?![\w.
 _QUOTED_SOURCE_FILE = re.compile(r"[\w. /~-]+\.[a-z][a-z0-9_-]*", re.I)
 _QUOTED = re.compile(r"[《「『`\"“]([^\n》」』`\"”]+)[》」』`\"”]")
 _OUTPUT = re.compile(
-    r"(?:写入|保存(?:到|为)?|输出到|存到|write to|save (?:as|to)|"
+    r"(?:写入|写出(?=[：: \t])|保存(?:到|为)?|输出到|存到|write to|save (?:as|to)|"
     r"生成(?:[\u4e00-\u9fff]{0,12}(?:备忘录|报告|简报|清单|摘要))?文件(?=[：: \t]))"
     r"[：: \t]*([^。；，,\n]+)", re.I,
 )

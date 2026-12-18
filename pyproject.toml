@@ -22,5 +22,6 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+semantic = ["onnxruntime>=1.21,<2", "tokenizers>=0.20,<1"]
 desktop = ["keyring>=25,<27", "tzdata>=2025.2; platform_system == 'Windows'"]
 microvm = ["pydantic-monty>=0.0.23,<0.0.24"]

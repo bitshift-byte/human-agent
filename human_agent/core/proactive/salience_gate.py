@@ -37,7 +37,8 @@ class SalienceGate:
         if reason := self.blocked(state):
             return SalienceVerdict(False, 0.0, threshold, reason)
         prior = unit_score(severity)
-        if graph_error:
+        if graph_error or source_kind == ObservationSourceKind.REFLECTION:
+            # A reflection already has an evidence-based score and needs no graph lookup.
             score = prior
         else:
             score = 0.45 * prior + 0.30 * unit_score(intention_boost) + 0.25 * unit_score(neuron_energy)

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import shutil
@@ -15,6 +16,8 @@ from typing import Any, Literal
 
 from langchain_core.tools import ToolException, tool
 
+from human_agent.adapters.verified_delivery import active_draft
+from human_agent.contracts import VerifiedFile
 from human_agent.ports import CommandSandboxPort
 
 from ..command_sandbox import (
@@ -99,6 +102,24 @@ def _search_snapshot(
     return proc.stdout.strip()[:3500] or f"未匹配到 '{pattern}'"
 
 
+def bind_file_readback(
+    files: WorkspaceFiles, relative: Path, display: str, digest: bytes,
+) -> Callable[[], VerifiedFile | None]:
+    """Bind to one successful write. Reopen with the original workspace restrictions at review time."""
+    def readback() -> VerifiedFile | None:
+        try:
+            with files.open_file(relative) as stream:
+                content = stream.read(1_048_577)
+            if len(content) > 1_048_576 or hashlib.sha256(content).digest() != digest:
+                return None
+            lines = content.decode("utf-8-sig").split("\n", 2)[:2]
+            return VerifiedFile(display, digest.hex(), tuple(line.removesuffix("\r") for line in lines))
+        except (OSError, UnicodeError, WorkspaceBoundaryError):
+            return None
+
+    return readback
+
+
 def build_workspace_tools(
     workspace_dir: Path,
     toolset_kind: str = "research",
@@ -112,12 +133,14 @@ def build_workspace_tools(
     artifacts_dir: Path | None = None,
     enable_web_search: bool = True,
     command_timeout_s: int | None = None,
+    write_receipts: dict[str, Callable[[], VerifiedFile | None]] | None = None,
 ) -> list[Any]:
     """Bind tools to a workspace and the current ticket's capability checks."""
     workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots)
     artifacts = WorkspaceFiles(artifacts_dir) if artifacts_dir is not None else None
     web_urls = set(explicit_web_urls(allowed_web_urls))
     edit_lock = Lock()
+    draft = active_draft.get()
 
     def location(value: str) -> tuple[WorkspaceFiles, Path]:
         relative = workspace.relative_path(value)
@@ -170,7 +193,11 @@ def build_workspace_tools(
         """读取工作区内文本文件的指定行范围（默认 1~120 行）。"""
         try:
             source, relative = location(rel_path)
-            lines = read_text(source, relative).splitlines()
+            if (draft and draft.writer is source and draft.text is not None
+                    and draft.spec["artifact"] == relative.as_posix()):
+                lines = draft.text.splitlines()
+            else:
+                lines = read_text(source, relative).splitlines()
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except UnicodeDecodeError as exc:
@@ -193,7 +220,21 @@ def build_workspace_tools(
         try:
             destination, relative = location(rel_path)
             with edit_lock:
-                destination.write_text(relative, content)
+                if draft:
+                    if write_receipts is None:
+                        raise WorkspaceBoundaryError("缺少本次验收回执。")
+                    draft.put(destination, relative, content)
+                    write_receipts[relative.as_posix()] = draft
+                    return f"已暂存文件: {rel_path}，可以回读。通过验收后交付。"
+                if toolset_kind == "documents":
+                    destination.replace_file(relative, content.encode("utf-8"), expected=None)
+                else:
+                    destination.write_text(relative, content)
+                if write_receipts is not None:
+                    display = ("app-artifacts/" if destination is artifacts else "") + relative.as_posix()
+                    write_receipts[display] = bind_file_readback(
+                        destination, relative, display, hashlib.sha256(content.encode("utf-8")).digest(),
+                    )
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except (OSError, UnicodeError) as exc:
@@ -266,6 +307,8 @@ def build_workspace_tools(
             return command_sandbox.execute(workspace, command, timeout_s=command_timeout_s)
         return execute_workspace_command(workspace, command, timeout_s=command_timeout_s)
 
+    # A staged task has exactly one output. Return control to the verifier on that tool call.
+    write_workspace_file.return_direct = draft is not None
     read_tools = [list_workspace_dir, rg_search, read_file_slice, view_file_outline]
     for workspace_tool in [*read_tools, write_workspace_file, apply_patch, fetch_webpage_text, web_search]:
         workspace_tool.handle_tool_error = True

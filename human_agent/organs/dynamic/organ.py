@@ -18,7 +18,8 @@ _SAFETY = (
     "提交合并前由脊髓规则和人工审批决定。操作手册仅提供任务方法。"
 )
 _OUTPUT_FIELDS = {field.name for field in fields(OrganResult)} - {
-    "task_id", "organ_id", "detail_file_path", "lamp", "used_edge_ids",
+    "source_group", "initial_checks", "bundle_checks", "repair_count",
+    "task_id", "organ_id", "detail_file_path", "lamp", "used_edge_ids", "acceptance_outcome", "prepared_repair", "regression_readback",
 }
 
 

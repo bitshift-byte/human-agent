@@ -1,0 +1,8 @@
+{
+  "schedule_id": "qa_morning",
+  "name": "QA-早报",
+  "cron_expr": "0 9 * * *",
+  "timezone": "Asia/Shanghai",
+  "prompt": "只回复 CLOCK-18",
+  "deliver_to_im": false
+}

@@ -220,6 +220,7 @@ class SQLiteProprioceptionStore:
             on_failure_retry_step=str(raw["on_failure_retry_step"]) if raw.get("on_failure_retry_step") else None,
             max_retries=int(raw.get("max_retries", 1)) if isinstance(raw.get("max_retries", 1), int) else 1,
             read_only=bool(raw.get("read_only", False)),
+            source_needed=str(raw["source_needed"]) if raw.get("source_needed") else None,
         )
 
     def list_plans(self, session_id: str | None = None, limit: int = 20) -> list[PlanBoardSummary]:

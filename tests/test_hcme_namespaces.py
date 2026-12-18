@@ -6,6 +6,7 @@ import sqlite3
 import tempfile
 import unittest
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
@@ -48,7 +49,7 @@ class HCMENamespaceTest(unittest.TestCase):
             original.close()
             # Re-create the old schema by removing only the newly added columns
             # and their indexes, keeping the original rows and FTS5 index.
-            with sqlite3.connect(db_path) as conn:
+            with closing(sqlite3.connect(db_path)) as conn, conn:
                 for table in ("memory_topics", "memory_episodes", "memory_nodes", "memory_edges"):
                     columns = [row[1] for row in conn.execute(f"PRAGMA table_info({table})")]
                     self.assertIn("namespace", columns)

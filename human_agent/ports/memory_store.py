@@ -23,6 +23,10 @@ class MemoryEngineStore(Protocol):
 
     def get_episode(self, episode_id: str, *, namespace: str = "global") -> MemoryEpisode | None: ...
 
+    def get_recall_episodes(
+        self, episode_ids: Collection[str], *, project_key: str, namespace: str = "global",
+    ) -> dict[str, MemoryEpisode]: ...
+
     def list_topic_episodes(
         self, topic_id: str, *, after_seq: int = 0, limit: int = 40, namespace: str = "global",
     ) -> list[MemoryEpisode]: ...
@@ -59,7 +63,7 @@ class MemoryEngineStore(Protocol):
     def insert_edge(self, edge: BiTemporalEdge) -> None: ...
 
     def save_fact(
-        self, edge: BiTemporalEdge, nodes: list[tuple[MemoryNode, bytes | None]],
+        self, edge: BiTemporalEdge, nodes: list[tuple[MemoryNode, bytes | None]], *, project_key: str | None = None,
     ) -> BiTemporalEdge: ...
 
     def invalidate_edge(
@@ -72,6 +76,16 @@ class MemoryEngineStore(Protocol):
 
     def list_active_edges(
         self, *, src_id: str | None = None, relation: str | None = None, limit: int = 400, namespace: str = "global",
+        project_key: str | None = None,
+    ) -> list[BiTemporalEdge]: ...
+
+    def list_adjacent_edges(
+        self, node_ids: Collection[str], *, project_key: str, namespace: str = "global", per_direction: int = 8,
+    ) -> list[BiTemporalEdge]: ...
+
+    def list_project_facts(
+        self, *, project_key: str, namespace: str, active_ids: Collection[str] = (),
+        historical_relations: Collection[str] = (), limit: int = 100,
     ) -> list[BiTemporalEdge]: ...
 
     def list_edges(

@@ -56,6 +56,37 @@ def follow(target=None):
 
 
 class ReviewTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cancel_during_review_prevents_late_reply_and_context_recreation(self):
+        reviewing, release = asyncio.Event(), asyncio.Event()
+
+        class SlowReviewer(Reviewer):
+            async def review_organ_result(self, *args):
+                reviewing.set()
+                await release.wait()
+                return BrainReviewDecision(BrainReviewAction.DELIVER)
+
+        bus = NerveBus()
+        store = SQLiteGraphStore()
+        self.addCleanup(store.close)
+        brain = SupervisorBrain(bus, store, SlowReviewer([]))
+        self.addAsyncCleanup(bus.stop)
+        self.addAsyncCleanup(brain.stop)
+        worker = Worker("first", [dict(success=True, one_line_summary="done")])
+        brain.register_organ(worker)
+        replies = []
+        bus.tap(lambda ev: replies.append(ev.payload["text"]) if ev.kind == EventKind.BRAIN_REPLY else None)
+        bus.start()
+        await bus.publish(NeuralEvent(EventKind.USER_MESSAGE, SignalLamp.YELLOW, "test", {
+            "text": "Do the vertical review", "session_id": "s", "request_id": "r",
+        }))
+        await asyncio.wait_for(reviewing.wait(), 2)
+        self.assertEqual(brain.cancel_task(worker.tickets[0].task_id)["status"], "cancelled")
+        brain.discard_session("s")
+        release.set()
+        await asyncio.gather(*brain._bg_tasks, return_exceptions=True)
+        self.assertEqual(replies, ["accepted"])
+        self.assertNotIn("s", brain._contexts)
+
     async def run_case(self, outcomes, reviews, other=()):
         bus = NerveBus()
         db = SQLiteGraphStore()
@@ -145,6 +176,16 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("Merged successfully", replies[-1])
         self.assertIn("合并未完成", replies[-1])
         self.assertEqual(llm.packets[0][0].one_line_summary, "verification code 0")
+
+    def test_internal_approval_patch_stays_in_ui_not_followup_evidence(self):
+        ticket = OrganTicket("task_review", "worker", "write a file")
+        patch = "data/logs/task_review_changes.patch"
+        result = OrganResult("task_review", "worker", True, "merged", merge_approved=True,
+                             changed_files=["work.txt"], artifact_paths=[patch, "work.txt", "customer.patch"])
+        packet = build_report(ticket, result, "worker", "")
+        self.assertEqual(packet.artifact_paths, ("work.txt", "customer.patch"))
+        self.assertEqual(packet.changed_files, ("work.txt",))
+        self.assertIn(patch, result.artifact_paths)
 
     async def test_program_merge_receipt_replaces_before_merge_worker_claim(self):
         _, llm, _, _, replies = await self.run_case([

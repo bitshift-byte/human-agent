@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -96,6 +97,38 @@ def completion_feedback_preview(task: ActiveTaskItem, text: str) -> str:
     return text
 
 
+def _project_costs(turn: ChatTurn, event: NeuralEvent) -> None:
+    # Acknowledgements can precede the actual task. Recompute on the final terminal event.
+    metrics = turn.metrics
+    for name in ("specialist_tokens", "review_tokens", "user_wait_ms", "end_to_end_ms"):
+        metrics.pop(name, None)
+    if turn.incomplete:
+        return
+    if turn.tasks and all(t.followup_timeline for t in turn.tasks):
+        for name in ("specialist_tokens", "review_tokens"):
+            tokens = [row.get(name) for task in turn.tasks for row in task.followup_timeline]
+            if all(type(n) is int and n > 0 for n in tokens):
+                metrics[name] = sum(tokens)
+    try:
+        start, end = datetime.fromisoformat(turn.created_at), datetime.fromisoformat(event.created_at)
+        if end > start:
+            metrics["end_to_end_ms"] = round((end - start).total_seconds() * 1000)
+        if not turn.approvals or any(not a.resolved_at or a.status == "interrupted" for a in turn.approvals):
+            return
+        periods = sorted((datetime.fromisoformat(a.created_at), datetime.fromisoformat(a.resolved_at))
+                         for a in turn.approvals)
+        cursor, elapsed = start, 0.0
+        for left, right in periods:
+            if not start <= left <= right <= end:
+                return
+            elapsed += max(0.0, (right - max(cursor, left)).total_seconds())
+            cursor = max(cursor, right)
+        metrics["user_wait_ms"] = round(elapsed * 1000)
+    except (TypeError, ValueError, OverflowError):
+        # Malformed legacy timestamps cannot supply a usable duration.
+        return
+
+
 def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspace: Path | None = None) -> None:
     payload = event.payload
     match event.kind:
@@ -107,10 +140,18 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
             }
         case EventKind.LLM_TRACE:
             metrics = dict(turn.metrics)
+            usage = payload.get("usage")
+            usage = usage if isinstance(usage, dict) else {}
+            aliases = {"input_tokens": "prompt_tokens", "output_tokens": "completion_tokens"}
             for key in ("input_tokens", "output_tokens", "cached_tokens", "total_tokens"):
-                val = payload.get(key)
-                if isinstance(val, int) and val >= 0:
+                val = usage.get(aliases.get(key, key), payload.get(key))
+                if type(val) is int and val >= 0:
                     metrics[key] = metrics.get(key, 0) + val
+                elif key == "total_tokens":
+                    metrics["usage_incomplete"] = True
+            # The compatibility client only reports usage for the final repair attempt.
+            if payload.get("attempts", 1) != 1:
+                metrics["usage_incomplete"] = True
             elapsed = payload.get("elapsed_ms") or payload.get("latency_ms")
             if isinstance(elapsed, (int, float)) and elapsed >= 0:
                 metrics["elapsed_ms"] = round(float(metrics.get("elapsed_ms", 0)) + float(elapsed), 1)
@@ -154,6 +195,7 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
         case EventKind.SPINAL_RELEASED:
             for approval in turn.approvals:
                 if approval.task_id == payload["task_id"]:
+                    approval.resolved_at = approval.resolved_at or event.created_at
                     if payload.get("interrupted"):
                         approval.status = "interrupted"
                     else:
@@ -163,3 +205,6 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
                     if (scope := payload.get("grant_scope")) in ("once", "session_rule"):
                         approval.grant_scope = scope
                     break
+    if event.kind in (EventKind.BRAIN_REPLY, EventKind.SPINAL_RELEASED, EventKind.SPINAL_HOLD,
+                      EventKind.ORGAN_DISPATCH, EventKind.ORGAN_RESULT, EventKind.ORGAN_PROGRESS):
+        _project_costs(turn, event)

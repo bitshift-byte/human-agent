@@ -59,6 +59,7 @@ def seed_starter_brain(store: GraphStore) -> None:
             trigger_cues=["语气轻松", "加表情"],
             core_summary="在周报末尾附带简短鼓励语（试用期细虚线，若你不喜欢随时剪断）",
             topic_key="tone_extra",
+            habit_origin="demo",
         ),
         Neuron(
             neuron_id=_LEGAL_SEED_ID,

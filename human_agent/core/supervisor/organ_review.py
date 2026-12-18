@@ -55,6 +55,9 @@ def allowed_review_actions(ticket: OrganTicket, result: OrganResult) -> tuple[fr
         return frozenset({Action.DELIVER}), "安全规则已拦截"
     if result.needs_input:
         return frozenset({Action.ASK_USER}), ""
+    if ticket.limb_plan is not None and ticket.limb_plan.document_plan:
+        # A generic engineering handoff loses the step's approved file and input scopes.
+        return _FINAL_ACTIONS, "文档协作必须保留每一步的材料与交付范围"
     fingerprint = failure_fingerprint(result)
     if fingerprint and fingerprint == ticket.previous_failure_fingerprint:
         return _FINAL_ACTIONS, "连续两轮出现同一错误"
@@ -90,6 +93,9 @@ def build_report(
     ):
         raw = result.deliverable_text or (result.one_line_summary if len(result.one_line_summary) > 240 else "")
         deliverable = sanitize_deliverable_text(_user_facing_terms(raw, ticket.user_request))
+    # Approval diffs remain available in the UI, outside the specialist's file sandbox.
+    artifacts = [path for path in result.artifact_paths
+                 if path.rsplit("/", 1)[-1] != f"{result.task_id}_changes.patch"]
     return OrganReportPacket(
         user_request=ticket.user_request[:2400],
         current_goal=(ticket.context_pack.topic_goal if ticket.context_pack else "")[:300],
@@ -98,7 +104,7 @@ def build_report(
         exit_code=result.exit_code, verification_passed=result.verification_passed,
         merge_approved=result.merge_approved, needs_input=result.needs_input,
         changed_files=tuple(path[:240] for path in result.changed_files[:8]),
-        artifact_paths=tuple(path[:240] for path in result.artifact_paths[:8]),
+        artifact_paths=tuple(path[:240] for path in artifacts[:8]),
         baseline_approved=result.baseline_approved, stop_reason=reason, expected_result=ticket.expected_result,
         followup_instruction=ticket.instruction[:800] if ticket.followup_round else "",
         merge_completed=merged, verification_exit_code=result.verification_exit_code,

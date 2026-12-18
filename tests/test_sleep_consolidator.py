@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import sqlite3
 import tempfile
 import unittest
 from contextlib import closing
@@ -11,7 +12,7 @@ from unittest.mock import AsyncMock, patch
 
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.adapters.storage.sqlite import SQLiteGraphStore, seed_starter_brain
-from human_agent.contracts import LearnedHabitSpec, SynapseStatus, utc_now_iso
+from human_agent.contracts import ChatTurn, LearnedHabitSpec, SynapseStatus, utc_now_iso
 from human_agent.core.plasticity import SynapticPlasticity
 
 
@@ -41,6 +42,97 @@ class SleepReplayTests(unittest.IsolatedAsyncioTestCase):
         (self.logs / "neural_events.jsonl").write_text(
             "\n".join(json.dumps(r) for r in records) + "\n", encoding="utf-8"
         )
+
+    async def test_unused_taught_rules_survive_a_week_and_can_still_be_forgotten(self):
+        scorer = SynapticPlasticity()
+        for anchor in (None, "concept_weekly"):
+            with self.subTest(anchor=anchor):
+                spec = LearnedHabitSpec(f"blue_{anchor}", "蓝杉周报", ["蓝杉"], "每周五的蓝杉周报先列风险")
+                habit, [link], _ = scorer.encode_new_habit(self.store, spec, anchor)
+                for day in (1, 1, 2, 3, 4, 5, 6, 7):
+                    await self.worker.run_sleep_cycle_async(scheduled_night=f"2026-12-{day:02d}")
+                self.assertEqual(self.store.get_synapses([link.edge_id]), [link])
+                self.assertIn(habit.neuron_id, self.store.search_dendrite_seeds("蓝杉"))
+                self.assertEqual(self.store.get_neuron(habit.neuron_id).habit_origin, "explicit")
+                self.store.forget_habit(habit.neuron_id, utc_now_iso())
+                await self.worker.run_sleep_cycle_async(scheduled_night="2026-12-08")
+                self.assertNotIn(habit.neuron_id, self.store.search_dendrite_seeds("蓝杉"))
+
+    async def test_legacy_habits_keep_unknown_origin_and_weight_across_migrations(self):
+        db = self.logs / "legacy.db"
+        with closing(sqlite3.connect(db)) as conn, conn:
+            conn.executescript("""
+                CREATE TABLE neurons (
+                    neuron_id TEXT PRIMARY KEY, neuron_type TEXT NOT NULL, title TEXT NOT NULL,
+                    trigger_cues_json TEXT NOT NULL, core_summary TEXT NOT NULL, doc_path TEXT,
+                    topic_key TEXT, activation_count INTEGER NOT NULL DEFAULT 0, last_activated_at TEXT
+                );
+                INSERT INTO neurons VALUES ('old', 'habit', '蓝杉', '["蓝杉"]', '先列风险', NULL, 'old', 0, NULL);
+            """)
+        for day in (1, 2):
+            with closing(SQLiteGraphStore(db)) as store:
+                worker = SleepConsolidator(store, api_key="")
+                await worker.run_sleep_cycle_async(scheduled_night=f"2026-12-0{day}")
+                self.assertEqual(store.list_synapses()[0].weight, 0.62)
+                self.assertEqual(store.get_neuron("old").habit_origin, "unknown")
+                self.assertIn("old", store.search_dendrite_seeds("蓝杉"))
+
+    async def test_teaching_an_existing_inference_changes_origin_without_erasing_feedback(self):
+        scorer = SynapticPlasticity()
+        spec = LearnedHabitSpec("blue", "蓝杉", ["蓝杉"], "先列风险")
+        [habit_id] = scorer.insert_distilled_habits(self.store, [(spec, None)], "test-batch")
+        self.assertEqual(self.store.get_neuron(habit_id).to_dict().get("habit_origin"), "inferred")
+        [link] = self.store.get_adjacent_synapses([habit_id], limit_per_direction=1)
+        [credited] = scorer.apply_outcome(self.store, [link.edge_id], True)
+        confirmed, created, expired = scorer.encode_new_habit(self.store, spec)
+        self.assertEqual(confirmed.neuron_id, habit_id)
+        self.assertEqual((created, expired), ([], []))
+        self.assertEqual(self.store.get_neuron(habit_id).habit_origin, "explicit")
+        self.assertEqual(self.store.get_synapses([link.edge_id]), [credited])
+
+    async def test_inferred_trials_decay_once_per_night_without_erasing_confirmed_use(self):
+        scorer = SynapticPlasticity()
+        spec = LearnedHabitSpec("tone", "语气", ["感谢信"], "简洁自然")
+        used_spec = LearnedHabitSpec("detail", "细节", ["感谢信"], "附日期")
+        ids = scorer.insert_distilled_habits(
+            self.store, [(spec, None), (used_spec, None)], "batch", scheduled_night="2026-12-01",
+        )
+        links = {self.store.get_neuron(s.from_id).topic_key: s for s in self.store.list_synapses() if s.from_id in ids}
+        [credited] = scorer.apply_outcome(self.store, [links["detail"].edge_id], True)
+        for day, weight in ((1, 0.62), (2, 0.527), (2, 0.527), (1, 0.527)):
+            await self.worker.run_sleep_cycle_async(scheduled_night=f"2026-12-0{day}")
+            [link] = self.store.get_synapses([links["tone"].edge_id])
+            self.assertEqual(link.weight, weight)
+            self.assertEqual(self.store.get_neuron(link.from_id).to_dict().get("habit_origin"), "inferred")
+        await self.worker.run_sleep_cycle_async(scheduled_night="2026-12-03")
+        self.assertEqual(self.store.get_synapses([links["tone"].edge_id]), [])
+        self.assertEqual(self.store.get_synapses([credited.edge_id]), [credited])
+
+    async def test_reused_ids_only_replay_current_turn_and_its_own_tasks(self):
+        history = self.store.open_conversations()
+        self.worker._conversations = history
+        history.create_session("reused")
+        files = [{"name": "readme", "rel_path": "docs/readme"}]
+        history.add_turn(ChatTurn("reused", "req", "核对附件", attachments=files))
+        scope = {"session_id": "reused", "request_id": "req"}
+        records = [
+            {"kind": "user_message", "payload": {**scope, "text": "已删除的用户消息"}},
+            {"kind": "spinal_hold", "payload": {**scope, "task_id": "old", "instruction": "已删除的审批"}},
+            {"kind": "organ_result", "payload": {
+                **scope, "task_id": "old", "learning_outcome": True, "one_line_summary": "已删除的专员结果",
+            }},
+            {"kind": "user_message", "payload": {
+                **scope, "text": "核对附件\n\n[附带文件]\n- readme (docs/readme)", "attachments": files,
+            }},
+        ]
+        (self.logs / "neural_events.jsonl").write_text(
+            "".join(json.dumps(record) + "\n" for record in records), encoding="utf-8",
+        )
+        self.create.return_value = completion('{"habits": []}')
+        await self.worker._distill_from_episodic_logs()
+        body = self.create.await_args.kwargs["messages"][-1]["content"]
+        self.assertNotIn("已删除的", body)
+        self.assertIn("核对附件", body)
 
     async def test_invalid_model_reply_retried_and_trial_edge_persisted(self):
         self.write_turns(1)

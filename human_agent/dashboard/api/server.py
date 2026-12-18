@@ -17,6 +17,7 @@ import subprocess
 import time
 from collections import deque
 from http import HTTPStatus
+from human_agent.core.cognition import DecisionError
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, quote, unquote, urlparse
@@ -25,11 +26,12 @@ from uuid import uuid4
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.channels.scheduler import HeartbeatScheduler
 from human_agent.contracts import (
-    DEFAULT_SESSION_ID, ChatTurn, EventKind, FeedbackVerdict, IMChannelConfig, MCPServerConfig, NeuralEvent,
+    DEFAULT_SESSION_ID, ChatTurn, LongTermGoal, EventKind, FeedbackVerdict, IMChannelConfig, MCPServerConfig, NeuralEvent,
     ObservationEvent, ObservationSourceKind, ProactiveMode, SignalLamp, UserScheduleSpec, utc_now_iso,
 )
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import OrganMemoryConflict
+from human_agent.core.goals import GoalConflict
 from human_agent.core.proactive import ProspectiveTracker
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.ports import (
@@ -38,7 +40,10 @@ from human_agent.ports import (
     UserSchedulePort,
 )
 
+from .evaluation import growth_metrics
 from .proactive import workbench
+from .skill_growth import skill_growth_request
+from .specialist_growth import specialist_growth_request
 from .workspace import TURN_EVENT_KINDS, completion_feedback_preview, display_task, display_tool_step, project_turn
 
 
@@ -84,6 +89,9 @@ class _ArtifactTooLarge(Exception):
 
 
 def _read_artifact(path: Path, revision: str | None, limit: int | None) -> bytes:
+    expected = revision[7:] if revision and revision.startswith("sha256:") else None
+    if expected is not None:
+        revision = None
     with path.open("rb") as file:
         info = os.fstat(file.fileno())
         if revision is not None and _revision(info) != revision:
@@ -95,6 +103,10 @@ def _read_artifact(path: Path, revision: str | None, limit: int | None) -> bytes
             raise _ArtifactTooLarge
         if revision is not None and _revision(os.fstat(file.fileno())) != revision:
             raise _ArtifactChanged
+        if expected is not None:
+            import hashlib
+            if hashlib.sha256(data).hexdigest() != expected:
+                raise _ArtifactChanged
         return data
 
 
@@ -272,6 +284,10 @@ class DashboardServer:
                         for index, rel in enumerate(task["artifact_paths"])
                     )
                 self._history.save_turn(turn, artifacts)
+                if (self._brain.goals and turn.request_id.startswith("goal_") and not turn.incomplete
+                        and not (event.kind == EventKind.SPINAL_RELEASED and payload.get("approved"))):
+                    # Let approval release and any follow-up dispatch finish before reading the final state.
+                    asyncio.get_running_loop().call_soon(self._settle_goal, session_id, turn.request_id)
                 self._broadcast("turn", self._display_turn(turn), session_id=session_id)
                 if previous != turn.pending_approvals:
                     self._broadcast_session(session_id)
@@ -431,6 +447,10 @@ class DashboardServer:
         try:
             if self._history is not None:
                 self._history.interrupt_unfinished()
+                if self._brain.goals:
+                    self._brain.goals.recover()
+                    if self._brain.goals.decisions:
+                        await asyncio.to_thread(self._brain.goals.decisions.recover)
             await server.start_serving()
         except BaseException:
             server.close()
@@ -505,6 +525,10 @@ class DashboardServer:
                     await self._send_json(writer, 400, {"error": "请提供 JSON 对象"})
                     return
 
+            if path == "/api/decisions" or path.startswith("/api/decisions/"):
+                await self._decision_request(writer, method, path, query, data)
+                return
+
             if path == "/api/proactive/webhook":
                 if self._proactive_webhook is None or not self._proactive_webhook_token:
                     await self._send_json(writer, 404, {"error": "观察 Webhook 尚未配置。"})
@@ -524,6 +548,75 @@ class DashboardServer:
                         await self._send_json(writer, 503, {"error": "观察队列繁忙，请稍后重试。"})
                     else:
                         await self._send_json(writer, 202, {"observation_id": observation.observation_id})
+                return
+
+            if path == "/api/organs/growth":
+                code, result = specialist_growth_request(self._brain, method, data)
+                await self._send_json(writer, code, result)
+                return
+
+            if path == "/api/skill-growth" and query.get("view")==["methods"]:
+                sessions = query.get("session_id",[])
+                manager = self._brain.goals
+                if (len(sessions)!=1 or not manager or not manager.review or not manager.review.methods
+                        or not self._history.get_session(sessions[0])):
+                    await self._send_json(writer,404,{"error":"找不到当前对话或方法迁移未开启。"})
+                    return
+                try:
+                    result = await asyncio.to_thread(manager.review.methods.manage,sessions[0],data if method=="POST" else {})
+                    await self._send_json(writer,200,result)
+                except ValueError as exc:
+                    await self._send_json(writer,409,{"error":str(exc)})
+                return
+
+            if path == "/api/skill-growth":
+                code, result = await asyncio.to_thread(
+                    skill_growth_request, self._skill_evolution, self._history, method, query, data,
+                )
+                await self._send_json(writer, code, result)
+                return
+
+            if path in ("/api/evaluation", "/api/goals"):
+                sessions = query.get("session_id", [])
+                if (len(sessions) != 1 or not _identifier(sessions[0]) or not self._history
+                        or not self._history.get_session(sessions[0])):
+                    await self._send_json(writer, 404, {"error": "找不到对应对话。"})
+                elif path == "/api/goals":
+                    await self._goal_request(writer, method, sessions[0], data)
+                elif method == "GET":
+                    metrics = await asyncio.to_thread(
+                        growth_metrics, self._store, self._history, self._proactive_store, sessions[0],
+                        self._workspace_dir, self._skill_evolution,
+                    )
+                    if self._brain.goals and self._brain.goals.decisions:
+                        snapshot = await asyncio.to_thread(self._brain.goals.decisions.view, sessions[0])
+                        metrics["phase6"] = {k:snapshot[k] for k in ("calibration","enabled","training")}
+                        for k in ("facts","previews","nights","candidates"):
+                            metrics["phase6"][k] = len(snapshot[k])
+                        dev = snapshot.get("development",{})
+                        metrics["phase78"] = {
+                            "methods":len(dev.get("methods",[])),
+                            "lessons":len(dev.get("lessons",[])),
+                            "active":sum(t["status"]=="active" for t in dev.get("method_trials",[])),
+                            "observed":sum(t["status"]=="observed" for t in dev.get("simulations",[])),
+                            "forecasts":sum("forecast" in p for p in snapshot["previews"]),
+                            "disposition":"hold",
+                        }
+                        metrics["phase67"] = {
+                            "sources": sum(s["status"]=="active" for s in snapshot["sources"]),
+                            "completed": sum(t["status"]=="completed" for t in snapshot["trials"]),
+                            "cleanups": sum(t["cleanup"]=="pending" for t in snapshot["trials"]),
+                            "checked": sum(i["status"]=="checked" for i in snapshot["inquiries"]),
+                            "reviews": sum(p["status"]=="review" for p in snapshot["panels"]),
+                            "skills": sum(v["status"]=="active" for v in snapshot.get("skill_versions", [])),
+                        }
+                    await self._send_json(writer, 200, metrics)
+                else:
+                    await self._send_json(writer, 405, {"error": "评估结果仅支持查看。"})
+                return
+
+            if path == "/api/learning":
+                await self._learning_request(writer, method, query, data)
                 return
 
             if path == "/api/proactive" or path.startswith("/api/proactive/"):
@@ -723,10 +816,36 @@ class DashboardServer:
                     if not _identifier(session_id):
                         await self._send_json(writer, 400, {"error": "无效的会话编号"})
                         return
+                    await self._brain.wait_for_memory_writes(session_id)
+                    # No await between these checks and deletion. A new turn cannot slip in.
+                    if self._brain.session_busy(session_id):
+                        await self._send_json(writer, 409, {"error": "请先停止正在生成的回复或处理这段对话中的任务。"})
+                        return
+                    if self._consolidator.running:
+                        await self._send_json(writer, 409, {"error": "正在整理记忆，请在复盘结束后重试。"})
+                        return
+                    if self._skill_evolution is not None and self._history.get_session(session_id):
+                        try:
+                            self._skill_evolution.close_session(session_id)
+                        except OSError:
+                            logger.exception("Cannot revoke learned skills for %s", session_id)
+                            await self._send_json(writer, 503, {"error": "暂时无法移除该会话的技能，请稍后重试。"})
+                            return
                     deleted = self._history.delete_session(session_id)
                     if not deleted:
                         await self._send_json(writer, 404, {"error": "找不到会话"})
                     else:
+                        self._brain.discard_session(session_id)
+                        if self._im_gateway is not None:
+                            self._im_gateway.discard_session(session_id)
+                        for events in (self._conversation, self._recent_events):
+                            kept = [ev for ev in events if ev["payload"].get("session_id") != session_id]
+                            events.clear()
+                            events.extend(kept)
+                        for drafts in (self._reply_drafts, self._task_drafts):
+                            for key in list(drafts):
+                                if key[0] == session_id:
+                                    drafts.pop(key)
                         if self._proactive_store is not None:
                             self._proactive_store.close_session(session_id)
                             self._brain.refresh_proactive_eligibility()
@@ -837,8 +956,12 @@ class DashboardServer:
                 if not _identifier(request_id):
                     await self._send_json(writer, 400, {"error": "无效的请求编号"})
                     return
-                result = self._brain.cancel_turn(request_id)
-                await self._send_json(writer, 200, result)
+                session_id = data.get("session_id")
+                if session_id is not None and not _identifier(session_id):
+                    await self._send_json(writer, 400, {"error": "无效的会话编号"})
+                    return
+                result = self._brain.cancel_turn(request_id, session_id)
+                await self._send_json(writer, 200 if result["ok"] else 409, result)
                 return
 
             if method == "GET" and path.startswith("/api/task-files/"):
@@ -1300,6 +1423,51 @@ class DashboardServer:
         except ValueError as exc:
             await self._send_json(writer, 400, {"error": str(exc)})
 
+    async def _learning_request(
+        self, writer: asyncio.StreamWriter, method: str, query: dict[str, list[str]], data: dict[str, Any],
+    ) -> None:
+        session, request, root = (query.get(key, [""])[0] for key in ("session_id", "request_id", "task_id"))
+        if not all(_identifier(value) for value in (session, request, root)):
+            await self._send_json(writer, 400, {"error": "需要有效的会话、消息和任务编号。"})
+            return
+        turn = self._history.get_turn(session, request) if self._history else None
+        task = next((task for task in turn.tasks if task.task_id == root), None) if turn else None
+        if not task:
+            await self._send_json(writer, 404, {"error": "当前会话中找不到这项任务。"})
+            return
+        manager = self._brain.goals
+        reports = bool(manager and manager.review and "learning" not in manager.review.disabled and task.acceptance and task.acceptance.get("metric")=="销售额"
+                       and task.acceptance.get("artifact_digest") and "月报" in turn.user_text)
+        if method=="POST" and "action" in data:
+            if not reports or task.status!="completed":
+                await self._send_json(writer,409,{"error":"请从已核验的月报中选择原始版本。"})
+                return
+            try:
+                if data["action"]=="compare":
+                    data = {**data,**manager.review.compare_edit(task.acceptance)}
+                self._history.learn_report(manager.project,session,root,data)
+            except ValueError as exc:
+                await self._send_json(writer,409,{"error":str(exc)})
+                return
+        elif method == "POST":
+            habit = data.get("habit_id")
+            outcome = data.get("outcome")
+            if not isinstance(habit, str) or not 0 < len(habit) <= 512 or outcome not in ("accepted", "corrected"):
+                await self._send_json(writer, 400, {"error": "请指定实际采用的规则和反馈。"})
+                return
+            if task.status != "completed" or not self._brain.review_habit(root, habit, outcome):
+                await self._send_json(writer, 409, {"error": "该规则已反馈、已失效或不适用于这项任务。"})
+                return
+        elif method != "GET":
+            await self._send_json(writer, 405, {"error": "不支持此请求方法。"})
+            return
+        habits = self._brain.task_experience(root)
+        await self._send_json(writer, 200, {
+            "habits": habits, "routing": task.routing,
+            "report":self._history.report_experience(manager.project,session) if reports else None,
+            "acceptance": task.acceptance, "skill_match": task.skill_match,
+        })
+
     async def _proactive_request(
         self, writer: asyncio.StreamWriter, method: str, path: str, query: dict[str, list[str]], data: dict[str, Any],
     ) -> None:
@@ -1334,7 +1502,7 @@ class DashboardServer:
                 source = data.get("source_id")
                 if not isinstance(source, str) or not source or len(source) > 120:
                     raise ValueError("请提供有效的信号源。")
-                store.unmute(ObservationSourceKind(data.get("source_kind")), source)
+                store.unmute(ObservationSourceKind(data.get("source_kind")), source, session_id=session)
                 result = {"ok": True}
             elif method == "POST" and path == "/api/proactive/watchlist":
                 title, cues, condition = (data.get(key) for key in ("title", "trigger_cues", "condition_summary"))
@@ -1410,27 +1578,144 @@ class DashboardServer:
             await self._send_json(writer, 409, {"error": "这条消息编号已用于另一条消息"})
             return
         if created:
-            try:
-                effective_text = text
-                if attachments:
-                    attachment_lines = "\n".join(
-                        f"- {item['name']} ({item['rel_path']})" for item in attachments
-                    )
-                    effective_text = f"{text}\n\n[附带文件]\n{attachment_lines}"
-                await self._bus.publish(NeuralEvent(
-                    EventKind.USER_MESSAGE, SignalLamp.YELLOW, "web_dashboard",
-                    {
-                        "text": effective_text, "session_id": session_id, "request_id": request_id,
-                        **({"attachments": attachments} if attachments else {}),
-                    },
-                ))
-            except asyncio.QueueFull:
-                turn.status = "failed"
-                turn.error = "消息队列已满，请稍后重发。"
-                self._history.save_turn(turn)
-            self._broadcast_session(session_id)
-            self._broadcast("turn", self._display_turn(turn), session_id=session_id)
+            self._enqueue_turn(turn, "web_dashboard")
         await self._send_json(writer, 200, {"ok": True, "turn": self._display_turn(turn)})
+
+    def _enqueue_turn(self, turn: ChatTurn, source: str) -> None:
+        assert self._history is not None
+        try:
+            self._bus.emit_nowait(NeuralEvent(
+                EventKind.USER_MESSAGE, SignalLamp.YELLOW, source, {
+                    "text": turn.effective_text, "session_id": turn.session_id, "request_id": turn.request_id,
+                    **({"attachments": turn.attachments} if turn.attachments else {}),
+                },
+            ))
+        except asyncio.QueueFull:
+            turn.status = "failed"
+            turn.error = "消息队列已满，请稍后重发。"
+            self._history.save_turn(turn)
+        self._broadcast_session(turn.session_id)
+        self._broadcast("turn", self._display_turn(turn), session_id=turn.session_id)
+
+    def _dispatch_goal(self, goal: LongTermGoal) -> None:
+        manager = self._brain.goals
+        assert manager and self._history
+        try:
+            turn, created = self._history.add_turn(manager.turn(goal))
+            if created:
+                self._enqueue_turn(turn, "goal_step")
+            if not created or turn.status == "failed":
+                manager.block(goal, "任务未进入队列，请核对后重试。")
+        except Exception:
+            manager.block(goal, "无法确认是否已派发，请检查对话后再继续。")
+            raise
+
+    def _settle_goal(self, session: str, request: str) -> None:
+        manager = self._brain.goals
+        if not manager or not self._history or self._stopping or self._workspace_error:
+            return
+        try:
+            turn = self._history.get_turn(session, request)
+            if not turn or turn.incomplete:
+                return
+            latest = self._history.list_turns(session, 1)
+            uninterrupted = bool(latest and latest[0].request_id == request and not self._brain.session_busy(session))
+            goal = manager.observe(turn, allow_auto=uninterrupted)
+            if goal and goal.auto and goal.status == "active":
+                self._dispatch_goal(manager.reserve(goal, auto=True))
+        except GoalConflict:
+            logger.info("Skipping stale goal update for %s", request)
+        except Exception:
+            logger.exception("Could not update goal for %s", request)
+
+    async def _decision_request(self, writer, method, path, query, data):
+        sessions = query.get("session_id", [])
+        manager = self._brain.goals
+        if self._workspace_error or not manager or not manager.decisions:
+            await self._send_json(writer, 503, {"error": "决策预演当前不可用。"})
+            return
+        if (len(sessions) != 1 or not _identifier(sessions[0])
+                or not self._history or not self._history.get_session(sessions[0])):
+            await self._send_json(writer, 404, {"error": "找不到当前对话。"})
+            return
+        session = sessions[0]
+        try:
+            if method == "GET" and path == "/api/decisions":
+                as_of = query.get("as_of", [None])[0]
+                valid = query.get("valid_at",[None])[0]
+                opts = {"valid_at":int(valid)} if valid is not None else {}
+                view = await asyncio.to_thread(manager.decisions.view,session,
+                                               as_of=int(as_of) if as_of is not None else None,**opts)
+                view["enhanced"] = bool(manager.review and manager.review.verifier.enhanced)
+                await self._send_json(writer, 200, view)
+            elif method == "POST" and path.startswith("/api/decisions/"):
+                action = path.removeprefix("/api/decisions/")
+                # Check duplicates before rejecting a retry while its original task runs.
+                busy = (action in ("train","train_skills","develop_methods","transfer_method") and not self._brain.is_idle()) or (
+                    action in ("confirm","start_trial","consult") and self._brain.session_busy(session)
+                )
+                result = await asyncio.to_thread(manager.decisions.submit, session, action, data, busy=busy)
+                if action == "consult" and not result.get("replayed"):
+                    result = await manager.decisions.panel.run(session, data["generation"], result["id"])
+                for run_id in result.pop("stop_requests",[]):
+                    self._brain.stop_goal_request(session,run_id)
+                if goal := result.pop("dispatch", None):
+                    self._dispatch_goal(goal)
+                await self._send_json(writer, 202 if action in ("confirm","simulate_plan","propose_method_trial") else 200, result)
+            else:
+                await self._send_json(writer, 405, {"error": "不支持此操作。"})
+        except DecisionError as exc:
+            await self._send_json(writer, exc.code, {"error": str(exc)})
+        except ValueError:
+            await self._send_json(writer, 400, {"error": "请核对时间和参数，并刷新当前对话。"})
+
+    async def _goal_request(
+        self, writer: asyncio.StreamWriter, method: str, session: str, data: dict[str, Any],
+    ) -> None:
+        manager = self._brain.goals
+        if not manager or self._workspace_error:
+            await self._send_json(writer, 503, {"error": self._workspace_error or "目标管理暂时不可用。"})
+            return
+        try:
+            receipt = None
+            if method=="POST" and data.get("operation") and data.get("action")!="preview_plan":
+                try:
+                    receipt=manager.history.claim_goal_change(manager.project,session,data)
+                except ValueError as exc:
+                    raise GoalConflict(str(exc)) from exc
+            if method == "POST" and receipt is None:
+                if data.get("action") in ("create", "replan") and any(g.inflight for g in manager.list(session)):
+                    raise GoalConflict("本对话有正在执行的步骤，请结束后再规划。")
+                if data.get("action") in ("run", "run_all") and self._brain.session_busy(session):
+                    raise GoalConflict("当前对话有任务正在进行，请先处理它。")
+                if data.get("action") != "preview_plan":
+                    goal = await manager.change(session, data)
+                    if data.get("operation"):
+                        receipt=dict(goal_id=goal.goal_id,revision=goal.revision)
+                        manager.history.record_goal_change(manager.project,session,data["operation"],receipt)
+                if data.get("action") in ("run", "run_all"):
+                    self._dispatch_goal(goal)
+            elif method not in ("GET","POST"):
+                await self._send_json(writer, 405, {"error": "该操作不受支持。"})
+                return
+            goals = []
+            for g in manager.list(session):
+                item = g.model_dump(exclude={"project_key"})
+                if manager.review:
+                    item["usage"] = manager.history.model_usage(manager.project,session,g.goal_id)
+                if ((data.get("action") == "preview_plan" and g.goal_id == data.get("goal_id"))
+                        or (g.status=="blocked" and g.current and any(reason in g.current.evidence for reason in ("原文版本已变化","前置依据已变化")))):
+
+                    view = manager.impact(g)
+                    view.pop("versions", None)
+                    item["impact"] = view
+                goals.append(item)
+            await self._send_json(writer, 200, {
+                "receipt":receipt,"generation":manager.history.session_generation(session),
+                "goals": goals, "repair_available": bool(manager.review and manager.review.repairs_enabled),
+            })
+        except ValueError as exc:
+            await self._send_json(writer, 409 if isinstance(exc, GoalConflict) else 400, {"error": str(exc)})
 
     def _list_workspace_files(self, query: str, limit: int) -> list[dict[str, Any]]:
         if self._workspace_dir is None or not self._workspace_dir.is_dir():

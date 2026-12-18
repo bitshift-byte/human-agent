@@ -174,3 +174,55 @@ class OrganOutcome:
     spinal_violation: bool = False
     observed_at: str = field(default_factory=utc_now_iso)
     credited_weight: float = 0.0
+
+
+@dataclass(frozen=True, slots=True)
+class OrganRoutingReceipt:
+    """One settled assignment. Never retain prompts, output, file paths or tool arguments."""
+
+    root_task_id: str
+    task_id: str
+    organ_id: str
+    task_type: str
+    success: bool
+    rework: bool
+    duration_ms: int | None
+    steps: int | None
+    observed_at: str = field(default_factory=utc_now_iso)
+    evidence_code: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class OrganRoutingStats:
+    organ_id: str
+    task_type: str
+    samples: int = 0
+    successes: int = 0
+    corrections: int = 0
+    reworks: int = 0
+    mean_duration_ms: float | None = None
+    duration_samples: int = 0
+    mean_steps: float | None = None
+    step_samples: int = 0
+    evidence_codes: tuple[str, ...] = ()
+
+    @property
+    def failures(self) -> int:
+        return self.samples - self.successes
+
+    def to_dict(self) -> dict[str, Any]:
+        return {**asdict(self), "failures": self.failures}
+
+
+@dataclass(frozen=True, slots=True)
+class OrganRoutingDecision:
+    original_organ_id: str
+    organ_id: str
+    task_type: str
+    reason: str
+    candidates: tuple[dict[str, Any], ...] = ()
+
+    def to_dict(self) -> dict[str, Any]:
+        data = asdict(self)
+        data["candidates"] = list(data["candidates"])
+        return data

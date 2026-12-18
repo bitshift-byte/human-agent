@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import re
 import time
@@ -28,6 +29,8 @@ from human_agent.contracts import (
 )
 from human_agent.ports import EmbeddingProvider, MemoryEngineStore
 
+_LOG = logging.getLogger(__name__)
+
 _CONSTRAINT_RE = re.compile(
     r"(?:必须|不要|不能|禁止|严禁|只用|保持|统一(?:使用|用)|务必|切勿)[^，,；;。！？\n]{2,60}"
 )
@@ -36,6 +39,7 @@ _CODE_BLOCK = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.S)
 _UNCERTAIN = re.compile(
     r"[?？]|是否|要不要|能否|可否|怎么|如何|为什么|什么|[吗么呢]|哪个|还是|或者|对比|比较|区别|建议|"
     r"如果|假如|假设|可能|考虑|打算|计划|尝试|例如|比如|举例|能不能|可不可以|尚未|还没|"
+    r"暂定|暂时|备选|待定|尚待|有待|待确认|倾向|或许|提议|引用|示例|假定|不确定|"
     r"评估|讨论|调研|分析|请问|以前|曾经|过去|历史上|原先|之前|上次|原来|据说|听说|提到|"
     r"\b(?:if|should|could|would|might|maybe|compare|vs|or|whether|consider|example|suggest|"
     r"can|shall|do|does|did|previously|formerly|evaluate)\b", re.I,
@@ -77,6 +81,13 @@ _TECH_SLOT_PATTERNS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = 
     ]),
 ]
 
+_HISTORY_QUERY = re.compile(r"以前|之前|曾经|历史|原先|原来|上次|过去|变更记录|\b(?:history|previously|formerly)\b", re.I)
+_WORKSPACE_INTENT = {
+    "workspace_map": re.compile(r"项目结构|工作区|目录结构|入口文件|模块|测试命令|运行测试|怎么测试|project structure", re.I),
+    "workspace_pitfalls": re.compile(r"常见错|失败|报错|踩坑|避坑|故障|error|failure", re.I),
+    "workspace_rules": re.compile(r"(?:项目|工作区|开发|仓库)(?:的)?(?:规范|规则|约束|决策|规定|要求)|硬性约束"),
+}
+
 _SLOT_SUBJECTS = {
     "uses_database": ("数据库", "数据存储方案", "database"),
     "uses_sandbox": ("沙箱", "隔离方案", "sandbox"),
@@ -109,8 +120,8 @@ _TECH_CUES = [
 ]
 
 
-def _technology_choices(clauses: list[str]) -> dict[tuple[str, str], str]:
-    choices = {}
+def _choice_sets(clauses: list[str]) -> dict[tuple[str, str], set[str]]:
+    choices: dict[tuple[str, str], set[str]] = defaultdict(set)
     for clause in clauses:
         choice = _SELECTION.match(clause)
         if not choice or _NEGATED.search(clause):
@@ -118,9 +129,23 @@ def _technology_choices(clauses: list[str]) -> dict[tuple[str, str], str]:
         target = clause[choice.end():]
         for src, relation, value, pattern in _TECH_CUES:
             if pattern.match(target):
-                choices[src, relation] = value
+                # An explicit revision supersedes earlier values. Two simultaneous requirements
+                # must be clarified before either one displaces the last confirmed decision.
+                if re.search(r"改用|换成|改为|换为|迁移到|切换到|最终|switch to", clause[:choice.end()], re.I):
+                    choices[src, relation].clear()
+                choices[src, relation].add(value)
                 break
     return choices
+
+
+def _technology_choices(clauses: list[str]) -> dict[tuple[str, str], str]:
+    return {key: next(iter(values)) for key, values in _choice_sets(clauses).items() if len(values) == 1}
+
+
+def stated_choices(text: str) -> dict[str, list[str]]:
+    """Same-turn explicit decisions only. Superseded facts and hypothetical examples are excluded."""
+    return {_SLOT_SUBJECTS[relation][0]: sorted(values)
+            for (_, relation), values in _choice_sets(_assertions(text)).items()}
 
 
 def _related_technology(query: str) -> set[str]:
@@ -128,6 +153,11 @@ def _related_technology(query: str) -> set[str]:
         relation for relation, subjects in _SLOT_SUBJECTS.items()
         if any(re.search(_cue_pattern(word), query, re.I) for word in subjects)
     } | {relation for _, relation, _, pattern in _TECH_CUES if pattern.search(query)}
+
+
+def _conflicts_with_choice(text: str, current: dict[str, BiTemporalEdge]) -> bool:
+    return any(relation in current and pattern.search(text) and current[relation].dst_id != f"choice:{value}"
+               for _, relation, value, pattern in _TECH_CUES)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -181,9 +211,12 @@ class HippocampalMemoryEngine:
         *,
         project_key: str = "default",
         zone_e_budget: int = 6000,
+        semantic_embedder: EmbeddingProvider | None = None,
     ) -> None:
         self._store = store
         self._embedder = embedder
+        self._semantic = semantic_embedder
+        self._semantic_cache: dict[bytes, bytes] = {}
         self._project_key = project_key or "default"
         self._zone_e_budget = max(400, zone_e_budget)
 
@@ -204,6 +237,38 @@ class HippocampalMemoryEngine:
             scores = self._embedder.similarity_scores(q_blob, [blobs[k] for k in keys])
             return {k: max(0.0, float(s)) for k, s in zip(keys, scores)}
         except Exception:
+            return {}
+
+    def _semantic_hits(self, query: str, project: str, namespace: str, excluded: set[str]) -> dict[str, float]:
+        """A separate, bounded vector space. Re-resolve IDs before scoring or reusing any cached vector."""
+        model = self._semantic
+        if model is None or not query.strip():
+            return {}
+        try:
+            recent = self._store.list_recent_episodes(
+                project_key=project, namespace=namespace, max_age_hours=None, limit=64,
+            )
+            sources = self._store.get_recall_episodes(
+                [ep.episode_id for ep in recent if ep.episode_id not in excluded],
+                project_key=project, namespace=namespace,
+            )
+            # Retain only digests and vectors for this authorized window, never raw excerpts or query text.
+            previous, cache = self._semantic_cache, {}
+            vectors = []
+            for ep in sources.values():
+                text = ep.summary or _one_line(ep.user_text, 200)
+                digest = hashlib.sha256(text.encode("utf-8")).digest()
+                blob = previous.get(digest) or model.embed_one(text)
+                vectors.append(blob)
+                cache[digest] = blob
+            self._semantic_cache = cache
+            if not vectors:
+                return {}
+            scores = model.similarity_scores(model.embed_one(query[:2000]), vectors)
+            ranked = sorted(zip(sources, scores, strict=True), key=lambda pair: pair[1], reverse=True)
+            return {eid: score for eid, score in ranked[:8] if math.isfinite(score) and 0.48 <= score <= 1.0001}
+        except Exception as exc:
+            _LOG.warning("Local semantic retrieval unavailable (%s), using standard recall", type(exc).__name__)
             return {}
 
     def _run_ppr(
@@ -247,9 +312,56 @@ class HippocampalMemoryEngine:
             r = nxt
         return r
 
+    def _graph_recall(
+        self, query: str, project: str, namespace: str, active_edges: list[BiTemporalEdge],
+        fts_rank: dict[str, int], vec_rank: dict[str, int],
+    ) -> dict[str, float]:
+        nodes = self._store.list_nodes(project_key=project, limit=200, namespace=namespace)
+        node_blobs = self._store.list_node_embeddings(limit=300, namespace=namespace)
+        node_vec_scores = self._similarity_map(query, node_blobs)
+        query_terms = _jaccard_tokens(query)
+        seeds: dict[str, float] = {}
+        for ranks in (fts_rank, vec_rank):
+            for eid, rank in ranks.items():
+                seeds[f"ep:{eid}"] = seeds.get(f"ep:{eid}", 0.0) + 1.0 / (10.0 + rank)
+        for node in nodes:
+            if node.node_type == "workspace":
+                continue
+            hits = len(query_terms & _jaccard_tokens(f"{node.title} {node.summary}"))
+            similarity = node_vec_scores.get(node.node_id, 0.0)
+            if hits or similarity > 0.25 or (node.title and node.title.casefold() in query.casefold()):
+                seeds[node.node_id] = max(0.2, hits * 0.4 + similarity)
+
+        # The 200 most recent nodes may no longer include an exact entity.
+        # Literal probes preserve mixed identifiers such as "iframe白屏".
+        literals = [f"ent:{word}" for word in re.findall(r"[\w./-]{2,64}", query.casefold())]
+        matched = [key for key in sorted(seeds, key=seeds.get, reverse=True) if key.startswith("ent:")]
+        frontier = list(dict.fromkeys(matched + literals))[:8]
+        visited: set[str] = set()
+        graph = {edge.edge_id: edge for edge in active_edges}
+        for hop in range(2):
+            if not frontier:
+                break
+            visited.update(frontier)
+            neighbors = self._store.list_adjacent_edges(
+                frontier, project_key=project, namespace=namespace, per_direction=8,
+            )
+            following = {}
+            for edge in neighbors:
+                graph[edge.edge_id] = edge
+                for nid in (edge.src_id, edge.dst_id):
+                    if hop == 0 and nid in frontier:
+                        seeds.setdefault(nid, 1.0)
+                    if nid.startswith("ent:") and nid not in visited:
+                        following[nid] = max(following.get(nid, 0.0), edge.weight)
+            frontier = sorted(following, key=following.get, reverse=True)[:8]
+        return self._run_ppr(list(graph.values()), seeds)
+
     def revise_goal(self, topic_id: str, goal: str, *, project_key: str, namespace: str = "global") -> None:
         """Keep historical episodes addressable, but stop replaying the previous assignment."""
         state = self._store.get_topic_state(topic_id, namespace=namespace)
+        if state is not None and state.project_key != project_key:
+            raise ValueError("话题不属于当前项目。")
         if state is None:
             state = WorkingStateCard(topic_id, project_key, _one_line(goal, 36))
         # Legacy cards store plain strings without provenance. Only remove entries
@@ -279,6 +391,26 @@ class HippocampalMemoryEngine:
         state.decisions = [item for item in state.decisions if not item.get("episode_id")]
         self._store.save_topic_state(state, namespace=namespace)
 
+    def _visible_facts(
+        self, edges: list[BiTemporalEdge], project: str, namespace: str, excluded: set[str],
+    ) -> list[BiTemporalEdge]:
+        """Recheck the original speaker, current source visibility and the fact's exact value."""
+        ids = {edge.source_episode_id for edge in edges if edge.source_episode_id} - excluded
+        sources = self._store.get_recall_episodes(ids, project_key=project, namespace=namespace)
+        visible = []
+        for edge in edges:
+            if edge.source_episode_id:
+                source = sources.get(edge.source_episode_id)
+                if not source:
+                    continue
+                if edge.relation in _SLOT_SUBJECTS:
+                    selected = _technology_choices(_assertions(source.user_text))
+                    value = selected.get((edge.src_id, edge.relation))
+                    if not value or edge.dst_id != f"choice:{value}":
+                        continue
+            visible.append(edge)
+        return visible
+
     def assemble_context(
         self,
         *,
@@ -298,6 +430,8 @@ class HippocampalMemoryEngine:
         now = _parse_iso(now_iso) or datetime.now(timezone.utc)
 
         working_state = self._store.get_topic_state(topic_id, namespace=namespace)
+        if working_state is not None and working_state.project_key != proj:
+            raise ValueError("话题不属于当前项目。")
         if working_state is None:
             working_state = WorkingStateCard(
                 topic_id=topic_id,
@@ -319,11 +453,14 @@ class HippocampalMemoryEngine:
 
         candidate_turns: list[tuple[str | None, dict[str, str]]] = []
         for ep in topic_episodes:
+            if ep.project_key != proj or ep.episode_id in working_state.excluded_episode_ids:
+                continue
             if ep.user_text.strip():
                 candidate_turns.append((ep.episode_id, {"role": "user", "content": ep.user_text}))
             if ep.assistant_text.strip():
                 candidate_turns.append((ep.episode_id, {"role": "assistant", "content": ep.assistant_text}))
-        if not candidate_turns and recent_turns_fallback:
+        if (not topic_episodes and not working_state.goal_after_seq and not working_state.excluded_episode_ids
+                and recent_turns_fallback):
             for turn in recent_turns_fallback:
                 content = str(turn.get("content", "")).strip()
                 if content:
@@ -345,47 +482,53 @@ class HippocampalMemoryEngine:
         recent_hits = self._store.list_recent_episodes(
             project_key=proj, max_age_hours=96.0, limit=40, namespace=namespace,
         )
-        all_candidates: dict[str, MemoryEpisode] = {}
-        fts_rank: dict[str, int] = {}
-        for idx, ep in enumerate(fts_hits):
-            all_candidates[ep.episode_id] = ep
-            fts_rank[ep.episode_id] = idx + 1
-        for ep in recent_hits:
-            all_candidates.setdefault(ep.episode_id, ep)
+        excluded = set(working_state.excluded_episode_ids) | displayed_ep_ids
+        fts_rank = {ep.episode_id: idx + 1 for idx, ep in enumerate(fts_hits) if ep.project_key == proj}
+        candidate_ids = (set(fts_rank) | {ep.episode_id for ep in recent_hits}) - excluded
 
-        ep_blobs = self._store.list_episode_embeddings(list(all_candidates), namespace=namespace)
+        ep_blobs = self._store.list_episode_embeddings(list(candidate_ids), namespace=namespace)
         ep_vec_scores = self._similarity_map(query, ep_blobs)
+        semantic_hits = self._semantic_hits(query, proj, namespace, excluded)
+        candidate_ids.update(semantic_hits)
+        for eid, score in semantic_hits.items():
+            ep_vec_scores[eid] = max(score, ep_vec_scores.get(eid, 0.0))
         vec_sorted = sorted(ep_vec_scores.items(), key=lambda x: x[1], reverse=True)
         # Apply an absolute floor before rank fusion. Even a near-zero match can rank first.
         vec_rank = {eid: idx + 1 for idx, (eid, score) in enumerate(vec_sorted) if score > 0.25}
 
         # System 2: HippoRAG 2 PPR over active bi-temporal edges (valid_until IS NULL)
-        active_edges = self._store.list_active_edges(limit=400, namespace=namespace)
-        nodes = self._store.list_nodes(project_key=proj, limit=200, namespace=namespace)
-        node_blobs = self._store.list_node_embeddings(limit=300, namespace=namespace)
-        node_vec_scores = self._similarity_map(query, node_blobs)
         query_terms = _jaccard_tokens(query)
+        active_edges: list[BiTemporalEdge] = []
+        try:
+            active_edges = self._store.list_active_edges(limit=400, namespace=namespace, project_key=proj)
+            ppr_scores = self._graph_recall(query, proj, namespace, active_edges, fts_rank, vec_rank)
+        except Exception as exc:
+            _LOG.warning("Graph recall unavailable (%s), using lexical and recent candidates", type(exc).__name__)
+            ppr_scores = {}
+        ranked_graph = sorted(
+            ((score, key[3:]) for key, score in ppr_scores.items() if key.startswith("ep:") and score > 0
+             and key[3:] not in excluded and key[3:] not in candidate_ids), reverse=True,
+        )
+        candidate_ids.update(eid for _, eid in ranked_graph[:8])
+        # Re-resolve every pointer through the same source, project and goal checks.
+        all_candidates = self._store.get_recall_episodes(candidate_ids, project_key=proj, namespace=namespace)
 
-        seed_weights: dict[str, float] = {}
-        for eid, rank in fts_rank.items():
-            seed_weights[f"ep:{eid}"] = seed_weights.get(f"ep:{eid}", 0.0) + 1.0 / (10.0 + rank)
-        for eid, rank in vec_rank.items():
-            seed_weights[f"ep:{eid}"] = seed_weights.get(f"ep:{eid}", 0.0) + 1.0 / (10.0 + rank)
-        for node in nodes:
-            title_hits = len(query_terms & _jaccard_tokens(f"{node.title} {node.summary}"))
-            v_score = node_vec_scores.get(node.node_id, 0.0)
-            if title_hits > 0 or v_score > 0.25 or node.title.casefold() in query.casefold():
-                seed_weights[node.node_id] = max(0.2, title_hits * 0.4 + v_score)
+        related_technology = _related_technology(query)
+        history_requested = bool(related_technology and _HISTORY_QUERY.search(query))
+        available = self._visible_facts(
+            [edge for edge in active_edges if edge.relation != "mentions"], proj, namespace,
+            set(working_state.excluded_episode_ids),
+        )
+        current_choices = {edge.relation: edge for edge in available if edge.relation in _SLOT_SUBJECTS}
 
-        ppr_scores = self._run_ppr(active_edges, seed_weights)
-
-        # Four-factor scoring for Zone C (72h topic-scoped auto pre-recall)
-        excluded = set(working_state.excluded_episode_ids) | displayed_ep_ids
-        goal_boundaries = {topic_id: working_state.goal_after_seq}
+        # Four-factor scoring for Zone C, including older graph-only matches.
         scored_episodes: list[tuple[float, float, str, MemoryEpisode]] = []
         for eid, ep in all_candidates.items():
-            if eid in excluded:
-                continue
+            if not history_requested and related_technology:
+                slots = _related_technology(ep.user_text) & related_technology
+                if any(slot in current_choices and current_choices[slot].source_episode_id != eid
+                       and _DECISION_RE.search(ep.user_text) for slot in slots):
+                    continue
             # RRF hybrid relevance normalized to ~[0, 1]
             rrf = (1.0 / (20 + fts_rank[eid]) if eid in fts_rank else 0.0) + (
                 1.0 / (20 + vec_rank[eid]) if eid in vec_rank else 0.0
@@ -404,13 +547,12 @@ class HippocampalMemoryEngine:
             if ep.topic_id == topic_id:
                 affinity = 1.35
                 reason = "同话题历史背景"
-            elif ep.project_key == proj:
+            else:
                 affinity = 1.20
                 reason = "同项目近期对话" if age_h <= 72.0 else "同项目历史记录"
-            else:
-                affinity = 0.75
-                reason = "跨项目相关线索"
 
+            if eid in semantic_hits and eid not in fts_rank:
+                reason = "本地语义关联"
             if ppr_val > 0.25 and rel_hybrid < 0.2:
                 reason = "图谱多跳关联"
 
@@ -435,11 +577,6 @@ class HippocampalMemoryEngine:
         for score, age_h, reason, ep in scored_episodes:
             if len(recent_episodes) >= 4:
                 break
-            if ep.topic_id not in goal_boundaries:
-                source = self._store.get_topic_state(ep.topic_id, namespace=namespace)
-                goal_boundaries[ep.topic_id] = source.goal_after_seq if source else 0
-            if ep.sequence <= goal_boundaries[ep.topic_id]:
-                continue
             summary = ep.summary or _one_line(ep.assistant_text or ep.user_text, 180)
             toks = _jaccard_tokens(summary)
             if any(
@@ -470,11 +607,35 @@ class HippocampalMemoryEngine:
 
         # Zone D: Active bi-temporal facts (valid_until IS NULL) + historical superseded audit
         scored_facts: list[tuple[float, BiTemporalEdge]] = []
-        related_technology = _related_technology(query)
-        for edge in active_edges:
-            if edge.relation == "mentions" and edge.dst_id.startswith("ep:"):
-                continue
-            if edge.relation in _SLOT_SUBJECTS and edge.relation not in related_technology:
+        # A working-state summary is a cache too. A newer topic can replace an earlier decision.
+        working_state.constraints = [
+            text for text in working_state.constraints if not _conflicts_with_choice(text, current_choices)
+        ]
+        working_state.decisions = [
+            item for item in working_state.decisions
+            if not item.get("episode_id") or (
+                item["episode_id"] not in working_state.excluded_episode_ids
+                and all(slot in current_choices and item["episode_id"] == current_choices[slot].source_episode_id
+                        for slot in _related_technology(str(item.get("text", ""))))
+            )
+        ]
+        for edge in available:
+            if edge.relation.startswith("workspace_"):
+                intent = _WORKSPACE_INTENT.get(edge.relation)
+                if not intent or not intent.search(query) or edge.src_id != f"workspace:{proj}":
+                    continue
+                if edge.relation == "workspace_rules":
+                    constraints, decisions = self.collect_project_signals(
+                        proj, namespace=namespace, excluded=working_state.excluded_episode_ids,
+                    )
+                    current = WorkspaceBrief(project_key=proj, workspace_root="", active_constraints=constraints,
+                                             active_decisions=decisions)
+                    if edge.fact_text != current.rules_fact_text():
+                        continue
+            elif edge.relation in _SLOT_SUBJECTS:
+                if edge.relation not in related_technology:
+                    continue
+            elif not (query_terms & _jaccard_tokens(edge.fact_text) or ppr_scores.get(edge.src_id, 0) > 0.01):
                 continue
             edge_score = (
                 ppr_scores.get(edge.src_id, 0.0)
@@ -497,8 +658,18 @@ class HippocampalMemoryEngine:
             active_facts.append(edge)
             used_d_tokens += tok
 
-        all_edges = self._store.list_edges(include_historical=True, limit=40, namespace=namespace)
-        historical_facts = [edge for edge in all_edges if edge.valid_until is not None][:8]
+        historical_facts = []
+        if history_requested:
+            past = self._store.list_project_facts(
+                project_key=proj, namespace=namespace, historical_relations=related_technology, limit=40,
+            )
+            for edge in self._visible_facts(past, proj, namespace, set(working_state.excluded_episode_ids)):
+                cost = estimate_text_tokens(edge.fact_text + edge.valid_from + (edge.valid_until or "")) + 12
+                if used_d_tokens + cost <= zone_d_cap:
+                    historical_facts.append(edge)
+                    used_d_tokens += cost
+                if len(historical_facts) == 4:
+                    break
 
         zone_b_tokens = estimate_text_tokens(str(working_state.to_dict()))
         zone_a_tokens = 950
@@ -542,9 +713,12 @@ class HippocampalMemoryEngine:
         proj = project_key or self._project_key
         eid = episode_id or f"ep_{uuid4().hex[:10]}"
         previous = self._store.get_episode(eid, namespace=namespace) if episode_id else None
+        state = self._store.get_topic_state(topic_id, namespace=namespace)
+        if state is not None and state.project_key != proj:
+            raise ValueError("话题不属于当前项目。")
         if previous is not None:
             # A receipt updates the original episode, never the user's earlier choice.
-            if previous.session_id != session_id or previous.topic_id != topic_id:
+            if previous.session_id != session_id or previous.topic_id != topic_id or previous.project_key != proj:
                 raise ValueError("情景记忆标识与其他会话或话题冲突。")
             sequence = previous.sequence
             user_text = previous.user_text
@@ -594,7 +768,6 @@ class HippocampalMemoryEngine:
         )
         embed_blob = self._embed(f"{user_text}\n{summary}")
         self._store.save_episode(episode, embedding=embed_blob)
-        state = self._store.get_topic_state(topic_id, namespace=namespace)
         if state and sequence <= state.goal_after_seq and state.goal_after_seq:
             return episode
 
@@ -732,7 +905,9 @@ class HippocampalMemoryEngine:
             namespace=namespace,
         )
         embedding = self._embed(fact_text) if missing_nodes else None
-        return self._store.save_fact(edge, [(node, embedding) for node in missing_nodes])
+        return self._store.save_fact(
+            edge, [(node, embedding) for node in missing_nodes], project_key=proj,
+        )
 
     def compact_topic_if_needed(self, topic_id: str, *, namespace: str = "global") -> bool:
         """Pointer-preserving compaction: distill earliest overflowing episodes into WorkingStateCard."""
@@ -770,6 +945,8 @@ class HippocampalMemoryEngine:
         ep_ids: list[str] = []
         snippets: list[str] = []
         for ep in overflow:
+            if ep.episode_id in state.excluded_episode_ids or ep.project_key != state.project_key:
+                continue
             ep_ids.append(ep.episode_id)
             clauses = _assertions(ep.user_text)
             for clause in clauses:
@@ -799,7 +976,8 @@ class HippocampalMemoryEngine:
         return True
 
     def fetch_episode(self, episode_id: str, *, namespace: str = "global") -> MemoryEpisode | None:
-        return self._store.get_episode(episode_id, namespace=namespace)
+        episode = self._store.get_episode(episode_id, namespace=namespace)
+        return episode if episode and episode.project_key == self._project_key else None
 
     def is_episode_excluded(self, topic_id: str, episode_id: str, *, namespace: str = "global") -> bool:
         clean_id = episode_id.removeprefix("mem://ep/").strip()
@@ -844,6 +1022,21 @@ class HippocampalMemoryEngine:
         clean_id = episode_id.removeprefix("mem://ep/").strip()
         if clean_id and clean_id not in state.excluded_episode_ids:
             state.excluded_episode_ids.append(clean_id)
+            source = self._store.get_episode(clean_id, namespace=namespace)
+            if source and source.topic_id == topic_id and source.project_key == state.project_key:
+                clauses = _assertions(source.user_text)
+                derived = {m.group().strip() for text in clauses for pattern in (_CONSTRAINT_RE, _REJECT_RE)
+                           for m in pattern.finditer(text)}
+                state.constraints = [text for text in state.constraints if text not in derived]
+                state.rejected_options = [text for text in state.rejected_options if text not in derived]
+                state.decisions = [d for d in state.decisions if d.get("episode_id") != clean_id]
+                state.compacted_milestones = [
+                    m for m in state.compacted_milestones if clean_id not in m.get("episode_ids", ())
+                ]
+                if state.title == _one_line(source.user_text, 36):
+                    state.title = "当前任务"
+                if state.goal == _one_line(source.user_text, 120):
+                    state.goal = ""
         self._store.save_topic_state(state, namespace=namespace)
         return state
 
@@ -888,13 +1081,31 @@ class HippocampalMemoryEngine:
                 if ep is not None:
                     episodes[key] = ep
 
-        for key, edge in facts.items():
+        # Revalidate both lexical and vector candidates, even for an allowlisted namespace.
+        visible_facts = {}
+        visible_episodes = {}
+        for namespace in set(namespaces):
+            scoped = self._store.list_project_facts(
+                project_key=self._project_key, namespace=namespace,
+                active_ids=[eid for ns, eid in facts if ns == namespace], limit=candidate_limit * 2,
+            )
+            for edge in self._visible_facts(scoped, self._project_key, namespace, set()):
+                visible_facts[namespace, edge.edge_id] = edge
+            resolved = self._store.get_recall_episodes(
+                [eid for ns, eid in episodes if ns == namespace], project_key=self._project_key, namespace=namespace,
+            )
+            visible_episodes.update({(namespace, eid): ep for eid, ep in resolved.items()})
+
+        for key, edge in visible_facts.items():
+            # Compiled workspace text can combine multiple topics and carry stale conclusions.
+            if edge.relation in {"workspace_rules", "workspace_digest"}:
+                continue
             lexical = coverage(edge.fact_text) if query else 0.0
             semantic = semantic_scores.get(("fact", *key), 0.0)
             if not query or lexical > 0 or semantic > 0.25:
                 ranked.append((max(lexical, semantic), edge.recorded_at, edge.fact_text))
 
-        for key, ep in episodes.items():
+        for key, ep in visible_episodes.items():
             relevance = max(
                 coverage(f"{ep.summary} {ep.user_text} {ep.assistant_text} {' '.join(ep.artifact_paths)}"),
                 semantic_scores.get(("episode", *key), 0.0),
@@ -919,6 +1130,7 @@ class HippocampalMemoryEngine:
         project_key: str | None = None,
         *,
         max_episodes: int = 80,
+        excluded: Collection[str] = (),
         namespace: str = "global",
     ) -> tuple[list[str], list[str]]:
         """Collect recent project constraints and decisions for sleep-time pre-compilation."""
@@ -926,16 +1138,32 @@ class HippocampalMemoryEngine:
         episodes = self._store.list_recent_episodes(
             project_key=proj, max_age_hours=720.0, limit=max_episodes, namespace=namespace,
         )
+        sources = self._store.get_recall_episodes(
+            [ep.episode_id for ep in episodes if ep.episode_id not in excluded], project_key=proj, namespace=namespace,
+        )
         constraints: list[str] = []
         decisions: list[str] = []
+        current = {}
+        for relation in _SLOT_SUBJECTS:
+            for edge in self._store.list_active_edges(relation=relation, project_key=proj, namespace=namespace):
+                source = sources.get(edge.source_episode_id)
+                if not source:
+                    continue
+                choices = _technology_choices(_assertions(source.user_text))
+                if edge.dst_id == f"choice:{choices.get((edge.src_id, relation))}":
+                    decisions.append(edge.fact_text)
+                    current[relation] = edge
         for ep in episodes:
-            for match in _CONSTRAINT_RE.finditer(ep.user_text):
-                item = match.group(0).strip()
-                if item and item not in constraints:
-                    constraints.append(item)
-            for match in _DECISION_RE.finditer(f"{ep.user_text}\n{ep.assistant_text}"):
-                item = match.group(0).strip()
-                if item and item not in decisions:
+            if ep.episode_id not in sources:
+                continue
+            clauses = _assertions(ep.user_text)
+            for clause in clauses:
+                for match in _CONSTRAINT_RE.finditer(clause):
+                    item = match.group().strip()
+                    if item and item not in constraints and not _conflicts_with_choice(item, current):
+                        constraints.append(item)
+            for item in _decisions(clauses):
+                if not _related_technology(item) and item not in decisions:
                     decisions.append(item)
         return constraints[:8], decisions[:8]
 
@@ -977,6 +1205,16 @@ class HippocampalMemoryEngine:
                 valid_from=ts,
                 namespace=namespace,
             ))
+
+        # Retire old summaries even when the new compilation has no rules.
+        obsolete = ["workspace_digest"]
+        if not (brief.active_constraints or brief.active_decisions):
+            obsolete.append("workspace_rules")
+        if not brief.recurring_errors:
+            obsolete.append("workspace_pitfalls")
+        for relation in obsolete:
+            for edge in self._store.list_active_edges(src_id=src_id, relation=relation, namespace=namespace):
+                self._store.invalidate_edge(edge.edge_id, valid_until=ts, superseded_by="", namespace=namespace)
 
         if brief.recurring_errors:
             err_text = brief.pitfalls_fact_text()

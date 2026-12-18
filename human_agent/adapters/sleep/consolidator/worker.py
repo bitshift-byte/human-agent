@@ -38,7 +38,7 @@ from human_agent.contracts import (
 )
 from human_agent.core.bus import NerveBus
 from human_agent.core.plasticity import SynapticPlasticity
-from human_agent.ports import GraphStore, ProactiveStore
+from human_agent.ports import ConversationStore, GraphStore, ProactiveStore
 
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -93,8 +93,10 @@ class SleepConsolidator:
         skill_distiller: TrajectorySkillDistiller | None = None,
         context_precompiler: SleepContextPrecompiler | None = None,
         proactive_store: ProactiveStore | None = None,
+        conversations: ConversationStore | None = None,
     ) -> None:
         self._sleep_lock = asyncio.Lock()
+        self._conversations = conversations
         self._store = store
         self._bus = bus
         self._logs_dir = logs_dir
@@ -113,6 +115,10 @@ class SleepConsolidator:
             if sleep_model is not None
             else (os.getenv("OPENAI_SLEEP_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini"))
         ).strip()
+
+    @property
+    def running(self) -> bool:
+        return self._sleep_lock.locked()
 
     async def run_sleep_cycle_async(self, *, scheduled_night: str | None = None) -> SleepReport:
         """Full async sleep cycle: LLM Reflexion episodic distillation + structural graph pruning."""
@@ -238,6 +244,19 @@ class SleepConsolidator:
             p = ev.get("payload", {})
             if p.get("proactive_observation_id"):
                 continue
+            if kind not in {"user_message", "organ_result", "spinal_hold"}:
+                continue
+            if self._conversations is not None and (session_id := p.get("session_id")):
+                turn = self._conversations.get_turn(session_id, p.get("request_id", ""))
+                if turn is None:
+                    continue
+                # Recreating a deleted session may reuse a request ID. Match the original evidence too.
+                if kind == "user_message" and turn.effective_text != p.get("text"):
+                    continue
+                if kind == "organ_result" and not any(t.task_id == p.get("task_id") for t in turn.tasks):
+                    continue
+                if kind == "spinal_hold" and not any(a.task_id == p.get("task_id") for a in turn.approvals):
+                    continue
             if kind == "user_message":
                 digest_lines.append(f"用户说：{p.get('text', '')}")
             elif (kind == "organ_result" and isinstance(p.get("learning_outcome"), bool)
@@ -325,9 +344,18 @@ class SleepConsolidator:
         decayed_count = 0
         pruned_count = 0
 
-        # 1. Decay unverified trial synapses & prune cobwebs BEFORE merging live habits
+        # A quiet night says nothing about an explicit preference or an unclassified legacy rule.
+        neurons = self._store.list_neurons()
+        protected = {
+            n.neuron_id for n in neurons
+            if n.neuron_type == NeuronType.HABIT and n.habit_origin not in {"inferred", "demo"}
+        }
+        # A project with explicit feedback owns the inference's lifecycle.
+        protected.update(self._store.experienced_habit_ids())
         for syn in self._store.list_synapses(include_expired=False):
             if syn.edge_id.startswith((PEER_EDGE_ID_PREFIX, DYNAMIC_ORGAN_EDGE_PREFIX, *CLI_PROFILE_EDGE_PREFIXES)):
+                continue
+            if syn.from_id in protected or syn.to_id in protected:
                 continue
             if scheduled_night is not None and syn.last_decay_night is not None and scheduled_night <= syn.last_decay_night:
                 continue
@@ -349,12 +377,12 @@ class SleepConsolidator:
         live_connected_ids = {s.from_id for s in live_synapses} | {s.to_id for s in live_synapses}
 
         by_topic: dict[str, list] = defaultdict(list)
-        for n in self._store.list_neurons():
+        for n in neurons:
             if n.neuron_type == NeuronType.HABIT and n.retired_at is None and n.topic_key and n.neuron_id in live_connected_ids:
                 by_topic[n.topic_key].append(n)
 
         for topic_key, group in by_topic.items():
-            if len(group) <= 1:
+            if len(group) <= 1 or any(n.neuron_id in protected for n in group):
                 continue
             group.sort(key=lambda item: (item.activation_count, item.last_activated_at or ""), reverse=True)
             winner = group[0]

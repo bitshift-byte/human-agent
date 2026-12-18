@@ -10,6 +10,8 @@ from langchain_core.tools import ToolException, tool
 
 from human_agent.ports import SkillRegistryPort
 
+from .scoped import active_scope
+
 logger = logging.getLogger(__name__)
 
 
@@ -23,6 +25,9 @@ def preload_skill_markdown(
     """Render authorized skills in configuration order within the character budget."""
     sections: list[str] = []
     remaining = char_budget
+    scope = active_scope.get()
+    if scope and scope.active and scope.auto_load:
+        skill_ids = dict.fromkeys((scope.auto_load, *skill_ids))
     for skill_id in skill_ids:
         if remaining <= 0:
             break
@@ -41,7 +46,12 @@ def preload_skill_markdown(
         heading = f"{separator}## {doc.metadata.name} ({doc.metadata.skill_id})\n"
         if len(heading) >= remaining:
             break
+        if scope and skill_id in scope.versions and len(heading + doc.body_markdown) > remaining:
+            # A partial method omits some of its instructions and cannot count as a load.
+            continue
         section = (heading + doc.body_markdown)[:remaining]
+        if len(section) == len(heading + doc.body_markdown) and scope:
+            scope.record_load(doc.metadata.skill_id, doc.metadata.skill_md_path)
         sections.append(section)
         remaining -= len(section)
     return "".join(sections)
@@ -78,6 +88,8 @@ def build_skill_tools(
             raise ToolException(f"未找到外部技能：{skill_id}")
         if not doc.body_markdown.strip():
             raise ToolException("外部技能没有可读的操作正文。")
+        if scope := active_scope.get():
+            scope.record_load(doc.metadata.skill_id, doc.metadata.skill_md_path)
         sections = [f"# {doc.metadata.name} ({doc.metadata.skill_id})\n{doc.body_markdown}"]
         if doc.metadata.reference_files:
             sections.append("可用参考文件（用 skill_read_reference 按需读取）：\n" + "\n".join(

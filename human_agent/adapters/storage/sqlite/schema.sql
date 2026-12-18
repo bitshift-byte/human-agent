@@ -9,7 +9,8 @@ CREATE TABLE IF NOT EXISTS neurons (
     activation_count INTEGER NOT NULL DEFAULT 0,
     last_activated_at TEXT,
     embedding_blob BLOB,
-    retired_at TEXT
+    retired_at TEXT,
+    habit_origin TEXT NOT NULL DEFAULT 'unknown'
 );
 
 CREATE TABLE IF NOT EXISTS prospective_intentions (
@@ -251,4 +252,15 @@ CREATE TABLE IF NOT EXISTS dynamic_organ_outcomes (
     memory_lesson TEXT,
     memory_processed INTEGER NOT NULL DEFAULT 0,
     PRIMARY KEY (organ_id, root_task_id)
+) WITHOUT ROWID;
+
+-- experience.ensure_schema creates or migrates habit_feedback in one transaction.
+-- User reviews are independent of the original, immutable execution evidence.
+CREATE TABLE IF NOT EXISTS habit_reviews (
+    project_key TEXT NOT NULL,
+    root_task_id TEXT NOT NULL,
+    habit_id TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK (outcome IN ('accepted','corrected')),
+    reviewed_at TEXT NOT NULL,
+    PRIMARY KEY (project_key, root_task_id, habit_id)
 ) WITHOUT ROWID;

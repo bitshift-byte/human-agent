@@ -344,6 +344,7 @@ interface NeuralStoreState {
   isSleeping: boolean;
   latestSleepReport: SleepReport | null;
   proactiveRevision: number;
+  memoryRevision: number;
   errorBanner: string | null;
 
   // Core Brain & Body Data
@@ -563,23 +564,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       if (!isCurrent()) return;
       try {
         const { session_id } = JSON.parse((msg as MessageEvent).data) as { session_id: string };
-        set((prev) => {
-          const nextSessions = prev.sessions.filter((s) => s.session_id !== session_id);
-          if (prev.activeSessionId !== session_id) {
-            return { sessions: nextSessions };
-          }
-          const fallback = nextSessions[0] ?? null;
-          syncRouteUrl(fallback?.session_id ?? null, prev.activePage, prev.selectedNeuronId);
-          return {
-            ...resetTaskFocus(prev),
-            sessions: nextSessions,
-            activeSession: fallback,
-            activeSessionId: fallback?.session_id ?? null,
-            turns: [],
-            historyBefore: null,
-            heldApprovals: [],
-          };
-        });
+        removeSession(session_id);
       } catch {
         // Ignore malformed event
       }
@@ -760,6 +745,38 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     };
   };
 
+  // Both the HTTP response and SSE can report the same deletion, in either order.
+  const removeSession = (sessionId: string) => {
+    const prev = get();
+    const sessions = prev.sessions.filter((s) => s.session_id !== sessionId);
+    const wasActive = prev.activeSessionId === sessionId;
+    if (!wasActive && sessions.length === prev.sessions.length) return;
+    const cleared = {
+      sessions,
+      memoryRevision: prev.memoryRevision + 1,
+      latestDesktop: null,
+      memoryContext: null,
+    };
+    if (!wasActive) {
+      set(cleared);
+      return;
+    }
+    const activeSession = sessions[0] ?? null;
+    const activeSessionId = activeSession?.session_id ?? null;
+    syncRouteUrl(activeSessionId, prev.activePage, prev.selectedNeuronId);
+    set({
+      ...resetTaskFocus(prev),
+      ...cleared,
+      activeSession,
+      activeSessionId,
+      latestTrace: null,
+      turns: [],
+      historyBefore: null,
+      heldApprovals: [],
+    });
+    connectWorkspaceStream(activeSessionId);
+  };
+
   return {
     connectionState: "connecting",
     sessionReady: false,
@@ -773,6 +790,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     errorBanner: null,
 
     proactiveRevision: 0,
+    memoryRevision: 0,
     neurons: [],
     synapses: [],
     registeredOrgans: [],
@@ -1209,6 +1227,8 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       try {
         await fetchJson<{ ok: boolean }>(`/api/turns/${encodeURIComponent(requestId)}/cancel`, {
           method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ session_id: get().activeSessionId }),
         });
       } catch (err) {
         set({ errorBanner: describeError(err, "停止生成失败") });
@@ -1304,26 +1324,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         await fetchJson<{ ok: boolean }>(`/api/sessions/${encodeURIComponent(sessionId)}`, {
           method: "DELETE",
         });
-        const remaining = get().sessions.filter((s) => s.session_id !== sessionId);
-        const wasActive = get().activeSessionId === sessionId;
-        if (wasActive) {
-          const fallback = remaining[0] ?? null;
-          syncRouteUrl(fallback?.session_id ?? null, get().activePage, get().selectedNeuronId);
-          set((prev) => ({
-            ...resetTaskFocus(prev),
-            sessions: remaining,
-            activeSession: fallback,
-            activeSessionId: fallback?.session_id ?? null,
-            turns: [],
-            historyBefore: null,
-            heldApprovals: [],
-          }));
-          if (fallback) {
-            connectWorkspaceStream(fallback.session_id);
-          }
-        } else {
-          set({ sessions: remaining });
-        }
+        removeSession(sessionId);
       } catch (err) {
         set({ errorBanner: describeError(err, "删除对话失败") });
       }
@@ -1342,12 +1343,14 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     },
 
     fetchMemoryContext: async (sessionId?: string | null) => {
-      const target = sessionId ?? get().activeSessionId ?? "default";
+      const { activeSessionId, memoryRevision } = get();
+      const target = sessionId ?? activeSessionId ?? "default";
       try {
         const { memory_context } = await fetchJson<{ memory_context: MemoryContextBundle | null }>(
           `/api/memory/context?session_id=${encodeURIComponent(target)}`
         );
-        if (memory_context) {
+        const current = get();
+        if (memoryRevision === current.memoryRevision && target === (current.activeSessionId ?? "default")) {
           set({ memoryContext: memory_context });
         }
       } catch {

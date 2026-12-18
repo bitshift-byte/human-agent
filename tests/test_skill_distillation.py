@@ -12,6 +12,8 @@ import httpx
 from human_agent.adapters.skills import AgentSkillRegistry, parse_skill_frontmatter, render_skill_markdown
 from human_agent.adapters.sleep import JSONSkillDraftStore, TrajectorySkillDistiller
 from human_agent.bootstrap import assemble_system
+from human_agent.contracts import SkillDraftProposal
+from human_agent.core.skill_evolution import extract_trace_evidence
 
 
 def _write_trace(
@@ -57,6 +59,88 @@ def _write_trace(
 
 
 class SkillDistillationTests(unittest.IsolatedAsyncioTestCase):
+    def test_file_request_with_only_reads_is_observed_but_not_admitted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            trace = _write_trace(
+                root, "quote", task_id="quote", instruction="读取资料后生成报价文件 quote.md",
+                step_count=5, tools=["list_workspace_dir", "read_file_slice"],
+                tool_outputs=["input.txt", "报价 100 元"], final_summary="已生成 quote.md，客观验收通过。",
+            )
+            raw = json.loads(trace.read_text())
+            raw["expected_result"] = "file"
+            for message in raw["messages"]:
+                if message["type"] == "tool":
+                    message["status"] = "success"
+            trace.write_text(json.dumps(raw))
+            store = JSONSkillDraftStore(root / "drafts.json")
+            distiller = TrajectorySkillDistiller(logs_dir=root, draft_store=store, workspace_dir=root)
+            self.assertEqual(distiller.run(), [])
+            self.assertEqual(json.loads(store.path.read_text())["processed_traces"][trace.name]["outcome"], "unverified")
+            self.assertFalse((root / ".human-agent").exists())
+            self.assertEqual(distiller.run(), [])
+
+    def test_inspection_and_write_evidence_survive_review_without_claiming_reuse(self):
+        for expected, tool, status in (
+            ("inspect", "read_file_slice", "read_observed"),
+            ("file", "write_workspace_file", "write_observed"),
+        ):
+            with self.subTest(expected=expected), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                trace = _write_trace(
+                    root, expected, task_id=expected, instruction="核对报价明细", step_count=5,
+                    tools=["list_workspace_dir", tool], tool_outputs=["quote.md", "quote.md 100 元"],
+                )
+                raw = json.loads(trace.read_text())
+                raw["expected_result"] = expected
+                for message in raw["messages"]:
+                    if message["type"] == "tool":
+                        message["status"] = "success"
+                trace.write_text(json.dumps(raw))
+                store = JSONSkillDraftStore(root / "drafts.json")
+                distiller = TrajectorySkillDistiller(logs_dir=root, draft_store=store, workspace_dir=root)
+                [draft] = distiller.run()
+                self.assertNotIn("客观验收通过", draft.evidence_summary)
+                self.assertNotIn("已验证", draft.description)
+                self.assertIn("尚未验证复用", draft.evidence_summary)
+                self.assertEqual((draft.status, draft.verification_status), ("pending", status))
+                self.assertFalse((root / ".human-agent").exists())
+                approved = distiller.approve_draft(draft.draft_id)
+                self.assertEqual((approved.status, approved.verification_status), ("approved", status))
+                self.assertEqual(store.get_draft(draft.draft_id).verification_status, status)
+
+    def test_proposed_or_blocked_actions_and_invalid_receipts_are_not_evidence(self):
+        command = {"executed": True, "exit_code": 0, "command": "pytest"}
+        ai = {"type": "ai", "tool_calls": [{"name": "run_workspace_command", "args": {"command": "pytest"}}]}
+        tool = {"type": "tool", "name": "run_workspace_command", "status": "success", "command_result": command}
+        for expected, results in (
+            ("command", []),
+            ("command", [{**tool, "command_result": {**command, "executed": False}}]),
+            ("command", [{**tool, "command_result": {**command, "exit_code": False}}]),
+            ("command", [{**tool, "status": "error"}]),
+            ("file", [tool]),
+            ("inspect", [{"type": "tool", "name": "read_file_slice", "status": "error", "content": "拒绝访问"}]),
+            ("inspect", [{"type": "tool", "name": "read_file_slice", "status": "success", "content": ""}]),
+            ("inspect", [{"type": "tool", "name": "request_missing_input", "status": "success", "content": "缺材料"}]),
+            ("tests", [{**tool, "content": "Ran 0 tests in 0.000s"}]),
+            ("tests", [{**tool, "command_result": {**command, "command": "pwd"}}]),
+            ("tests", [{**tool, "command_result": {**command, "command": "pytest --collect-only"}}]),
+        ):
+            with self.subTest(expected=expected, results=results):
+                raw = {"expected_result": expected, "step_count": 4,
+                       "messages": [ai, *results, {"type": "ai", "content": "已验收"}]}
+                self.assertFalse(extract_trace_evidence(raw, "blocked.json").succeeded)
+
+    def test_legacy_draft_missing_verification_does_not_repeat_a_blanket_pass_claim(self):
+        item = SkillDraftProposal.from_dict({
+            "draft_id": "old", "fingerprint": "old", "skill_id": "old", "name": "旧流程",
+            "description": "从已验证 4 步轨迹沉淀：报价", "skill_markdown": "# 旧流程",
+            "evidence_summary": "基于轨迹 old.json（客观验收通过）。", "status": "approved",
+        })
+        self.assertNotIn("客观验收通过", item.evidence_summary)
+        self.assertNotIn("已验证", item.description)
+        self.assertEqual((item.status, item.verification_status), ("approved", "unverified"))
+
     def test_verified_multistep_trace_creates_pending_draft_without_overwriting_active_skills(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
@@ -111,6 +195,8 @@ class SkillDistillationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(created), 1)
             draft = created[0]
             self.assertEqual(draft.kind, "new_skill")
+            self.assertNotIn("客观验收通过", draft.evidence_summary)
+            self.assertEqual(draft.verification_status, "command_succeeded")
             self.assertEqual(draft.status, "pending")
             self.assertEqual(existing_md.read_text(encoding="utf-8"), original_content)
             self.assertFalse((root / ".human-agent" / "skills").exists())
@@ -172,6 +258,7 @@ class SkillDistillationTests(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(len(patches), 1)
             patch_draft = patches[0]
             self.assertEqual(patch_draft.kind, "refine_patch")
+            self.assertEqual(patch_draft.verification_status, "failure_observed")
             self.assertEqual(patch_draft.skill_id, "api_verifier")
             self.assertIn("ModuleNotFoundError", patch_draft.diff_preview)
             self.assertNotIn("踩坑与防错清单", skill_file.read_text(encoding="utf-8"))

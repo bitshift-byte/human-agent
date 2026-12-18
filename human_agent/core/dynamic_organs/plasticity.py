@@ -19,16 +19,20 @@ class OrganPlasticityEngine:
     def is_success(
         ticket: OrganTicket, result: OrganResult, *, plan_outcome: OrganResult | None = None,
     ) -> bool | None:
-        if result.spinal_violation or result.approval_denied or False in (
-            result.merge_approved, result.baseline_approved, result.verification_passed,
-        ):
-            return False
-        if result.needs_input:
+        if ticket.task_id != result.task_id or ticket.organ_id != result.organ_id:
             return None
-        if not result.success or result.exit_code != 0:
+        if result.spinal_violation:
             return False
+        if result.needs_input or result.exit_code < 0:
+            return None
+        if result.approval_denied or False in (result.merge_approved, result.baseline_approved):
+            return False
+        if result.exit_code > 0 or result.learning_outcome is False or (result.verification_exit_code or 0) > 0:
+            return False
+        if not result.success or result.verification_passed is False:
+            return None
         if ticket.expected_result not in WRITE_RESULTS or ticket.read_only:
-            return True
+            return True if result.verification_passed is True or result.learning_outcome is True else None
         if plan_outcome is not None and not plan_outcome.success:
             if plan_outcome.merge_approved is False:
                 return False
@@ -64,6 +68,9 @@ class OrganPlasticityEngine:
             if correction_credit is not None:
                 updated.total_passed = max(0, updated.total_passed - 1)
             if not protected and (spinal_violation or updated.consecutive_failures >= 2 or updated.weight <= 0.16):
-                updated.status, updated.retired_at = Status.RETIRED, at
-                updated.retired_reason = "spinal_violation" if spinal_violation else "objective_failure"
+                if spec.status == Status.ACTIVE and not spinal_violation:
+                    updated.status, updated.dormant_at = Status.DORMANT, at
+                else:
+                    updated.status, updated.retired_at = Status.RETIRED, at
+                    updated.retired_reason = "spinal_violation" if spinal_violation else "objective_failure"
         return updated

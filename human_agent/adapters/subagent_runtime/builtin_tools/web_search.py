@@ -98,6 +98,29 @@ def _filter_valid_results(candidates: list[WebSearchResult], max_results: int) -
     return out
 
 
+def _search_via_ddgs(query: str, limit: int) -> list[WebSearchResult]:
+    """Fallback when DuckDuckGo HTML endpoint serves a bot challenge without results."""
+    try:
+        from ddgs import DDGS
+    except ImportError:
+        return []
+    try:
+        rows = DDGS().text(query, max_results=limit) or []
+    except Exception:
+        return []
+    out: list[WebSearchResult] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        href = str(row.get("href") or row.get("url") or row.get("link") or "")
+        out.append(WebSearchResult(
+            title=str(row.get("title") or ""),
+            url=href,
+            snippet=str(row.get("body") or row.get("snippet") or ""),
+        ))
+    return out
+
+
 def search_public_web(query: str, *, max_results: int = 5, timeout: float = 10.0) -> list[WebSearchResult]:
     clean_query = query.strip()
     if not clean_query or "\0" in clean_query or len(clean_query) > 400:
@@ -105,6 +128,7 @@ def search_public_web(query: str, *, max_results: int = 5, timeout: float = 10.0
     limit = max(1, min(int(max_results), 8))
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     brave_key = os.getenv("BRAVE_API_KEY", "").strip()
+    status_error: httpx.HTTPStatusError | None = None
 
     try:
         with httpx.Client(
@@ -145,21 +169,33 @@ def search_public_web(query: str, *, max_results: int = 5, timeout: float = 10.0
                     if isinstance(row, dict)
                 ]
             else:
-                resp = client.get(
-                    "https://html.duckduckgo.com/html/",
-                    params={"q": clean_query},
-                )
-                resp.raise_for_status()
-                parser = _DuckDuckGoHTMLParser()
-                parser.feed(resp.text)
-                parser.close()
-                raw_results = parser.items
+                try:
+                    resp = client.get(
+                        "https://html.duckduckgo.com/html/",
+                        params={"q": clean_query},
+                    )
+                    resp.raise_for_status()
+                except httpx.HTTPStatusError as exc:
+                    # DuckDuckGo HTML endpoint may answer 403/429 bot challenges; try the fallback below.
+                    status_error = exc
+                    raw_results = []
+                else:
+                    parser = _DuckDuckGoHTMLParser()
+                    parser.feed(resp.text)
+                    parser.close()
+                    raw_results = parser.items
     except httpx.HTTPError as exc:
         raise ToolException(
             f"联网搜索暂时不可用：{exc}。请检查网络连接，或配置 TAVILY_API_KEY / BRAVE_API_KEY / 搜索 MCP。"
         ) from exc
 
+    if not raw_results and not tavily_key and not brave_key:
+        raw_results = _search_via_ddgs(clean_query, limit)
     filtered = _filter_valid_results(raw_results, limit)
     if not filtered:
+        if status_error is not None:
+            raise ToolException(
+                f"联网搜索暂时不可用：{status_error}。请检查网络连接，或配置 TAVILY_API_KEY / BRAVE_API_KEY / 搜索 MCP。"
+            )
         raise ToolException("未检索到可用的公开网页结果，请更换关键词重试。")
     return filtered

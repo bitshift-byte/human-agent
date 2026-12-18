@@ -26,6 +26,8 @@ npm --prefix web run build
 
 - 输入框支持粘贴多行内容。Enter 发送，Shift+Enter 换行。
 - 展开对应轮次的任务卡，可查看专员步骤、审批和产物。任务文件保存在原位置，修改后旧轮次会提示版本变更。
+- 在已完成的任务上点「查看回放」，可在「专员实况」展开「派单依据」。任务实际采用了可追踪的偏好时，可逐条选择「这条有用」或「这条需要纠正」。同一条规则在同一任务只能评价一次，明确偏好可以通过对话更改或忘记。
+- 通过工作台的主动思考面板选择「关闭」「仅观察」或「主动思考」。默认仅观察。开启主动思考后，材料迟迟未补齐、同一事项同时有不同决定、相同问题反复出现或同一流程多次通过核验时，系统会根据提醒预算和反馈决定是否提示。可以对一类提醒反馈「有用」「不是问题」或「屏蔽此类」。建议本身不会执行操作。
 - 回复下方的「神经元记录」打开该轮的激活详情。左侧「神经元库」可以按类型筛选和沿突触浏览。
 
 原有 [运行看板](http://127.0.0.1:8765/) 保留图谱、事件日志、模型、整理记忆和巡检功能。需要在终端中对话时，使用 CLI 入口。
@@ -38,7 +40,9 @@ npm --prefix web run build
 
 ### 独立桌面版
 
-打开对应平台的安装包。首次启动按向导填写模型地址和模型名，也可以使用本地 Ollama 预设，随后选择普通项目文件夹。会话、日志和产物写入用户应用数据目录，模型密钥存入系统凭据库。关闭工作台窗口后引擎继续运行。从托盘选择「退出 Human Agent」会停止引擎并刷盘。
+首次启动时，可以点击「稍后设置」，选择普通项目文件夹，再点「保存并启动」。工作台会以本地离线模式打开，可以查看历史对话、记录工作习惯。需要模型问答或专员执行任务时，在右上角「桌面设置」中填写模型信息，点击「保存并重启」。也可以在首次启动时直接配置云端模型或本地 Ollama。
+
+会话、日志和产物写入用户应用数据目录，模型密钥存入系统凭据库。关闭工作台窗口后引擎继续运行。从托盘选择「退出 Human Agent」会停止引擎并刷盘。
 
 在目标平台从源码构建时，先安装 Node.js、Rust、Python 3.13、uv 和对应平台的 Tauri 构建工具。以下命令生成 Apple Silicon 测试包。Windows x64 使用 `msi`，Ubuntu x64 使用 `appimage` 并在构建机安装 Bubblewrap。
 
@@ -67,6 +71,7 @@ OPENAI_MODEL=gpt-4o-mini
 | 可选变量 | 作用 | 省略时的行为 |
 | --- | --- | --- |
 | `OPENAI_EMBEDDING_MODEL` | 使用同一网关和密钥调用 embeddings 接口，填写网关支持的嵌入模型名 | 使用本地 NumPy 哈希向量与同义词簇。仅支持对话的网关请留空 |
+| `HUMAN_AGENT_LOCAL_ENCODER` | 可选。指定本地 ONNX 编码模型绝对路径，同目录放 tokenizer.json。仅为当前项目已授权的记忆补充候选，需安装 semantic 可选依赖 | 关闭。加载失败沿用原有检索，旧向量保持不变 |
 | `OPENAI_SLEEP_MODEL` | 指定夜间复盘使用的对话模型 | 使用 `OPENAI_MODEL`，两者均省略时使用 `gpt-4o-mini` |
 
 在线模式下，普通回复直接显示模型文本。派单使用原生工具 `dispatch_organ`。明确保存或停用偏好时使用 `remember_habit` 或 `forget_habit`。工具参数校验失败时，模型有一次纠正机会。旧偏好停用后仍可在运行详情查看历史，日常回答按当前有效偏好召回。
@@ -143,3 +148,75 @@ env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v
 ```
 
 要同时验证真实容器的退出码、资源限制和超时清理，添加 `HUMAN_AGENT_TEST_DOCKER=1`。
+
+### 目标与成长
+
+在工作台打开一个对话，点击「目标与成长」。可以先在一个临时工作区试用，避免覆盖已有文件。
+
+- **长期目标**。确认计划时查看输出路径、核对来源和具体条件。新计划逐项核对文件、结构、标题、日期、数字、引用或可验证的测试回执。旧计划保留原来的路径与首两行短语核对。缺材料、歧义或需要判断内容质量时，查看结果并补充材料或人工验收。
+- **自主纠错**。短卡片可勾选「允许在临时副本中自动纠错」。仅对结构明确、依据唯一的一处标题或日期错误尝试确定性修订。复核后才交付，源文件或目标版本变化时停止。可在运行中停止纠错和后续推进。未勾选时按原工单写入，验收失败不会自动撤销已写入的文件。
+- **派发依据**。在专员运行详情查看同项目、同专员、同类任务的逐项历史与易错提示。最近 32 个独立样本中至少有 5 条可判定，最近 5 条有两次失败才提醒。连续 3 次通过后撤去额外提示。
+- **技能**。同一流程在本对话中有三个独立任务通过核验后，查看草稿、来源和正反例回执，再决定是否启用。已批准技能可按任务自动匹配，临时更改格式会跳过冲突规则。跨对话需在来源生成一次性授权码，在目标重新填写固定行、复验并批准。跨项目默认关闭。选中、实际加载和通过验收分别记录。
+- **专员**。按工作区查看不同任务类型的表现、返工和经验。能力缺口或同类专员重叠时，可检查试用或合并建议。审核后仍受现有工具范围和审批限制。
+- **评估**。查看当前对话的首轮完成率、同类错误复发率、执行耗时、总管决策 Token、提醒有用率、自主纠错成功率及技能匹配准确率。技能准确率需要事先标注，日常使用只统计实际加载后的效果。没有完整证据时留空，试验目标需另做同批任务对照。
+
+设置 `HUMAN_AGENT_AUTO_REPAIR=0`、`HUMAN_AGENT_SKILL_AUTO_MATCH=0`、`HUMAN_AGENT_SKILL_SESSION_TRANSFER=0` 可分别关闭自动纠错、自动匹配、跨对话迁移。仅共享同一技能存储的项目可选择开启 `HUMAN_AGENT_SKILL_PROJECT_TRANSFER=1`。修改配置后重启对应实例。
+
+以下命令分别跑成长机制回归、基础回归和真实模型检查。真实模型检查会调用当前配置的模型并产生用量。将 `8765` 和 `default` 换成当前实例的端口和对话 ID，可导出只含汇总值的本地快照。
+
+```bash
+env -u OPENAI_API_KEY .venv/bin/python scripts/eval_growth.py --mode growth --repeats 3 --output /tmp/growth.json
+env -u OPENAI_API_KEY .venv/bin/python scripts/eval_growth.py --mode offline --repeats 3 --output /tmp/before.json
+.venv/bin/python scripts/eval_growth.py --mode live --repeats 1 --output /tmp/live.json
+.venv/bin/python scripts/eval_growth.py --mode workspace --port 8765 --session-id default --output /tmp/session.json
+```
+
+在下一版本运行相同模式与重复次数，增加 `--baseline /tmp/before.json` 并改用新的输出文件。比较会检查用例、运行条件和重复序号，列出退化用例和按独立任务抽样的差值区间。工作台快照不用于配对。内置用例数量有限，不能据此判断生产收益。
+
+第四阶段的对照检查需要两份源码。第一条只运行 60 个合成场景，第二条导入经过独立标注的真实配对记录。输入格式和取样要求见 `scripts/eval_phase4.py` 与 `human_agent/core/evaluation/paired.py`。
+
+```bash
+env -u OPENAI_API_KEY .venv/bin/python scripts/eval_growth.py --mode phase4 --reference /path/to/before --candidate . --repeats 3 --output /tmp/phase4.json
+env -u OPENAI_API_KEY .venv/bin/python scripts/eval_growth.py --mode paired --manifest labels.json --baseline a.json --observations b.json --output /tmp/paired.json
+```
+
+### 第五阶段试用与评估
+
+在「目标与成长 → 长期目标」中按行填写步骤，可用 `指令 | 输出路径 | 验收要求`。例如先把 `华东本月销售额 120 万元，上月 100 万元，上年同月 80 万元。` 写入工作区的 `east.txt`，再创建以下步骤。
+
+```text
+请交给检索专员根据 east.txt 写华东销售月报，只写一行本月销售额、环比、同比，末尾标 [east.txt:L1] | report.md | 核对华东本月销售额、环比和同比，引用 east.txt:L1
+```
+
+- 计划确认后才能派单。勾选临时副本后，只允许修订一个可唯一定位且能复算的字段。额外语义复核须单独选择，会将本任务的限定材料和草稿提供给当前模型。变更材料后点「检查材料变化」核对重做范围。
+- 点已完成专员的回放，在销售月报上确认、暂停或撤回金额单位。确认偏好默认限本对话。本次明确要求优先。「技能」页可将三个独立验收通过的环比任务提取为方法，复验目标 CSV 映射后再批准。
+- 模型预算留空表示不设该项限制，填 0 表示禁止调用。没有可靠的服务端单次上下文上限时，不要设置 Token 硬预算。未提供费用表时费用留空。各项开关、旧库和回执说明见[架构记录](.agents/notes/implemented/architecture/2026-12-05-neural-supervisor-package-architecture.md)。
+
+日常观测见「评估」。正式对照要另行提供冻结清单和两份独立记录。先核实材料、价格表、人工判定和证据的真实性。导入器只检查结构、一致性及统计条件。加上 `--require-release` 后，触发停止条件、缺少关键观测或未达目标都会使命令失败。
+
+```bash
+env -u OPENAI_API_KEY .venv/bin/python scripts/eval_growth.py --mode phase5 --manifest frozen.json --baseline a.json --observations b.json --require-release --output /tmp/phase5.json
+```
+
+格式定义见 `human_agent/core/evaluation/phase5_pair.py` 中的 `FrozenManifest` 和 `Version`。测试夹具只供检查导入流程，不得当作真实收益报告。
+
+### 第五阶段增强版与第六阶段试用
+
+本机启动时可用 `HUMAN_AGENT_ENHANCED=1` 开启增强验收。月报 Markdown、CSV 在证据唯一且不改变增减方向时允许一次联动修订最多三个字段。普通聊天沿用原交互，验收回执展开后可查看引文、修订前后值、单元格差异或回归结果。
+
+打开「目标与成长 → 决策」，按会话开启预演，选择一个长期目标。先查看可用材料、方案、耗时和预算，再决定是否确认执行一步。复算四组观测不会派单。离线练习需另行开启，候选经批准才会用于派发提醒。决策、练习与方法授权互相独立。关闭全部决策入口可用 `HUMAN_AGENT_DECISIONS=0`。
+
+[试用示例、Docker 函数用例与实测记录](docs/qa/第五阶段增强版与第六阶段实测.md) · [设计与实现边界](.agents/notes/implemented/architecture/2026-12-05-neural-supervisor-package-architecture.md) · [双版本盲评及模拟命令](scripts/eval56.py)
+
+### 记忆回归和可选的本地语义检索
+
+用合成资料对照普通检索与本地模型。默认命令不下载模型，不读取工作区的聊天记录。
+
+```bash
+env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline --output /tmp/human-agent-offline.json
+.venv/bin/python scripts/eval_semantic_retrieval.py --runtime --output /tmp/human-agent-retrieval.json
+```
+
+需要模型对照时，安装 `pyproject.toml` 的 `semantic` 可选依赖，分别准备本机可用的 ONNX 权重及同目录的 `tokenizer.json`。本轮用 [多语 MiniLM 编码器](https://huggingface.co/sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2)和 [mMARCO 重排模型](https://huggingface.co/cross-encoder/mmarco-mMiniLMv2-L12-H384-v1)做对照。脚本的 `--encoder` 和 `--reranker` 各自接收一个模型文件路径。独立检索表比较不同排序方法，`--runtime` 另外用相同材料运行实际记忆引擎。
+
+运行应用时只需设置 `HUMAN_AGENT_LOCAL_ENCODER` 并重启即可试用本地语义候选。重排只用于离线对照。移除该变量并重启即可关闭。测试范围、回执字段和旧库策略见[架构验收记录](.agents/notes/implemented/architecture/2026-12-05-neural-supervisor-package-architecture.md)。

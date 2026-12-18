@@ -42,6 +42,8 @@ class BuiltinCodeRuntimeTest(unittest.IsolatedAsyncioTestCase):
                 bundle = assemble_system(root, enable_dashboard=False)
                 self.addCleanup(bundle.telemetry.close)
                 self.addCleanup(bundle.store.close)
+                if bundle.peers is not None:
+                    self.addAsyncCleanup(bundle.peers.stop)
                 self.assertIn("organ_code_hands", bundle.brain._organs)
                 self.assertIn("organ_search_eyes", bundle.brain._organs)
                 self.assertEqual(bundle.brain._plan_organ.cerebellum.organ_ids, {"organ_code_hands", "organ_search_eyes"})
@@ -62,3 +64,42 @@ class BuiltinCodeRuntimeTest(unittest.IsolatedAsyncioTestCase):
                 self.assertTrue(approved.merge_approved)
                 self.assertEqual(receipts, ["reject", "approve"])
                 self.assertEqual(project.read_text(), "value = 4\n")
+
+    async def test_verified_file_survives_approved_checkout_cleanup_only(self):
+        from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
+        from human_agent.core.supervisor import SupervisorBrain
+        from human_agent.adapters.subagent_runtime.langgraph_runner import LangGraphSubAgentRuntime
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict("os.environ", {
+            "HUMAN_AGENT_DESKTOP": "1", "HUMAN_AGENT_WORKTREE_BACKEND": "auto",
+        }):
+            root = Path(directory)
+            (root / "readme.md").write_text("初始基线")
+            async def write(runtime, **fields):
+                receipts = {}
+                tools = build_workspace_tools(Path(fields["workspace_override"]), write_receipts=receipts)
+                writer = next(t for t in tools if t.name == "write_workspace_file")
+                writer.invoke({"rel_path": "memo.md", "content": "蓝杉简讯"})
+                return SubAgentRunOutput(True, "已写入", artifact_paths=["memo.md"], file_readback=receipts["memo.md"])
+
+            with patch.object(SupervisorBrain, "authorize_tool_action", side_effect=[False, True]), patch.object(
+                LangGraphSubAgentRuntime, "run_task", write,
+            ):
+                bundle = assemble_system(root, enable_dashboard=False)
+                self.addCleanup(bundle.telemetry.close)
+                self.addCleanup(bundle.store.close)
+                if bundle.peers is not None:
+                    self.addAsyncCleanup(bundle.peers.stop)
+                organ = bundle.brain._organs["organ_code_hands"]
+                for allowed in (False, True):
+                    result = await organ.execute(OrganTicket(
+                        f"write{int(allowed)}", organ.organ_id, "生成 memo.md", expected_result="file",
+                    ))
+                    self.assertEqual(result.success, allowed, result.one_line_summary)
+                    self.assertEqual((root / "memo.md").exists(), allowed)
+                    self.assertFalse(Path(result.worktree.worktree_path).exists())
+                    if allowed:
+                        self.assertIn("memo.md", result.artifact_paths)
+                        self.assertEqual(result.file_readback().lines[0], "蓝杉简讯")
+                        (root / "memo.md").write_text("被替换")
+                        self.assertIsNone(result.file_readback())

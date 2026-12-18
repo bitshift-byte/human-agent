@@ -56,6 +56,7 @@ class LimbStepSpec:
     on_failure_retry_step: str | None = None
     max_retries: int = 1
     read_only: bool = False
+    source_needed: str | None = None
 
 
 @dataclass(slots=True)
@@ -63,6 +64,7 @@ class HabitContextItem:
     title: str
     summary: str
     doc_path: str | None = None
+    habit_id: str = ""
 
 
 @dataclass(slots=True)
@@ -82,6 +84,7 @@ class TaskContextPack:
                 title=str(item.get("title", "")),
                 summary=str(item.get("summary", "")),
                 doc_path=str(item["doc_path"]) if item.get("doc_path") else None,
+                habit_id=str(item.get("habit_id") or ""),
             )
             for item in raw.get("applied_habits", ())
             if isinstance(item, dict) and item.get("summary")
@@ -142,6 +145,10 @@ class LimbPlan:
     topic_id: str = ""
     verify_command: str | None = None
     context_pack: TaskContextPack | None = None
+
+    @property
+    def document_plan(self) -> bool:
+        return any(step.expected_result == "file" for step in self.steps)
 
 
 @dataclass(slots=True)
@@ -249,6 +256,7 @@ class PlanBoardSnapshot:
                     "on_failure_retry_step": s.on_failure_retry_step,
                     "max_retries": s.max_retries,
                     "read_only": s.read_only,
+                    "source_needed": s.source_needed,
                 }
                 for s in self.step_specs
             ],
@@ -278,23 +286,47 @@ class PlanBoardSnapshot:
         }
 
 
-def validate_limb_steps(steps: list[LimbStepSpec], organ_ids: Collection[str]) -> dict[str, set[str]]:
+def validate_limb_steps(
+    steps: list[LimbStepSpec], organ_ids: Collection[str], *,
+    verify_command: str | None = None, protected_project: bool = False,
+) -> dict[str, set[str]]:
     if not 1 <= len(steps) <= 12:
         raise ValueError("编排需要 1 至 12 个步骤。")
     by_id = {step.step_id: step for step in steps}
     if len(by_id) != len(steps):
         raise ValueError("编排步骤名必须唯一。")
+    documents = any(s.expected_result == "file" for s in steps)
+    if documents and verify_command:
+        raise ValueError("文档交付请用 inspect 复核，不运行编排级验收命令。")
+    outputs: set[str] = set()
     for step in steps:
         if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,39}", step.step_id) or step.organ_id not in organ_ids:
             raise ValueError("步骤名无效或专员不可用。")
         if not step.instruction.strip() or len(step.instruction) > 4000:
             raise ValueError("每一步需要长度合理的工单。")
-        if step.expected_result not in {"inspect", "code_change", "verify"}:
+        if step.expected_result not in {"inspect", "file", "code_change", "verify"}:
             raise ValueError("步骤验收类型无效。")
-        if step.read_only and step.expected_result == "code_change":
+        if step.read_only and step.expected_result in {"code_change", "file"}:
             raise ValueError("写步骤不能声明只读。")
         if step.expected_result == "verify" and not (step.verify_command or "").strip():
-            raise ValueError("验收步骤需要填写实际命令。")
+            raise ValueError("verify 需要实际命令。阅读材料或独立复核请用 inspect，不填命令和回打步骤。")
+        if protected_project and step.expected_result == "code_change":
+            raise ValueError("运行中的应用禁止改源码。报告或表格请用 file，代码修改需要独立项目。")
+        if documents and (step.expected_result not in {"inspect", "file"} or step.verify_command
+                          or step.organ_id not in {"organ_search_eyes", "organ_code_hands"}):
+            raise ValueError("文档编排仅支持内置检索或代码专员的 inspect 和 file 步骤，不能混入代码或命令。")
+        if step.expected_result == "file":
+            if not step.scope_paths:
+                raise ValueError("file 的 scope_paths 需要列出 data/artifacts/ 下的完整输出文件名。")
+            for path in step.scope_paths:
+                target = PurePosixPath(path)
+                if (not path.startswith("data/artifacts/") or target.as_posix() != path
+                        or any(part.startswith(".") for part in target.parts)
+                        or target.suffix.lower() not in {".md", ".csv", ".txt", ".json", ".tsv"}):
+                    raise ValueError("文档只可交付 data/artifacts/ 下的 .md、.csv、.txt、.json 或 .tsv 文件。")
+                if path.casefold() in outputs:
+                    raise ValueError("每份文档只安排一个写步骤，复核请用 inspect。")
+                outputs.add(path.casefold())
         if not set(step.depends_on) <= by_id.keys():
             raise ValueError("步骤引用了不存在的依赖。")
         if any(not p or "\\" in p or PurePosixPath(p).is_absolute() or ".." in PurePosixPath(p).parts

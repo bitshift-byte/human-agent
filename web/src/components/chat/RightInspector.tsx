@@ -25,6 +25,7 @@ export function RightInspector({
   onMemoryNavigate?: () => void;
 }) {
   const tab = useNeuralStore((s) => s.rightPanelTab);
+  const memoryKey = useNeuralStore((s) => `${s.activeSessionId}:${s.memoryRevision}`);
   const setTab = useNeuralStore((s) => s.setRightPanelTab);
   const hasRunningBoard = useNeuralStore((s) =>
     s.collabPlans.some((p) => p.status === "running" || p.status === "waiting_approval")
@@ -123,7 +124,7 @@ export function RightInspector({
         hidden={tab !== "memory"}
         className={cn("min-h-0 min-w-0 flex-1", tab === "memory" && "flex flex-col")}
       >
-        {tab === "memory" && <NeuralInspector onClose={onMemoryNavigate} />}
+        {tab === "memory" && <NeuralInspector key={memoryKey} onClose={onMemoryNavigate} />}
       </div>
     </aside>
   );

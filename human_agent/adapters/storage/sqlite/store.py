@@ -5,12 +5,14 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
-from collections.abc import Collection
+from collections.abc import Callable, Collection
 from dataclasses import replace
 from pathlib import Path
 
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider, semantic_cluster_ids
 from human_agent.contracts import (
+    HabitExperience,
+    HabitFeedback,
     Neuron,
     NeuronType,
     PeerObservation,
@@ -22,8 +24,10 @@ from human_agent.contracts import (
 )
 from human_agent.ports import EmbeddingProvider
 
+from . import experience
 from .conversations import SQLiteConversationStore
 from .dynamic_organs import SQLiteDynamicOrganStore
+from .memory_store import SQLiteMemoryStore
 from .organ_records import SQLiteOrganRecordStore
 from .proactive import SQLiteProactiveStore
 from .proprioception import SQLiteProprioceptionStore
@@ -47,6 +51,7 @@ class SQLiteGraphStore:
             Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
         self._embedder: EmbeddingProvider = embedder or HybridEmbeddingProvider()
         self._lock = threading.RLock()
+        self._memory: SQLiteMemoryStore | None = None
         self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
         self._conn.row_factory = sqlite3.Row
         try:
@@ -61,7 +66,10 @@ class SQLiteGraphStore:
 
     def _ensure_migrations(self) -> None:
         SQLiteDynamicOrganStore.ensure_schema(self._conn)
+        experience.ensure_schema(self._conn)
         columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(neurons)")}
+        if "habit_origin" not in columns:
+            self._conn.execute("ALTER TABLE neurons ADD COLUMN habit_origin TEXT NOT NULL DEFAULT 'unknown'")
         synapse_columns = {row["name"] for row in self._conn.execute("PRAGMA table_info(synapses)")}
         if "last_decay_night" not in synapse_columns:
             self._conn.execute("ALTER TABLE synapses ADD COLUMN last_decay_night TEXT")
@@ -127,11 +135,26 @@ class SQLiteGraphStore:
         if index_version < self._DENDRITE_INDEX_VERSION:
             self._conn.execute(f"PRAGMA user_version = {self._DENDRITE_INDEX_VERSION}")
 
-    def open_conversations(self) -> SQLiteConversationStore:
-        return SQLiteConversationStore(self._conn, self._lock)
+    def evaluation_receipts(self, workspace: Path, roots: list[str], session_id: str) -> dict:
+        from .evaluation import evaluation_receipts
 
-    def open_proactive(self) -> SQLiteProactiveStore:
-        return SQLiteProactiveStore(self._conn, self._lock)
+        return evaluation_receipts(self._conn, self._lock, workspace, roots, session_id)
+
+    def open_conversations(self) -> SQLiteConversationStore:
+        return SQLiteConversationStore(self._conn, self._lock, memory=self.open_memory())
+
+    @property
+    def memory_db_path(self) -> str | Path:
+        return ":memory:" if self._db_path == ":memory:" else Path(self._db_path).with_name("memory.db")
+
+    def open_memory(self) -> SQLiteMemoryStore:
+        with self._lock:
+            if self._memory is None:
+                self._memory = SQLiteMemoryStore(self.memory_db_path)
+            return self._memory
+
+    def open_proactive(self, *, project_key: str | None = None) -> SQLiteProactiveStore:
+        return SQLiteProactiveStore(self._conn, self._lock, project_key)
 
     def open_proprioception(self, workspace: Path) -> SQLiteProprioceptionStore:
         return SQLiteProprioceptionStore(self._conn, self._lock, workspace)
@@ -148,7 +171,11 @@ class SQLiteGraphStore:
 
     def close(self) -> None:
         with self._lock:
-            self._conn.close()
+            try:
+                if self._memory is not None:
+                    self._memory.close()
+            finally:
+                self._conn.close()
 
     @staticmethod
     def _neuron_embed_text(neuron: Neuron) -> str:
@@ -209,8 +236,8 @@ class SQLiteGraphStore:
             """
             INSERT INTO neurons (
                 neuron_id, neuron_type, title, trigger_cues_json, core_summary, doc_path,
-                topic_key, activation_count, last_activated_at, embedding_blob, retired_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                topic_key, activation_count, last_activated_at, embedding_blob, retired_at, habit_origin
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(neuron_id) DO UPDATE SET
                 neuron_type = excluded.neuron_type,
                 title = excluded.title,
@@ -221,14 +248,16 @@ class SQLiteGraphStore:
                 activation_count = excluded.activation_count,
                 last_activated_at = excluded.last_activated_at,
                 embedding_blob = excluded.embedding_blob,
-                retired_at = excluded.retired_at
+                retired_at = excluded.retired_at,
+                habit_origin = CASE WHEN neurons.habit_origin = 'explicit' OR excluded.habit_origin = 'unknown'
+                                    THEN neurons.habit_origin ELSE excluded.habit_origin END
             WHERE neurons.retired_at IS NULL
             """,
             (
                 neuron.neuron_id, neuron.neuron_type.value, neuron.title,
                 json.dumps(neuron.trigger_cues, ensure_ascii=False),
                 neuron.core_summary, neuron.doc_path, neuron.topic_key, neuron.activation_count,
-                neuron.last_activated_at, emb_blob, neuron.retired_at,
+                neuron.last_activated_at, emb_blob, neuron.retired_at, neuron.habit_origin,
             ),
         )
         if result.rowcount:
@@ -470,6 +499,58 @@ class SQLiteGraphStore:
             ).fetchall()
         return [self._row_to_synapse(row) for row in rows]
 
+    def settle_habit_feedback(
+        self, feedback: HabitFeedback, summary: str, edge_ids: Collection[str], apply: Callable[[Synapse, HabitFeedback], None],
+    ) -> list[Synapse]:
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            habit = self.get_neuron(feedback.habit_id)
+            if (not habit or habit.neuron_type != NeuronType.HABIT or habit.retired_at is not None
+                    or habit.core_summary != summary):
+                return []
+            links = [s for s in self.get_synapses(edge_ids) if s.is_live and habit.neuron_id in (s.from_id, s.to_id)]
+            if not links or not feedback.project_key.strip() or not feedback.root_task_id.strip():
+                return []
+            if habit.habit_origin == "inferred":
+                prior = experience.summaries(self._conn, feedback.project_key, [habit.neuron_id], None)
+                if prior and prior[0].status == "disabled":
+                    return []
+            if not experience.insert_feedback(self._conn, feedback, summary):
+                return []
+            # Only explicit/legacy compliance updates the existing graph links.
+            # Inferred preferences are scored in the project's own evidence view.
+            if habit.habit_origin == "inferred" or feedback.verdict not in {"met", "violated"}:
+                return []
+            if feedback.verdict == "violated":
+                links = [link for link in links if link.success_streak]
+            for link in links:
+                apply(link, feedback)
+                if not self._write_synapse(link):
+                    raise RuntimeError("Unable to update a live habit edge")
+            return links
+
+    def get_habit_experience(
+        self, project_key: str, *, habit_ids: Collection[str] | None = None, root_task_id: str | None = None,
+    ) -> list[HabitExperience]:
+        with self._lock:
+            return experience.summaries(self._conn, project_key, habit_ids, root_task_id)
+
+    def record_habit_review(
+        self, project_key: str, root_task_id: str, habit_id: str, outcome: str, reviewed_at: str,
+    ) -> bool:
+        if not project_key.strip() or outcome not in ("accepted", "corrected"):
+            return False
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            current = experience.summaries(self._conn, project_key, [habit_id], root_task_id)
+            if not current or not current[0].reviewable:
+                return False
+            return experience.insert_review(self._conn, project_key, root_task_id, habit_id, outcome, reviewed_at)
+
+    def experienced_habit_ids(self) -> set[str]:
+        with self._lock:
+            return experience.experienced_ids(self._conn)
+
     def get_adjacent_synapses(
         self, neuron_ids: Collection[str], *, limit_per_direction: int,
     ) -> list[Synapse]:
@@ -564,6 +645,7 @@ class SQLiteGraphStore:
                     return current, [], []
                 updated = replace(
                     current, title=neuron.title, trigger_cues=neuron.trigger_cues, doc_path=neuron.doc_path or current.doc_path,
+                    habit_origin="explicit" if neuron.habit_origin == "explicit" else current.habit_origin,
                 )
                 if updated != current:
                     self._write_neuron(updated, doc_text, emb_blob)
@@ -630,6 +712,7 @@ class SQLiteGraphStore:
                     (neuron.neuron_id, neuron.topic_key, neuron.core_summary),
                 ).fetchone()
                 if known is not None:
+                    self._merge_inferred_cues(neuron)
                     continue
                 self._write_neuron(neuron, doc_text, emb_blob)
                 for synapse in synapses:
@@ -645,6 +728,27 @@ class SQLiteGraphStore:
                     (batch_key, json.dumps(sorted(inserted))),
                 )
         return inserted
+
+    def _merge_inferred_cues(self, suggestion: Neuron) -> None:
+        """Only extend an identical, live inference. Never revive forgotten or taught rules."""
+        if suggestion.habit_origin != "inferred":
+            return
+        rows = self._conn.execute("""
+            SELECT * FROM neurons
+            WHERE neuron_type = 'habit' AND (core_summary = ? OR topic_key = ?)
+            LIMIT 2
+        """, (suggestion.core_summary, suggestion.topic_key)).fetchall()
+        if len(rows) != 1:
+            return
+        current = self._row_to_neuron(rows[0])
+        if (current.retired_at or current.habit_origin != "inferred" or current.doc_path != suggestion.doc_path
+                or current.core_summary != suggestion.core_summary):
+            return
+        cues = list(dict.fromkeys([*current.trigger_cues, *suggestion.trigger_cues]))
+        if cues != current.trigger_cues:
+            updated = replace(current, trigger_cues=cues)
+            text = self._neuron_embed_text(updated)
+            self._write_neuron(updated, text, self._embedder.embed_one(text))
 
     @staticmethod
     def _validate_habit(neuron: Neuron) -> None:
@@ -722,6 +826,7 @@ class SQLiteGraphStore:
             activation_count=int(row["activation_count"]),
             last_activated_at=row["last_activated_at"],
             retired_at=row["retired_at"],
+            habit_origin=row["habit_origin"],
         )
 
     @staticmethod

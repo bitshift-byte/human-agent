@@ -1,3 +1,4 @@
+import { GrowthWorkspace } from "./GrowthWorkspace";
 import { useEffect, useRef, useState, type FormEvent } from "react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Bell, ChevronRight, Plus, Radar, X } from "lucide-react";
@@ -30,6 +31,16 @@ const stages: Record<string, string> = {
   proposed_l3: "紧急提醒",
   notice_suppressed: "提醒已收起",
 };
+
+function sourceLabel(kind: string, source: string) {
+  if (kind !== "reflection") return source;
+  const categories: Record<string, string> = {
+    open_goal: "未完成的目标", decision_conflict: "决策冲突",
+    recurring_problem: "反复出现的问题", skill_opportunity: "可复用的流程",
+  };
+  const category = source.split(":")[0];
+  return Object.hasOwn(categories, category) ? categories[category] : source;
+}
 
 const dropReasons: Record<string, string> = {
   muted: "信号源已屏蔽",
@@ -65,6 +76,7 @@ interface Notice {
 }
 
 interface Observation {
+  source_kind: string;
   observation_id: string;
   title: string;
   summary: string;
@@ -298,8 +310,9 @@ export function ProactiveWorkspace({ sessionId, focusApprovalId, onApprovalFocus
               <ChevronRight className="h-3 w-3" aria-hidden />
             </Button>
           </Dialog.Trigger>
-          {snapshot && <span className="text-xs text-[var(--fg-muted)]">{modes[snapshot.mode][0]}</span>}
-          {cards.length > 0 && <Bell className="ml-auto h-3.5 w-3.5 text-[var(--fg-muted)]" aria-hidden />}
+          {snapshot && <span className="hidden text-xs text-[var(--fg-muted)] sm:block">{modes[snapshot.mode][0]}</span>}
+          {sessionId && <GrowthWorkspace key={sessionId} sessionId={sessionId} />}
+          {cards.length > 0 && <Bell className="shrink-0 h-3.5 w-3.5 text-[var(--fg-muted)]" aria-hidden />}
         </div>
       </div>
       {error && !open && <p role="alert" className="mx-auto px-5 py-2 text-xs text-[var(--status-danger)]">{error}</p>}
@@ -355,9 +368,9 @@ export function ProactiveWorkspace({ sessionId, focusApprovalId, onApprovalFocus
                         <summary className="cursor-pointer font-medium text-[var(--fg-primary)]">信号偏好</summary>
                         {snapshot.thresholds.map((rule) => (
                           <div key={`${rule.source_kind}/${rule.source_id}`} className="mt-2 flex flex-wrap items-center justify-between gap-2 text-[var(--fg-secondary)]">
-                            <span className="break-all">{rule.source_id} · 门槛 {rule.threshold.toFixed(2)} · 冷却 {Math.round(rule.cooldown_sec / 60)} 分钟</span>
+                            <span className="break-all">{sourceLabel(rule.source_kind, rule.source_id)} · 门槛 {rule.threshold.toFixed(2)} · 冷却 {Math.round(rule.cooldown_sec / 60)} 分钟</span>
                             {rule.muted && <Button size="xs" variant="secondary" disabled={busy}
-                              onClick={() => void mutate("/api/proactive/unmute", { source_kind: rule.source_kind, source_id: rule.source_id })}>解除屏蔽</Button>}
+                              onClick={() => void mutate(`/api/proactive/unmute${sessionQuery}`, { source_kind: rule.source_kind, source_id: rule.source_id })}>解除屏蔽</Button>}
                           </div>
                         ))}
                       </details>
@@ -366,7 +379,7 @@ export function ProactiveWorkspace({ sessionId, focusApprovalId, onApprovalFocus
                       <details key={item.observation_id} className="rounded-lg border border-[var(--border-subtle)] px-3 py-2.5">
                         <summary className="cursor-pointer break-words text-sm font-medium text-[var(--fg-primary)]">{item.title} <span className="ml-1 text-xs font-normal text-[var(--fg-muted)]">{stages[item.stage] ?? item.stage}</span></summary>
                         <div className="mt-2 space-y-2 break-words text-xs leading-relaxed text-[var(--fg-secondary)]">
-                          <p>{formatTime(item.created_at)} · {item.source_id}</p>
+                          <p>{formatTime(item.created_at)} · {sourceLabel(item.source_kind, item.source_id)}</p>
                           <p>{item.summary}</p>
                           {item.drop_reason && <p>{dropReasons[item.drop_reason] ?? item.drop_reason} · 得分 {item.salience_score.toFixed(2)} / 门槛 {item.threshold.toFixed(2)}</p>}
                           {item.rationale && <p>{item.rationale}</p>}

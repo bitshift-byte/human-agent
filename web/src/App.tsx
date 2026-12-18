@@ -22,6 +22,7 @@ const SettingsPage = lazy(() =>
 
 function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => void }) {
   const connectSSE = useNeuralStore((s) => s.connectSSE);
+  const offlineModel = useNeuralStore((s) => s.llmProvider.startsWith("local-heuristic"));
   const activePage = useNeuralStore((s) => s.activePage);
   const leftSidebarOpen = useNeuralStore((s) => s.leftSidebarOpen);
   const errorBanner = useNeuralStore((s) => s.errorBanner);
@@ -136,7 +137,11 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
           )}
 
           {activePage === "chat" ? (
-            <ChatWorkspace approvalTarget={approvalTarget} onApprovalFocused={() => setApprovalTarget(null)} />
+            <ChatWorkspace
+              approvalTarget={approvalTarget}
+              onApprovalFocused={() => setApprovalTarget(null)}
+              onConnectModel={offlineModel ? onOpenRuntimeSettings : undefined}
+            />
           ) : (
             <Suspense
               fallback={

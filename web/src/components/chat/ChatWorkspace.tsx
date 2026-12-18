@@ -49,7 +49,12 @@ function getInspectorToggle() {
 export function ChatWorkspace({
   approvalTarget,
   onApprovalFocused,
-}: { approvalTarget?: DesktopApprovalLink | null; onApprovalFocused?: () => void }) {
+  onConnectModel,
+}: {
+  approvalTarget?: DesktopApprovalLink | null;
+  onApprovalFocused?: () => void;
+  onConnectModel?: () => void;
+}) {
   const turns = useNeuralStore((s) => s.turns);
   const sessionReady = useNeuralStore((s) => s.sessionReady);
   const activeSession = useNeuralStore((s) => s.activeSession);
@@ -218,18 +223,25 @@ export function ChatWorkspace({
                       <BrandLogo state="idle" size={40} label="Human Agent" />
                       <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1 text-xs font-medium text-[var(--fg-secondary)]">
                         <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                        <span>随时对话 · 专员后台并行处理</span>
+                        <span>{onConnectModel ? "本地离线模式" : "随时对话 · 专员后台并行处理"}</span>
                       </div>
                       <h2 className="font-serif text-[28px] sm:text-[32px] font-medium tracking-[-0.02em] leading-tight text-[var(--fg-primary)]">
-                        今天想处理什么任务？
+                        {onConnectModel ? "欢迎使用 Human Agent" : "今天想处理什么任务？"}
                       </h2>
                       <p className="text-[14px] leading-relaxed text-[var(--fg-secondary)]">
-                        直接交代需求或让我记住你的习惯。查资料、改代码、跑测试会交给后台专员处理，期间你可以随时插话聊别的。
+                        {onConnectModel
+                          ? "你可以先查看历史对话，或告诉我需要记住的工作习惯。连接模型后，就能自由提问或把任务交给专员。"
+                          : "直接交代需求或让我记住你的习惯。查资料、改代码、跑测试会交给后台专员处理，期间你可以随时插话聊别的。"}
                       </p>
                     </div>
 
                     <div className="grid grid-cols-1 gap-2.5">
-                      {STARTER_PROMPTS.map((item) => (
+                      {onConnectModel ? (
+                        <Button variant="primary" size="md" className="justify-self-start" onClick={onConnectModel}>
+                          连接模型
+                          <ArrowRight aria-hidden className="size-4" />
+                        </Button>
+                      ) : STARTER_PROMPTS.map((item) => (
                         <button
                           key={item.title}
                           type="button"

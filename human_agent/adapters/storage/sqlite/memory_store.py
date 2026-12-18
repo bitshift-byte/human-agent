@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sqlite3
 from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
@@ -20,6 +21,11 @@ from human_agent.contracts import (
 )
 
 _MEMORY_SCHEMA = """
+CREATE TABLE IF NOT EXISTS memory_legacy_exclusions (
+    session_id TEXT PRIMARY KEY,
+    edge_ids_json TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS memory_topics (
     topic_id TEXT PRIMARY KEY,
     project_key TEXT NOT NULL DEFAULT 'default',
@@ -86,8 +92,21 @@ CREATE TABLE IF NOT EXISTS memory_edges (
     valid_until TEXT,
     superseded_by TEXT,
     recorded_at TEXT NOT NULL,
+    project_key TEXT,
     namespace TEXT NOT NULL DEFAULT 'global'
 );
+"""
+
+_WEB_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_MEMORY_KEYS = {"episodes": "episode_id", "topics": "topic_id", "edges": "edge_id", "nodes": "node_id"}
+_SESSION_EDGES = """
+    namespace = 'global' AND (
+        source_episode_id IN (
+            SELECT episode_id FROM memory_episodes WHERE namespace = 'global' AND session_id = ?
+        ) OR (relation IN ('workspace_rules', 'workspace_digest') AND src_id IN (
+            SELECT 'workspace:' || project_key FROM memory_episodes WHERE namespace = 'global' AND session_id = ?
+        ))
+    )
 """
 
 _NAMESPACE_INDEXES = (
@@ -95,11 +114,41 @@ _NAMESPACE_INDEXES = (
     "CREATE INDEX IF NOT EXISTS idx_mem_episodes_scope_time ON memory_episodes(namespace, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_mem_episodes_scope_project ON memory_episodes(namespace, project_key, created_at)",
     "CREATE INDEX IF NOT EXISTS idx_mem_episodes_scope_topic ON memory_episodes(namespace, topic_id, sequence)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_episodes_session ON memory_episodes(namespace, session_id)",
     "CREATE INDEX IF NOT EXISTS idx_mem_nodes_scope_time ON memory_nodes(namespace, updated_at)",
     "CREATE INDEX IF NOT EXISTS idx_mem_edges_scope_time ON memory_edges(namespace, recorded_at)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_edges_source ON memory_edges(namespace, src_id)",
+    "CREATE INDEX IF NOT EXISTS idx_mem_edges_target ON memory_edges(namespace, dst_id)",
     """CREATE INDEX IF NOT EXISTS idx_mem_edges_scope_active ON memory_edges(namespace, src_id, relation)
        WHERE valid_until IS NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_mem_edges_history ON memory_edges(namespace, relation, recorded_at DESC)
+       WHERE valid_until IS NOT NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_mem_edges_active_rank ON memory_edges(namespace, weight DESC, recorded_at DESC)
+       WHERE valid_until IS NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_mem_edges_outgoing ON memory_edges(namespace, src_id, weight DESC, recorded_at DESC)
+       WHERE valid_until IS NULL""",
+    """CREATE INDEX IF NOT EXISTS idx_mem_edges_incoming ON memory_edges(namespace, dst_id, weight DESC, recorded_at DESC)
+       WHERE valid_until IS NULL""",
 )
+
+# Edges store logical IDs, whereas the joined tables use namespace-prefixed keys.
+# A sourced fact belongs to the originating episode's project. Shared entities
+# can be mentioned in several projects, so their node is not proof of access.
+_EDGE_PROJECT = """
+    CASE WHEN e.source_episode_id IS NOT NULL THEN EXISTS (
+        SELECT 1 FROM visible_episodes AS ep
+        WHERE ep.episode_id = ? || e.source_episode_id AND ep.namespace = e.namespace AND ep.project_key = ?
+    ) WHEN e.project_key IS NOT NULL THEN e.project_key = ?
+    ELSE EXISTS (
+        SELECT 1 FROM visible_nodes AS node
+        WHERE node.node_id = ? || e.src_id AND node.namespace = e.namespace AND node.project_key IN (?, 'global')
+    ) END
+"""
+
+
+def _project_params(namespace: str, project: str) -> tuple[str, ...]:
+    prefix = _stored_id(namespace, "")
+    return prefix, project, project, prefix, project
 
 
 def _stored_id(namespace: str, identifier: str) -> str:
@@ -200,13 +249,89 @@ class SQLiteMemoryStore:
                 columns = self._conn.execute(f"PRAGMA table_info({table})").fetchall()
                 if not any(column["name"] == "namespace" for column in columns):
                     self._conn.execute(f"ALTER TABLE {table} ADD COLUMN namespace TEXT NOT NULL DEFAULT 'global'")
+                if table == "memory_edges" and not any(column["name"] == "project_key" for column in columns):
+                    self._conn.execute("ALTER TABLE memory_edges ADD COLUMN project_key TEXT")
             for statement in _NAMESPACE_INDEXES:
                 self._conn.execute(statement)
+            # Connection-local filters keep unlinked legacy chats out of all read paths, including FTS.
+            self._conn.execute("""CREATE TEMP TABLE hidden_memory(
+                kind TEXT, id TEXT, PRIMARY KEY (kind, id)
+            ) WITHOUT ROWID""")
+            for kind, key in _MEMORY_KEYS.items():
+                self._conn.execute(f"""CREATE TEMP VIEW visible_{kind} AS SELECT * FROM memory_{kind}
+                    WHERE {key} NOT IN (SELECT id FROM hidden_memory WHERE kind = '{kind}')""")
+        self._unlinked: set[str] | None = None
+
+    def hide_unlinked_web_chats(self, sessions: set[str]) -> set[str]:
+        """Filter pre-fix Web UUID pairs only. A missing history DB is not permission to erase data."""
+        with self._lock, self._conn:
+            if self._unlinked is not None:
+                return self._unlinked
+            rows = self._conn.execute("""
+                SELECT session_id, substr(episode_id, 4, 36) AS request_id FROM memory_episodes
+                WHERE namespace = 'global' AND length(session_id) = 36 AND length(episode_id) = 77
+                  AND substr(episode_id, 1, 3) = 'ep_' AND substr(episode_id, 40) = '__' || session_id
+                  AND instr(topic_id, session_id || '::') = 1
+            """)
+            missing = {sid for sid, rid in rows
+                       if sid not in sessions and _WEB_UUID.fullmatch(sid) and _WEB_UUID.fullmatch(rid)}
+            for sid in missing:
+                self._conn.execute("""INSERT OR IGNORE INTO hidden_memory SELECT 'topics', topic_id FROM memory_topics
+                    WHERE namespace = 'global' AND instr(topic_id, ? || '::') = 1""", (sid,))
+                self._conn.execute("""INSERT OR IGNORE INTO hidden_memory SELECT 'episodes', episode_id FROM memory_episodes
+                    WHERE namespace = 'global' AND session_id = ?""", (sid,))
+                # Snapshot affected IDs once. Later sleep cycles rebuild the same project's summaries
+                # from visible evidence, and those new edges must survive the next restart.
+                self._conn.execute(f"""INSERT OR IGNORE INTO memory_legacy_exclusions
+                    SELECT ?, json_group_array(edge_id) FROM memory_edges WHERE {_SESSION_EDGES}""", (sid, sid, sid))
+                self._conn.execute("""INSERT OR IGNORE INTO hidden_memory SELECT 'edges', value
+                    FROM memory_legacy_exclusions, json_each(edge_ids_json) WHERE session_id = ?""", (sid,))
+            if missing:
+                self._conn.execute("""INSERT OR IGNORE INTO hidden_memory
+                    SELECT 'nodes', node FROM (
+                        SELECT 'ep:' || id AS node FROM hidden_memory WHERE kind = 'episodes'
+                        UNION SELECT src_id FROM memory_edges WHERE edge_id IN (SELECT id FROM hidden_memory WHERE kind = 'edges')
+                        UNION SELECT dst_id FROM memory_edges WHERE edge_id IN (SELECT id FROM hidden_memory WHERE kind = 'edges')
+                    ) WHERE NOT EXISTS (SELECT 1 FROM visible_edges WHERE namespace = 'global' AND src_id = node)
+                        AND NOT EXISTS (SELECT 1 FROM visible_edges WHERE namespace = 'global' AND dst_id = node)""")
+            self._unlinked = missing
+            return missing
+
+    def forget_session(self, session_id: str) -> None:
+        """Remove global chat evidence and derived caches. Specialist namespaces are independent."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            self._conn.execute("DELETE FROM memory_legacy_exclusions WHERE session_id = ?", (session_id,))
+            self._conn.execute(
+                """DELETE FROM memory_topics WHERE namespace = 'global'
+                   AND instr(topic_id, ? || '::') = 1""", (session_id,),
+            )
+            removed = self._conn.execute(
+                f"DELETE FROM memory_edges WHERE {_SESSION_EDGES} RETURNING src_id, dst_id", (session_id, session_id),
+            ).fetchall()
+            nodes = {node for row in removed for node in (row["src_id"], row["dst_id"])}
+            self._conn.execute(
+                """DELETE FROM memory_episodes_fts WHERE episode_id IN (
+                     SELECT episode_id FROM memory_episodes WHERE namespace = 'global' AND session_id = ?
+                   )""", (session_id,),
+            )
+            episodes = self._conn.execute(
+                """DELETE FROM memory_episodes WHERE namespace = 'global' AND session_id = ?
+                   RETURNING episode_id""", (session_id,),
+            )
+            nodes.update(f"ep:{row['episode_id']}" for row in episodes)
+            # Keep shared entities and historical evidence from other sessions.
+            self._conn.executemany(
+                """DELETE FROM memory_nodes WHERE namespace = 'global' AND node_id = ?
+                   AND NOT EXISTS (SELECT 1 FROM memory_edges WHERE namespace = 'global' AND src_id = memory_nodes.node_id)
+                   AND NOT EXISTS (SELECT 1 FROM memory_edges WHERE namespace = 'global' AND dst_id = memory_nodes.node_id)""",
+                ((node,) for node in nodes),
+            )
 
     def get_topic_state(self, topic_id: str, *, namespace: str = "global") -> WorkingStateCard | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT working_state_json, last_compacted_seq FROM memory_topics WHERE topic_id = ? AND namespace = ?",
+                "SELECT working_state_json, last_compacted_seq FROM visible_topics WHERE topic_id = ? AND namespace = ?",
                 (_stored_id(namespace, topic_id), namespace),
             ).fetchone()
         if row is None:
@@ -230,7 +355,7 @@ class SQLiteMemoryStore:
                      working_state_json = excluded.working_state_json,
                      last_compacted_seq = excluded.last_compacted_seq,
                      updated_at = excluded.updated_at
-                   WHERE memory_topics.namespace = excluded.namespace""",
+                   WHERE memory_topics.namespace = excluded.namespace AND memory_topics.project_key = excluded.project_key""",
                 (
                     _stored_id(namespace, state.topic_id), state.project_key, state.title or state.topic_id,
                     payload, state.last_compacted_seq, now, namespace,
@@ -249,7 +374,7 @@ class SQLiteMemoryStore:
             params.append(project_key)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT working_state_json FROM memory_topics WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?",
+                f"SELECT working_state_json FROM visible_topics WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?",
                 (*params, limit),
             ).fetchall()
         return [WorkingStateCard.from_dict(json.loads(r["working_state_json"])) for r in rows]
@@ -282,7 +407,10 @@ class SQLiteMemoryStore:
                        artifact_paths_json = excluded.artifact_paths_json,
                        importance = MAX(memory_episodes.importance, excluded.importance),
                        embedding = COALESCE(excluded.embedding, memory_episodes.embedding)
-                   WHERE memory_episodes.namespace = excluded.namespace""",
+                   WHERE memory_episodes.namespace = excluded.namespace
+                     AND memory_episodes.session_id = excluded.session_id
+                     AND memory_episodes.topic_id = excluded.topic_id
+                     AND memory_episodes.project_key = excluded.project_key""",
                 (
                     stored_id, episode.session_id, episode.topic_id, episode.project_key, episode.sequence,
                     episode.user_text, episode.assistant_text, episode.summary, artifacts_json,
@@ -291,7 +419,7 @@ class SQLiteMemoryStore:
                 ),
             )
             if result.rowcount == 0:
-                raise ValueError("情景记忆标识与其他命名空间冲突。")
+                raise ValueError("情景记忆标识与其他命名空间或会话冲突。")
             self._conn.execute("DELETE FROM memory_episodes_fts WHERE episode_id = ?", (stored_id,))
             self._conn.execute(
                 "INSERT INTO memory_episodes_fts (episode_id, title_tokens, body_tokens, artifact_tokens) VALUES (?, ?, ?, ?)",
@@ -302,10 +430,34 @@ class SQLiteMemoryStore:
         clean_id = episode_id.removeprefix("mem://ep/").strip()
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM memory_episodes WHERE episode_id = ? AND namespace = ?",
+                "SELECT * FROM visible_episodes WHERE episode_id = ? AND namespace = ?",
                 (_stored_id(namespace, clean_id), namespace),
             ).fetchone()
         return _episode_from_row(row) if row else None
+
+    def get_recall_episodes(
+        self, episode_ids: Collection[str], *, project_key: str, namespace: str = "global",
+    ) -> dict[str, MemoryEpisode]:
+        """Resolve candidate pointers against the visible source and its current assignment."""
+        if not episode_ids:
+            return {}
+        prefix = _stored_id(namespace, "")
+        ids = tuple(prefix + eid for eid in dict.fromkeys(episode_ids))
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT e.* FROM visible_episodes AS e
+                    JOIN visible_topics AS t ON t.topic_id = ? || e.topic_id AND t.namespace = e.namespace
+                        AND t.project_key = e.project_key
+                    WHERE e.namespace = ? AND e.project_key = ? AND e.episode_id IN ({placeholders})
+                      AND e.sequence > COALESCE(json_extract(t.working_state_json, '$.goal_after_seq'), 0)
+                      AND NOT EXISTS (
+                          SELECT 1 FROM json_each(t.working_state_json, '$.excluded_episode_ids')
+                          WHERE ? || value = e.episode_id
+                      )""",
+                (prefix, namespace, project_key, *ids, prefix),
+            ).fetchall()
+        return {_logical_id(namespace, row["episode_id"]): _episode_from_row(row) for row in rows}
 
     def list_topic_episodes(
         self, topic_id: str, *, after_seq: int = 0, limit: int = 40, namespace: str = "global",
@@ -313,7 +465,7 @@ class SQLiteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT * FROM (
-                       SELECT * FROM memory_episodes
+                       SELECT * FROM visible_episodes
                        WHERE namespace = ? AND topic_id = ? AND sequence > ?
                        ORDER BY sequence DESC, created_at DESC LIMIT ?
                    ) ORDER BY sequence ASC, created_at ASC""",
@@ -336,7 +488,7 @@ class SQLiteMemoryStore:
             params.append(cutoff)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM memory_episodes WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
+                f"SELECT * FROM visible_episodes WHERE {' AND '.join(clauses)} ORDER BY created_at DESC LIMIT ?",
                 (*params, limit),
             ).fetchall()
         return [_episode_from_row(r) for r in rows]
@@ -352,7 +504,7 @@ class SQLiteMemoryStore:
                 # FTS5 BM25 includes corpus statistics from every namespace.
                 rows = self._conn.execute(
                     """SELECT e.* FROM memory_episodes_fts AS f
-                       JOIN memory_episodes AS e ON e.episode_id = f.episode_id
+                       JOIN visible_episodes AS e ON e.episode_id = f.episode_id
                        WHERE memory_episodes_fts MATCH ? AND e.namespace = ?
                        ORDER BY memory_token_hits(f.title_tokens || ' ' || f.body_tokens || ' ' || f.artifact_tokens, ?, 1)
                                     DESC, e.created_at DESC
@@ -372,13 +524,13 @@ class SQLiteMemoryStore:
                     return {}
                 placeholders = ",".join("?" for _ in episode_ids)
                 rows = self._conn.execute(
-                    f"""SELECT episode_id, embedding FROM memory_episodes
+                    f"""SELECT episode_id, embedding FROM visible_episodes
                         WHERE namespace = ? AND embedding IS NOT NULL AND episode_id IN ({placeholders})""",
                     (namespace, *(_stored_id(namespace, eid) for eid in episode_ids)),
                 ).fetchall()
             else:
                 rows = self._conn.execute(
-                    """SELECT episode_id, embedding FROM memory_episodes WHERE namespace = ? AND embedding IS NOT NULL
+                    """SELECT episode_id, embedding FROM visible_episodes WHERE namespace = ? AND embedding IS NOT NULL
                        ORDER BY created_at DESC LIMIT ?""",
                     (namespace, limit),
                 ).fetchall()
@@ -436,11 +588,13 @@ class SQLiteMemoryStore:
         )
         if result.rowcount == 0:
             raise ValueError("记忆节点标识与其他命名空间冲突。")
+        if self._unlinked and node.namespace == "global":
+            self._conn.execute("DELETE FROM hidden_memory WHERE kind = 'nodes' AND id = ?", (node.node_id,))
 
     def get_node(self, node_id: str, *, namespace: str = "global") -> MemoryNode | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT * FROM memory_nodes WHERE node_id = ? AND namespace = ?",
+                "SELECT * FROM visible_nodes WHERE node_id = ? AND namespace = ?",
                 (_stored_id(namespace, node_id), namespace),
             ).fetchone()
         return _node_from_row(row) if row else None
@@ -455,7 +609,7 @@ class SQLiteMemoryStore:
             params.append(project_key)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM memory_nodes WHERE {' AND '.join(clauses)} ORDER BY pinned DESC, updated_at DESC LIMIT ?",
+                f"SELECT * FROM visible_nodes WHERE {' AND '.join(clauses)} ORDER BY pinned DESC, updated_at DESC LIMIT ?",
                 (*params, limit),
             ).fetchall()
         return [_node_from_row(r) for r in rows]
@@ -463,7 +617,7 @@ class SQLiteMemoryStore:
     def list_node_embeddings(self, limit: int = 500, *, namespace: str = "global") -> dict[str, bytes]:
         with self._lock:
             rows = self._conn.execute(
-                """SELECT node_id, embedding FROM memory_nodes WHERE namespace = ? AND embedding IS NOT NULL
+                """SELECT node_id, embedding FROM visible_nodes WHERE namespace = ? AND embedding IS NOT NULL
                    ORDER BY updated_at DESC LIMIT ?""",
                 (namespace, limit),
             ).fetchall()
@@ -495,12 +649,12 @@ class SQLiteMemoryStore:
         with self._lock, self._conn:
             self._insert_edge(edge)
 
-    def _insert_edge(self, edge: BiTemporalEdge) -> None:
+    def _insert_edge(self, edge: BiTemporalEdge, project_key: str | None = None) -> None:
         result = self._conn.execute(
             """INSERT INTO memory_edges (
                    edge_id, src_id, relation, dst_id, fact_text, source_episode_id,
-                   confidence, weight, valid_from, valid_until, superseded_by, recorded_at, namespace
-               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                   confidence, weight, valid_from, valid_until, superseded_by, recorded_at, namespace, project_key
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                ON CONFLICT (edge_id) DO UPDATE SET
                    fact_text = excluded.fact_text,
                    confidence = excluded.confidence,
@@ -511,36 +665,40 @@ class SQLiteMemoryStore:
             (
                 _stored_id(edge.namespace, edge.edge_id), edge.src_id, edge.relation, edge.dst_id, edge.fact_text,
                 edge.source_episode_id, edge.confidence, edge.weight,
-                edge.valid_from, edge.valid_until, edge.superseded_by, edge.recorded_at, edge.namespace,
+                edge.valid_from, edge.valid_until, edge.superseded_by, edge.recorded_at, edge.namespace, project_key,
             ),
         )
         if result.rowcount == 0:
             raise ValueError("记忆事实标识与其他命名空间冲突。")
 
     def save_fact(
-        self, edge: BiTemporalEdge, nodes: list[tuple[MemoryNode, bytes | None]],
+        self, edge: BiTemporalEdge, nodes: list[tuple[MemoryNode, bytes | None]], *, project_key: str | None = None,
     ) -> BiTemporalEdge:
         """Commit an active fact and any supersession as one write transaction."""
         slot = (edge.namespace, edge.src_id, edge.relation)
+        scope = ""
+        if project_key is not None:
+            scope = f" AND ({_EDGE_PROJECT})"
+            slot += _project_params(edge.namespace, project_key)
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             same = self._conn.execute(
-                """SELECT * FROM memory_edges
-                   WHERE namespace = ? AND src_id = ? AND relation = ? AND dst_id = ? AND valid_until IS NULL
+                f"""SELECT * FROM visible_edges AS e
+                   WHERE namespace = ? AND src_id = ? AND relation = ? {scope} AND dst_id = ? AND valid_until IS NULL
                    ORDER BY weight DESC, recorded_at DESC LIMIT 1""",
                 (*slot, edge.dst_id),
             ).fetchone()
-            if same is not None:
+            if same is not None and (not edge.source_episode_id or same["source_episode_id"] == edge.source_episode_id):
                 return _edge_from_row(same)
             for node, embedding in nodes:
                 if node.namespace != edge.namespace:
                     raise ValueError("事实和节点必须属于同一记忆命名空间。")
                 if self.get_node(node.node_id, namespace=edge.namespace) is None:
                     self._upsert_node(node, embedding)
-            self._insert_edge(edge)
+            self._insert_edge(edge, project_key)
             self._conn.execute(
-                """UPDATE memory_edges SET valid_until = ?, superseded_by = ?
-                   WHERE namespace = ? AND src_id = ? AND relation = ? AND valid_until IS NULL AND edge_id != ?""",
+                f"""UPDATE memory_edges AS e SET valid_until = ?, superseded_by = ?
+                   WHERE namespace = ? AND src_id = ? AND relation = ? {scope} AND valid_until IS NULL AND edge_id != ?""",
                 (
                     edge.valid_from, edge.edge_id, *slot, _stored_id(edge.namespace, edge.edge_id),
                 ),
@@ -573,6 +731,7 @@ class SQLiteMemoryStore:
 
     def list_active_edges(
         self, *, src_id: str | None = None, relation: str | None = None, limit: int = 400, namespace: str = "global",
+        project_key: str | None = None,
     ) -> list[BiTemporalEdge]:
         clauses = ["namespace = ?", "valid_until IS NULL"]
         params: list[Any] = [namespace]
@@ -582,13 +741,56 @@ class SQLiteMemoryStore:
         if relation is not None:
             clauses.append("relation = ?")
             params.append(relation)
+        if project_key is not None:
+            clauses.append(_EDGE_PROJECT)
+            params.extend(_project_params(namespace, project_key))
         params.append(limit)
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM memory_edges WHERE {' AND '.join(clauses)} ORDER BY weight DESC, recorded_at DESC LIMIT ?",
+                f"SELECT * FROM visible_edges AS e WHERE {' AND '.join(clauses)} ORDER BY weight DESC, recorded_at DESC LIMIT ?",
                 params,
             ).fetchall()
         return [_edge_from_row(r) for r in rows]
+
+    def list_adjacent_edges(
+        self, node_ids: Collection[str], *, project_key: str, namespace: str = "global", per_direction: int = 8,
+    ) -> list[BiTemporalEdge]:
+        """Read both ends using ranked partial indexes, never scanning the whole graph for a seed."""
+        edges: dict[str, BiTemporalEdge] = {}
+        scope = _project_params(namespace, project_key)
+        with self._lock:
+            for node_id in dict.fromkeys(node_ids):
+                for column in ("src_id", "dst_id"):
+                    rows = self._conn.execute(
+                        f"""SELECT * FROM visible_edges AS e
+                            WHERE namespace = ? AND {column} = ? AND valid_until IS NULL AND {_EDGE_PROJECT}
+                            ORDER BY weight DESC, recorded_at DESC LIMIT ?""",
+                        (namespace, node_id, *scope, per_direction),
+                    )
+                    for row in rows:
+                        edges[row["edge_id"]] = _edge_from_row(row)
+        return list(edges.values())
+
+    def list_project_facts(
+        self, *, project_key: str, namespace: str, active_ids: Collection[str] = (),
+        historical_relations: Collection[str] = (), limit: int = 100,
+    ) -> list[BiTemporalEdge]:
+        """Filter before limiting so other projects and high-volume mentions cannot evict history."""
+        if historical_relations:
+            condition = "valid_until IS NOT NULL AND relation IN (SELECT value FROM json_each(?))"
+            sought = list(historical_relations)
+        elif active_ids:
+            condition = "valid_until IS NULL AND edge_id IN (SELECT value FROM json_each(?))"
+            sought = [_stored_id(namespace, eid) for eid in active_ids]
+        else:
+            return []
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT * FROM visible_edges AS e WHERE namespace = ? AND {condition} AND {_EDGE_PROJECT}
+                    ORDER BY recorded_at DESC LIMIT ?""",
+                (namespace, json.dumps(sought), *_project_params(namespace, project_key), limit),
+            ).fetchall()
+        return [_edge_from_row(row) for row in rows]
 
     def list_edges(
         self, *, include_historical: bool = False, limit: int = 100, namespace: str = "global",
@@ -596,7 +798,7 @@ class SQLiteMemoryStore:
         where = "namespace = ?" if include_historical else "namespace = ? AND valid_until IS NULL"
         with self._lock:
             rows = self._conn.execute(
-                f"SELECT * FROM memory_edges WHERE {where} ORDER BY recorded_at DESC LIMIT ?",
+                f"SELECT * FROM visible_edges WHERE {where} ORDER BY recorded_at DESC LIMIT ?",
                 (namespace, limit),
             ).fetchall()
         return [_edge_from_row(r) for r in rows]
@@ -608,7 +810,7 @@ class SQLiteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT *, memory_token_hits(fact_text, ?, 0) AS hits
-                   FROM memory_edges
+                   FROM visible_edges
                    WHERE namespace = ? AND valid_until IS NULL AND relation != 'mentions'
                      AND (hits > 0 OR ? = '')
                    ORDER BY hits DESC, recorded_at DESC LIMIT ?""",
@@ -622,8 +824,8 @@ class SQLiteMemoryStore:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT e.*, n.embedding
-                   FROM memory_edges AS e
-                   JOIN memory_nodes AS n ON n.node_id = ? || e.dst_id
+                   FROM visible_edges AS e
+                   JOIN visible_nodes AS n ON n.node_id = ? || e.dst_id
                        AND n.namespace = e.namespace AND n.summary = e.fact_text
                    WHERE e.namespace = ? AND e.valid_until IS NULL AND e.relation != 'mentions'
                        AND n.embedding IS NOT NULL

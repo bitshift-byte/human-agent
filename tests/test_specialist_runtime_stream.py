@@ -22,6 +22,37 @@ class ScriptedModel(FakeMessagesListChatModel):
 
 
 class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
+    async def test_staging_can_confirm_source_then_return_unpublished_receipt(self):
+        from human_agent.adapters.verified_delivery import StagedDelivery
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            (workspace / "input2.txt").write_text("活动日期为 2026-12-18。")
+            delivery = StagedDelivery(workspace)
+            runtime = LangGraphSubAgentRuntime(workspace, api_key="fixture")
+            ops = [
+                ("read_file_slice", {"rel_path": "input2.txt"}),
+                ("confirm_task_source", {"source": "input2.txt", "excerpt": "活动日期为 2026-12-18。"}),
+                ("write_workspace_file", {"rel_path": "card.md", "content": "蓝杉简讯\n2026-12-18"}),
+            ]
+            model = ScriptedModel(responses=[
+                *(AIMessage("", tool_calls=[{"id": name, "name": name, "args": args}]) for name, args in ops),
+                AIMessage("", tool_calls=[{"id": "repeat", "name": "write_workspace_file",
+                                           "args": {"rel_path": "card.md", "content": "重复写入"}}]),
+                AIMessage("已暂存。"),
+            ])
+            with delivery.scope({"artifact": "card.md"}), patch(
+                "human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model,
+            ):
+                result = await runtime.run_task(
+                    task_id="fixture_task", organ_id="fixture", system_skill_md="", instruction="读取并生成卡片",
+                    source_needed="input2.txt", user_request="读取 input2.txt，生成文件 card.md。", expected_result="file",
+                )
+            self.assertTrue(result.success, result.one_line_summary)
+            self.assertEqual(result.artifact_paths, ["card.md"])
+            self.assertEqual(result.file_readback().lines, ("蓝杉简讯", "2026-12-18"))
+            self.assertFalse((workspace / "card.md").exists())
+
     async def test_callbacks_emit_only_visible_text_and_reset_the_draft_on_a_new_model_call(self):
         with tempfile.TemporaryDirectory() as directory:
             stream = []

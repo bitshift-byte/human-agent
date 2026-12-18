@@ -36,10 +36,13 @@ class TaskWatchdog:
 
 
 class WatchlistClock:
-    def __init__(self, store: ProactiveStore) -> None:
+    def __init__(self, store: ProactiveStore, check_pending: Callable[[], None] | None = None) -> None:
         self._store = store
+        self._check_pending = check_pending
 
     async def collect(self) -> list[ObservationEvent]:
+        if self._check_pending:
+            self._check_pending()
         now = datetime.now(timezone.utc)
         due = self._store.due_intentions(
             now.isoformat(timespec="seconds"), (now + timedelta(minutes=15)).isoformat(timespec="seconds"),

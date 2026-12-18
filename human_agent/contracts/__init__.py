@@ -1,5 +1,7 @@
 """Public contract exports — the single shared vocabulary across all packages."""
 
+from .acceptance import SheetEvidence
+from .goal_models import GoalPlan, GoalStep, LongTermGoal, ProposedStep
 from .assistant_models import (
     SECRET_MASK,
     IMChannelConfig,
@@ -10,7 +12,7 @@ from .assistant_models import (
     MemorySyncResult,
     UserScheduleSpec,
 )
-from .command_models import CommandArtifact
+from .command_models import CommandArtifact, is_test_command
 from .desktop_models import DesktopRuntimeConfig
 from .conversation_models import (
     DEFAULT_SESSION_ID, ChatApproval, ChatReply, ChatSession, ChatTurn, cjk_fts_tokens, conversation_keywords,
@@ -26,6 +28,8 @@ from .decision_models import (
     OrganReportPacket,
     DesktopSnapshot,
     LearnedHabitSpec,
+    HabitFeedback, HabitExperience,
+    VerifiedFile,
     OrganResult,
     OrganTicket,
     RecalledContextItem,
@@ -33,7 +37,7 @@ from .decision_models import (
     SafetyVerdict,
     ScheduleActionRequest,
     SessionSummary,
-    SubAgentRunOutput,
+    DocumentReview, SubAgentRunOutput,
     TopicRelation,
     TopicRouteDecision,
     TopicSummary,
@@ -41,12 +45,12 @@ from .decision_models import (
 from .dynamic_organ_models import (
     DYNAMIC_ORGAN_EDGE_PREFIX, MAX_ORGAN_MEMORY_CHARS, MAX_SKILL_CHARS, ROUTABLE_ORGAN_STATUSES, DynamicOrganSpec, OrganCapabilityProfile,
     ExecutionPolicyConfig, McpBindingConfig, MemoryBindingConfig, ModelOverrideConfig, ModelProfileCredentials, OrganLifecycleStatus,
-    OrganOrigin, OrganOutcome, OrganRuntimeConfig, SkillBindingConfig, SpecialistProposal,
+    OrganOrigin, OrganOutcome, OrganRoutingReceipt, OrganRoutingStats, OrganRoutingDecision, OrganRuntimeConfig, SkillBindingConfig, SpecialistProposal,
 )
 from .event_models import EventKind, NeuralEvent, SignalLamp
 from .proactive_models import (
     AppraisalDecision, AppraisalLevel, AttentionFeedback, AttentionThreshold, BudgetUsage, FeedbackVerdict,
-    ObservationAdmission, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode,
+    ObservationAdmission, ReflectionEvidence, ReflectionKind, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode,
     ProspectiveIntention, SalienceVerdict, observation_text, unit_score,
 )
 from .graph_models import (
@@ -95,6 +99,8 @@ from .task_display import (
 )
 
 __all__ = [
+    "SheetEvidence",
+    "GoalPlan", "GoalStep", "LongTermGoal", "ProposedStep",
     "AppraisalDecision",
     "AppraisalLevel",
     "AttentionFeedback",
@@ -102,6 +108,8 @@ __all__ = [
     "BudgetUsage",
     "FeedbackVerdict",
     "ObservationAdmission",
+    "ReflectionEvidence",
+    "ReflectionKind",
     "ObservationEvent",
     "ObservationSourceKind",
     "ProactiveBudgetPolicy",
@@ -111,6 +119,7 @@ __all__ = [
     "observation_text",
     "unit_score",
     "CommandArtifact",
+    "is_test_command",
     "DELIVERABLE_TEXT_LIMIT",
     "ContextTokenBudget",
     "DesktopRuntimeConfig",
@@ -147,6 +156,9 @@ __all__ = [
     "OrganLifecycleStatus",
     "OrganOrigin",
     "OrganOutcome",
+    "OrganRoutingReceipt",
+    "OrganRoutingStats",
+    "OrganRoutingDecision",
     "DYNAMIC_ORGAN_EDGE_PREFIX",
     "SpecialistProposal",
     "MAX_SKILL_CHARS",
@@ -164,6 +176,9 @@ __all__ = [
     "HabitContextItem",
     "HandoffPacket",
     "LearnedHabitSpec",
+    "HabitFeedback",
+    "HabitExperience",
+    "VerifiedFile",
     "LEGACY_PLAN_FEEDBACK_LIMIT",
     "LimbPlan",
     "LimbStatusRecord",
@@ -205,7 +220,7 @@ __all__ = [
     "SkillDraftProposal",
     "SkillDraftStatus",
     "SleepReport",
-    "SubAgentRunOutput",
+    "DocumentReview", "SubAgentRunOutput",
     "Synapse",
     "SynapseStatus",
     "TaskContextPack",
@@ -245,3 +260,11 @@ __all__ = [
     "validate_limb_steps",
     "visible_task_text",
 ]
+from .cognition import SourceGrant, Observation as WorldObservation, Study as ControlledStudy
+from .trials import HypothesisProposal, TrialProposal, TrialRound
+
+__all__ += ["HypothesisProposal", "TrialProposal", "TrialRound"]
+
+from .cognition import DevelopmentPolicy, TrialScope, ReviewAction
+
+__all__ += ["DevelopmentPolicy", "TrialScope", "ReviewAction"]

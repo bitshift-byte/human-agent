@@ -5,6 +5,7 @@ import type { PlanBoardSnapshot } from "@/types/neural";
 import {
   countParallelScopeOverlaps,
   getBoardStatusMeta,
+  getStepRoleLabel,
   mergePlanSteps,
   shortBranchLabel,
 } from "./boardHelpers";
@@ -20,16 +21,20 @@ export function ScopeMatrixView({
 }) {
   const steps = mergePlanSteps(board);
   const overlaps = countParallelScopeOverlaps(steps);
+  const documents = steps.some((step) => step.expected_result === "file");
+  const writers = steps.filter((step) => getStepRoleLabel(step).isWrite).length;
 
   const scopeRows = steps.flatMap((step, index) => {
-    const paths = step.scope_paths.length > 0 ? step.scope_paths : ["（全仓库只读 / 未限定子路径）"];
-    const isWrite = !step.read_only && step.expected_result === "code_change";
+    const { isWrite } = getStepRoleLabel(step);
+    const paths = documents && !isWrite
+      ? [step.source_needed || "参考上游结果"]
+      : step.scope_paths.length > 0 ? step.scope_paths : ["（全仓库只读 / 未限定子路径）"];
     return paths.map((scopePath) => ({
       key: `${step.step_id}:${scopePath}`,
       scopePath,
       step,
       isWrite,
-      branchLabel: shortBranchLabel(step.branch_name, index),
+      branchLabel: documents ? "当前工作区" : shortBranchLabel(step.branch_name, index),
     }));
   });
 
@@ -40,13 +45,12 @@ export function ScopeMatrixView({
           <ShieldCheck className="size-4 text-[var(--status-ok)]" aria-hidden="true" />
           <span>
             {overlaps === 0
-              ? "已确认分工互不冲突：并行修改代码的专员不会改到同一文件"
-              : `注意：有 ${overlaps} 处文件路径存在并行修改重叠`}
+              ? "并行步骤的写入路径没有重叠"
+              : `有 ${overlaps} 处文件路径存在并行修改重叠`}
           </span>
         </div>
         <span className="font-mono text-[11px] text-[var(--fg-secondary)]">
-          {steps.filter((s) => !s.read_only && s.expected_result === "code_change").length} 个代码修改区 ·{" "}
-          {steps.filter((s) => s.read_only || s.expected_result !== "code_change").length} 个只读/验证区
+          {writers} 个{documents ? "文件交付" : "代码修改"}步骤 · {steps.length - writers} 个只读/验证步骤
         </span>
       </div>
 
@@ -57,7 +61,7 @@ export function ScopeMatrixView({
               <th className="px-3 py-2 font-medium">负责文件 / 目录</th>
               <th className="px-3 py-2 font-medium">操作权限</th>
               <th className="px-3 py-2 font-medium">负责专员</th>
-              <th className="px-3 py-2 font-medium">隔离分支</th>
+              <th className="px-3 py-2 font-medium">{documents ? "工作区" : "隔离分支"}</th>
               <th className="px-3 py-2 font-medium">当前状态</th>
             </tr>
           </thead>
@@ -75,14 +79,14 @@ export function ScopeMatrixView({
                     selected && "bg-[var(--accent-neural-soft)]/50"
                   )}
                 >
-                  <td className="px-3 py-2.5 font-mono text-[11px] font-medium text-[var(--fg-primary)]">
+                  <td className="whitespace-pre-line break-all px-3 py-2.5 font-mono text-[11px] font-medium text-[var(--fg-primary)]">
                     {scopePath}
                   </td>
                   <td className="px-3 py-2.5">
                     {isWrite ? (
                       <span className="inline-flex items-center gap-1 rounded-full bg-[var(--accent-neural-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-primary)]">
                         <Lock className="size-3 text-[var(--accent-neural)]" aria-hidden="true" />
-                        独立修改
+                        {documents ? "新建文件" : "独立修改"}
                       </span>
                     ) : (
                       <span className="inline-flex items-center gap-1 rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] text-[var(--fg-secondary)]">

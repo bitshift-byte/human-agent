@@ -37,6 +37,7 @@ class SubAgentRuntime(Protocol):
         scope_paths: Collection[str] = (),
         board_path: str | None = None,
         notes_path: str | None = None,
+        review_paths: tuple[str, ...] = (),
         allowed_tools: Collection[str] | None = None,
         organ_config: OrganRuntimeConfig | None = None,
         quiet: bool = False,

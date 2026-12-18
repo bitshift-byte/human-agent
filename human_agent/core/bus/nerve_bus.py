@@ -24,8 +24,12 @@ class NerveBus:
     """
 
     def __init__(self, max_queue_size: int = 512) -> None:
+        self._max_queue_size = max_queue_size
         self._control: Mailbox = asyncio.PriorityQueue(maxsize=max_queue_size)
-        self._conversation: Mailbox = asyncio.PriorityQueue(maxsize=max_queue_size)
+        self._conversations: dict[str, Mailbox] = {}
+        self._queued_turns: dict[str, tuple[str, str]] = {}
+        self._conversation_slots = asyncio.Semaphore(4)
+        self._waiting_turns = 0
         self._observations: Mailbox = asyncio.PriorityQueue(maxsize=max_queue_size)
         self._conversational_kinds: set[EventKind] = set()
         self._pending = 0
@@ -34,7 +38,7 @@ class NerveBus:
         self._seq = itertools.count(1)
         self._handlers: dict[EventKind, list[AsyncHandler]] = defaultdict(list)
         self._taps: list[TapCallback] = []
-        self._workers: list[asyncio.Task[None]] = []
+        self._workers: set[asyncio.Task[None]] = set()
 
     def subscribe(self, kind: EventKind, handler: AsyncHandler, *, conversation: bool = False) -> None:
         self._handlers[kind].append(handler)
@@ -43,7 +47,20 @@ class NerveBus:
 
     @property
     def waiting_for_conversation(self) -> bool:
-        return not self._conversation.empty()
+        return self._waiting_turns > 0
+
+    def waiting_in_session(self, session_id: str) -> bool:
+        return any(sid == session_id for sid, _ in self._queued_turns.values())
+
+    def queued_sessions(self, request_id: str) -> set[str]:
+        return {sid for sid, rid in self._queued_turns.values() if rid == request_id}
+
+    def cancel_queued_turn(self, session_id: str, request_id: str) -> bool:
+        for event_id, key in self._queued_turns.items():
+            if key == (session_id, request_id):
+                del self._queued_turns[event_id]
+                return True
+        return False
 
     def tap(self, callback: TapCallback) -> Callable[[], None]:
         """Attach a read-only observer (EEG monitor). Returns an unsubscribe function."""
@@ -58,13 +75,25 @@ class NerveBus:
     def emit_nowait(self, event: NeuralEvent) -> None:
         """Non-blocking fire-and-forget emission onto the priority nerve bus."""
         if self._handlers.get(event.kind):
-            if event.kind == EventKind.OBSERVATION_RECEIVED:
-                queue = self._observations
+            new_session = None
+            if event.kind in self._conversational_kinds:
+                # Keep the backlog bounded across all sessions, including those waiting for a slot.
+                if 0 < self._max_queue_size <= self._waiting_turns:
+                    raise asyncio.QueueFull
+                session = str(event.payload.get("session_id") or "")
+                if session not in self._conversations:
+                    new_session = session
+                    self._conversations[session] = asyncio.PriorityQueue()
+                queue = self._conversations[session]
+                self._waiting_turns += 1
+                self._queued_turns[event.event_id] = (session, str(event.payload.get("request_id") or event.event_id))
             else:
-                queue = self._conversation if event.kind in self._conversational_kinds else self._control
+                queue = self._observations if event.kind == EventKind.OBSERVATION_RECEIVED else self._control
             queue.put_nowait((int(event.lamp), next(self._seq), event))
             self._pending += 1
             self._idle.clear()
+            if new_session is not None and self._workers:
+                self._start_session(new_session)
 
         for tap_cb in list(self._taps):
             try:
@@ -82,18 +111,39 @@ class NerveBus:
 
     def start(self) -> None:
         if not self._workers:
-            self._workers = [
+            self._workers = {
                 asyncio.create_task(self._loop(self._control), name="nerve-bus-control"),
-                asyncio.create_task(self._loop(self._conversation), name="nerve-bus-conversation"),
                 asyncio.create_task(self._loop(self._observations), name="nerve-bus-observations"),
-            ]
+            }
+            for session in self._conversations:
+                self._start_session(session)
+
+    def _start_session(self, session: str) -> None:
+        task = asyncio.create_task(self._serve_session(session), name="nerve-bus-conversation")
+        self._workers.add(task)
+        task.add_done_callback(self._workers.discard)
+
+    async def _serve_session(self, session: str) -> None:
+        # One consumer per nonempty session preserves ordering even when a model call stalls.
+        queue = self._conversations[session]
+        try:
+            while not queue.empty():
+                async with self._conversation_slots:
+                    self._waiting_turns -= 1
+                    await self._consume(queue)
+        finally:
+            self._conversations.pop(session, None)
 
     async def stop(self) -> None:
-        for worker in self._workers:
-            worker.cancel()
-        await asyncio.gather(*self._workers, return_exceptions=True)
+        workers = tuple(self._workers)
         self._workers.clear()
-        for queue in (self._control, self._conversation, self._observations):
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+        self._conversations.clear()
+        self._queued_turns.clear()
+        self._waiting_turns = 0
+        for queue in (self._control, self._observations):
             while not queue.empty():
                 queue.get_nowait()
                 queue.task_done()
@@ -102,15 +152,20 @@ class NerveBus:
 
     async def _loop(self, queue: Mailbox) -> None:
         while True:
-            _, _, event = await queue.get()
-            try:
-                for handler in list(self._handlers.get(event.kind, [])):
-                    try:
-                        await handler(event)
-                    except Exception:
-                        logger.exception("Failed to handle %s", event.kind.value)
-            finally:
-                queue.task_done()
-                self._pending -= 1
-                if not self._pending:
-                    self._idle.set()
+            await self._consume(queue)
+
+    async def _consume(self, queue: Mailbox) -> None:
+        _, _, event = await queue.get()
+        try:
+            if event.kind in self._conversational_kinds and self._queued_turns.pop(event.event_id, None) is None:
+                return  # Already interrupted while waiting in this session or for a global slot.
+            for handler in list(self._handlers.get(event.kind, [])):
+                try:
+                    await handler(event)
+                except Exception:
+                    logger.exception("Failed to handle %s", event.kind.value)
+        finally:
+            queue.task_done()
+            self._pending -= 1
+            if not self._pending:
+                self._idle.set()

@@ -213,8 +213,10 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
             excerpt = "蓝杉活动记录，日期为 2026-12-17。"
             (root / "input.txt").write_text(excerpt)
             runtime = LangGraphSubAgentRuntime(root, api_key="test")
-            for source, success in (("other.txt", False), ("input.txt", True)):
-                request = f"请读取 {source}，按标题偏好生成蓝杉备忘录文件 blue1.md，将该偏好用于工单。"
+            for source, success, verb in (("other.txt", False, "生成蓝杉备忘录文件"),
+                                          ("input.txt", True, "写出"),
+                                          ("input.txt", True, "生成蓝杉备忘录文件")):
+                request = f"请读取 {source}，按标题偏好{verb} blue1.md，将该偏好用于工单。"
                 model = SpecialistModel(responses=[
                     AIMessage("", tool_calls=[{"id": "r", "name": "read_file_slice", "args": {"rel_path": "input.txt"}}]),
                     AIMessage("", tool_calls=[{"id": "c", "name": "confirm_task_source",
@@ -460,3 +462,40 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
             route=TopicRouteDecision(relation="return", target_topic_id="topic_legacy", topic="合同审查", goal="提供合同路径"),
         )
         self.assertTrue(with_path.is_material_followup)
+
+
+class ReadAssignmentReceiptTests(unittest.IsolatedAsyncioTestCase):
+    async def test_only_source_verified_read_earns_routing_credit_in_both_adapters(self):
+        from human_agent.contracts import OrganTicket
+        from human_agent.organs.dynamic import DynamicOrganAdapter
+        from human_agent.organs.search_eyes import SearchEyesOrgan
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            app = assemble_system(root, enable_dashboard=False)
+            self.addCleanup(app.store.close)
+            self.addCleanup(app.telemetry.close)
+            manager = app.brain.dynamic_organs
+            spec = manager.create_manual({
+                "topic_key": "read_test", "display_name": "原文核验专员", "core_summary": "读取指定的文件，核对日期。",
+                "capability_profile": "workspace_inspect", "skill_markdown": "# 核验\n读取原文后报告。",
+                "trigger_cues": ["原文核验", "日期", "核对文件", "读取文件", "核对原文"],
+            })
+            runtime = LangGraphSubAgentRuntime(root, api_key="test")
+            excerpt = "蓝杉活动记录，日期为 2026-12-17。"
+            (root / "input.txt").write_text(excerpt)
+            for organ in (SearchEyesOrgan(root, runtime), DynamicOrganAdapter(spec, manager.store, runtime, None)):
+                for name in ("other.txt", "input.txt"):
+                    text = f"核对原文 {name} 中的活动日期。"
+                    ticket = OrganTicket(organ.organ_id + name, organ.organ_id, text, user_request=text,
+                                         expected_result="inspect", source_needed=name, read_only=True)
+                    model = SpecialistModel(responses=[
+                        AIMessage("", tool_calls=[{"id": "r", "name": "read_file_slice", "args": {"rel_path": "input.txt"}}]),
+                        AIMessage("", tool_calls=[{"id": "c", "name": "confirm_task_source",
+                                                  "args": {"source": "input.txt", "excerpt": excerpt}}]),
+                        AIMessage("活动日期为 2026-12-17。"),
+                    ])
+                    with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model):
+                        result = await organ.execute(ticket)
+                    self.assertEqual(manager.routing.record(ticket, result), name == "input.txt")
+            self.assertEqual([s.successes for s in manager.routing.stats()], [1, 1])

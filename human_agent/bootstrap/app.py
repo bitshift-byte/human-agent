@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
+import logging
 import os
 import re
 import signal
@@ -14,6 +16,7 @@ from pathlib import Path
 
 from human_agent.adapters.collaboration import WorkspacePeerService
 from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring, WorkspaceSystemSettings
+from human_agent.adapters.embedding import LocalEncoder, LocalOnnx
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
 from human_agent.adapters.llm.openai_compat import OpenAICompatClient
 from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
@@ -31,7 +34,6 @@ from human_agent.adapters.sleep import (
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.adapters.storage.sqlite import (
     SQLiteGraphStore,
-    SQLiteMemoryStore,
     seed_starter_brain,
     wire_default_organ_synapses,
 )
@@ -54,6 +56,11 @@ from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager
 from human_agent.core.memory import HippocampalMemoryEngine
 from human_agent.core.orchestration import CerebellumOrchestrator
+from human_agent.core.cognition import Decisions, GlobalDelivery
+from human_agent.core.goals import DeliveryReview, GoalManager
+from human_agent.adapters.acceptance import AcceptanceVerifier, FileObservationReader
+from human_agent.adapters.experiments import DockerTrials
+from human_agent.adapters.verified_delivery import StagedDelivery
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.dashboard.api import DashboardServer
 from human_agent.organs.dynamic import DynamicOrganAdapter
@@ -120,7 +127,9 @@ def assemble_system(
     store = SQLiteGraphStore(resolved_db)
     seed_starter_brain(store)
     organ_records = store.open_organ_records()
-    conversations = store.open_conversations() if enable_dashboard else None
+    # CLI and dashboard can replay the same journal, even if the dashboard is disabled today.
+    history = store.open_conversations()
+    conversations = history if enable_dashboard else None
 
     bus = NerveBus()
     telemetry = TelemetryLogger(logs_dir=logs, echo_console=echo_logs_to_console)
@@ -153,16 +162,28 @@ def assemble_system(
         workspace_dir=workspace, on_llm_reconfigured=_reconfigure_llm, desktop_settings=runtime_settings,
         provider_status=lambda: llm.provider_name,
     )
-    memory_db_path = ":memory:" if str(resolved_db) == ":memory:" else Path(resolved_db).with_name("memory.db")
-    memory_store = SQLiteMemoryStore(memory_db_path)
+    memory_db_path = store.memory_db_path
+    memory_store = store.open_memory()
     embedder = HybridEmbeddingProvider()
+    local_encoder = None
+    model_path = os.environ.get("HUMAN_AGENT_LOCAL_ENCODER", "").strip()
+    if model_path:
+        try:
+            local_encoder = LocalEncoder(LocalOnnx(Path(model_path).expanduser()))
+        except Exception as exc:
+            logging.getLogger(__name__).warning(
+                "Local semantic retrieval unavailable (%s). Check HUMAN_AGENT_LOCAL_ENCODER, tokenizer.json "
+                "and the optional semantic dependencies. Continuing with standard retrieval.", type(exc).__name__,
+            )
     memory_engine = HippocampalMemoryEngine(
-        store=memory_store, embedder=embedder, project_key=workspace.name,
+        store=memory_store, embedder=embedder, project_key=workspace.name, semantic_embedder=local_encoder,
     )
-    proactive_store = store.open_proactive()
+    # Desktop workspaces can share one database and have the same basename.
+    learning_scope = hashlib.sha256(os.fsencode(workspace)).hexdigest()
+    proactive_store = store.open_proactive(project_key=learning_scope)
     brain = SupervisorBrain(
         bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records,
-        memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store,
+        memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store, learning_scope=learning_scope,
     )
     app_root = Path(__file__).resolve().parents[2]
     contains_app = workspace.is_relative_to(app_root) or app_root.is_relative_to(workspace)
@@ -191,6 +212,7 @@ def assemble_system(
         base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
         model=(os.getenv("OPENAI_SLEEP_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini")),
     )
+    brain.skill_evolution = skill_evolution
     user_schedules = UserScheduleManager(db_path=resolved_db, bus=bus, conversations=conversations)
     md_dir = desktop_paths.root if desktop_paths is not None else (workspace / ".human-agent")
     dynamic_store = store.open_dynamic_organs(workspace, desktop_root=desktop_paths.root if desktop_paths else None)
@@ -222,6 +244,34 @@ def assemble_system(
         im_config_path, md_dir / "USER.md", md_dir / "MEMORY.md",
         *workspace_run_lock_paths(workspace, resolved_db),
     )
+    if conversations is not None:
+        review = DeliveryReview(
+            conversations, learning_scope, AcceptanceVerifier(workspace, protected_paths, artifacts_dir=artifacts if desktop_paths else None,
+                enhanced=os.getenv("HUMAN_AGENT_ENHANCED") == "1"),
+            StagedDelivery(workspace, protected_paths),
+            repairs_enabled=os.environ.get("HUMAN_AGENT_AUTO_REPAIR", "1") != "0",
+            skills_enabled=(os.getenv("HUMAN_AGENT_PHASE67", "1") != "0"
+                            and os.getenv("HUMAN_AGENT_DECISIONS", "1") != "0"),
+            disabled={v.strip() for v in os.getenv("HUMAN_AGENT_PHASE5_DISABLE","").split(",")},
+        )
+        import json as json_config
+        rates = json_config.loads(os.getenv("HUMAN_AGENT_MODEL_RATES") or "{}")
+        if not isinstance(rates, dict):
+            raise ValueError("请检查 HUMAN_AGENT_MODEL_RATES 的模型单价表。")
+        brain.goals = GoalManager(conversations, llm, learning_scope, review, rates=rates)
+        mode = os.getenv("HUMAN_AGENT_GLOBAL_DELIVERY", "enforce")
+        if mode not in {"off","shadow","enforce"}:
+            raise ValueError("请检查 HUMAN_AGENT_GLOBAL_DELIVERY 配置。")
+        if mode!="off":
+            brain.delivery = GlobalDelivery(conversations,learning_scope,review.verifier,mode=mode,
+                learning=review.skills_enabled and "learning" not in review.disabled)
+            brain.delivery.recover()
+        if os.getenv("HUMAN_AGENT_DECISIONS", "1") != "0":
+            brain.goals.decisions = Decisions(
+                brain.goals, reader=FileObservationReader(review.verifier),
+                trial_runner=DockerTrials(workspace),
+                advanced=os.getenv("HUMAN_AGENT_PHASE67", "1") != "0",
+            )
     watched_logs = os.environ.get("HUMAN_AGENT_PROACTIVE_LOGS", "logs/application.log").split(",")
     watched_tests = os.environ.get("HUMAN_AGENT_PROACTIVE_TEST_REPORTS", "test-results.json").split(",")
     workspace_probe = WorkspaceProbe(
@@ -260,6 +310,7 @@ def assemble_system(
         subagent_runtime, worktrees, workspace, logs, authorize=brain.authorize_tool_action,
         on_artifacts=brain.report_task_artifacts, allow_project_writes=not contains_app,
         verify=command_sandbox.execute, logical_log_prefix=log_prefix,
+        regression_suite=os.getenv('HUMAN_AGENT_REGRESSION_SUITE','') if os.getenv('HUMAN_AGENT_SANDBOX')=='docker' else '',
         protected_paths=protected_paths, skill_roots=skill_registry.source_roots,
     )
     runtime_overrides: dict[str, TicketRuntime] = {"code_hands": code_runtime}
@@ -323,6 +374,9 @@ def assemble_system(
         worktrees, board, execute_step=brain.execute_plan_step,
         authorize=brain.authorize_tool_action, on_step=brain.report_plan_step,
         verify=verify_worktree, save_patch=save_patch, organ_ids=plan_organs, organ_records=organ_records,
+        protected_project=contains_app,
+        verifier=brain.delivery.verifier if brain.delivery and brain.delivery.mode=="enforce" else None,
+        repairs=os.getenv("HUMAN_AGENT_AUTO_REPAIR","1")!="0",
         on_artifacts=brain.report_task_artifacts,
         on_board=brain.report_board_updated, on_outcomes=brain.record_plan_specialists,
     ))
@@ -357,7 +411,7 @@ def assemble_system(
         brain.set_peer_collaboration(peers)
 
     consolidator = SleepConsolidator(
-        store=store, bus=bus, logs_dir=logs,
+        store=store, bus=bus, logs_dir=logs, conversations=history,
         organ_distiller=OrganProfileDistiller(organ_records, distill_private=specialist_memory.distill),
         dynamic_organ_sleep=DynamicOrganSleep(
             dynamic_store, zone=nightly_settings.timezone, on_change=on_organs_changed, busy_organs=brain.busy_organ_ids,
@@ -372,6 +426,8 @@ def assemble_system(
         occurrence = nightly.status()["last_occurrence"]
         report = await consolidator.run_sleep_cycle_async(scheduled_night=occurrence["night"] if occurrence else None)
         await asyncio.to_thread(memory_engine.consolidate)
+        if report.success and occurrence and brain.goals and brain.goals.decisions:
+            return brain.goals.decisions.consolidate(occurrence["night"], is_idle)
         return report.success
 
     def is_idle() -> bool:
@@ -389,7 +445,7 @@ def assemble_system(
         return {**nightly.status(), "peer_archive": peer_archive.status() if peer_archive else None}
 
     scheduler = HeartbeatScheduler(bus=bus, enabled=brain.observations_enabled)
-    scheduler.register(workspace_probe, watchdog, WatchlistClock(proactive_store))
+    scheduler.register(workspace_probe, watchdog, WatchlistClock(proactive_store, brain.reflect_pending_goals))
     dashboard = (
         DashboardServer(
             bus=bus,
