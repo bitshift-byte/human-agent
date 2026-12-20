@@ -380,13 +380,13 @@ class ReviewCoordinator:
         uses_specialist_memory = ticket.organ_id in b._all_dynamic_specs or (
             ticket.limb_plan is not None and any(step.organ_id in b._all_dynamic_specs for step in ticket.limb_plan.steps)
         )
-        if not uses_specialist_memory and not ticket.goal_step and not (task.acceptance and not accepted):
+        if not uses_specialist_memory and not ticket.goal_step and (not task.acceptance or accepted or ask):
             b._schedule_memory_ingest(
                 session_id=ticket.session_id,
                 topic_id=ticket.topic_id,
                 user_text=ticket.user_request or ticket.instruction,
                 assistant_text=message,
-                artifact_paths=list(result.artifact_paths),
+                artifact_paths=list(result.artifact_paths) if accepted else [],
                 episode_id=f"ep_{ticket.request_id}" if ticket.request_id else None,
             )
         b._deliver_organ_result({
@@ -443,7 +443,10 @@ class ReviewCoordinator:
         context = b._context(session_id)
         topic = payload.get("topic_id")
         request_id = payload.get("request_id") or payload.get("task", {}).get("request_id")
-        context.desktop.append_turn("assistant", safe_history or message, topic_id=topic, request_id=request_id)
+        history_text = safe_history or message
+        context.desktop.append_turn("assistant", history_text, topic_id=topic, request_id=request_id)
+        if b._context_epoch_mode == "on" and isinstance(topic, str) and history_text:
+            context.epoch.append_exchange(topic, "", history_text, request_id=request_id)
         if result.needs_input and isinstance(topic, str):
             context.desktop.note_missing_input(topic)
         if isinstance(topic, str) and (peer_id := payload.get("peer_id")):

@@ -1,7 +1,19 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { motion } from "motion/react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
-import { ArrowDown, ArrowRight, ChevronUp, Loader2, Network, Sparkles } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowRight,
+  Bot,
+  Brain,
+  ChevronUp,
+  FileText,
+  GitMerge,
+  Loader2,
+  Radar,
+  Sparkles,
+} from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { TurnItem } from "@/components/chat/TurnItem";
 import { Composer } from "@/components/chat/Composer";
@@ -11,22 +23,29 @@ import { ProprioceptionModal } from "@/components/collab/ProprioceptionModal";
 import { Button } from "@/components/ui/primitives";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { focusApprovalCard, type DesktopApprovalLink } from "@/lib/desktop";
+import { formatModelLabel } from "@/lib/utils";
 
 const STARTER_PROMPTS = [
   {
     title: "整理项目周报",
     prompt: "帮我整理一份本周项目的研发进展周报。",
-    hint: "自动查找近期工作记录，按你偏好的结构生成报告文件",
+    hint: "汇集近期工作记录，按偏好生成结构化文档",
+    Icon: FileText,
+    tone: "text-[var(--accent-tertiary)] bg-[var(--accent-tertiary-soft)]",
   },
   {
-    title: "记住你的工作习惯",
+    title: "记住工作习惯",
     prompt: "记住：以后所有周报统一用四段式，单独增加「风险与阻塞」一栏。",
-    hint: "一句话交代长期偏好，后续同类任务自动按此执行",
+    hint: "一句话沉淀偏好，后续任务自动遵守",
+    Icon: Sparkles,
+    tone: "text-[var(--accent-primary)] bg-[var(--accent-neural-soft)]",
   },
   {
-    title: "多专员接力改代码并验证",
+    title: "多专员接力改代码",
     prompt: "让 Claude Code 实现改动，再用 Codex 补单测并在隔离工作树里验证通过。",
-    hint: "独立分支改代码与跑测试，确认代码差异后再合并",
+    hint: "独立分支开发与测试，审阅 Diff 后合并",
+    Icon: GitMerge,
+    tone: "text-[var(--status-ok)] bg-[var(--status-ok-soft)]",
   },
 ];
 
@@ -65,14 +84,20 @@ export function ChatWorkspace({
   const tasksById = useNeuralStore((s) => s.tasksById);
   const rightInspectorOpen = useNeuralStore((s) => s.rightInspectorOpen);
   const setRightInspectorOpen = useNeuralStore((s) => s.setRightInspectorOpen);
+  const setRightPanelTab = useNeuralStore((s) => s.setRightPanelTab);
   const sendMessage = useNeuralStore((s) => s.sendMessage);
   const loadOlderHistory = useNeuralStore((s) => s.loadOlderHistory);
   const setActivePage = useNeuralStore((s) => s.setActivePage);
+  const openSettingsTab = useNeuralStore((s) => s.openSettingsTab);
   const neuronsCount = useNeuralStore((s) => s.neurons.length);
+  const registeredOrgans = useNeuralStore((s) => s.registeredOrgans);
+  const llmProvider = useNeuralStore((s) => s.llmProvider);
+  const proactiveMode = useNeuralStore((s) => s.proactiveSummary.mode);
   const desktopInspector = useSyncExternalStore(subscribeDesktopInspector, getDesktopInspector);
   const desktopInspectorOpen = desktopInspector && rightInspectorOpen;
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
+  const contentRef = useRef<HTMLDivElement | null>(null);
   const prependHeightRef = useRef<number | null>(null);
   const isNearBottomRef = useRef(true);
   const prevTurnsCountRef = useRef(turns.length);
@@ -81,6 +106,8 @@ export function ChatWorkspace({
   const [showJumpBottom, setShowJumpBottom] = useState(false);
 
   const lastVisibleTurn = turns[turns.length - 1];
+  const readyOrgansCount = registeredOrgans.filter((o) => o.available !== false).length;
+  const modelInfo = formatModelLabel(llmProvider);
 
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
@@ -110,14 +137,25 @@ export function ChatWorkspace({
     prependHeightRef.current = null;
   }, [turns.length]);
 
-  // Reset stick-to-bottom on session switch
   useEffect(() => {
     isNearBottomRef.current = true;
     setShowJumpBottom(false);
     requestAnimationFrame(() => scrollToBottom(false));
   }, [activeSessionId, scrollToBottom]);
 
-  // Follow new output only if user is near bottom or just submitted a new turn
+  useEffect(() => {
+    const content = contentRef.current;
+    const scroller = scrollerRef.current;
+    if (!content || !scroller || typeof ResizeObserver === "undefined") return;
+    const observer = new ResizeObserver(() => {
+      if (prependHeightRef.current === null && isNearBottomRef.current) {
+        scroller.scrollTop = scroller.scrollHeight;
+      }
+    });
+    observer.observe(content);
+    return () => observer.disconnect();
+  }, [activeSessionId]);
+
   useEffect(() => {
     if (prependHeightRef.current !== null) return;
     const addedNewTurn = turns.length > prevTurnsCountRef.current;
@@ -135,6 +173,7 @@ export function ChatWorkspace({
     lastVisibleTurn?.pending,
     lastVisibleTurn?.replyText,
     lastVisibleTurn?.streamingText,
+    lastVisibleTurn?.streamingThinking,
     lastVisibleTurn?.extraReplies?.length,
     lastVisibleTurn?.tasks?.length,
     lastVisibleTurn?.approvals?.length,
@@ -183,14 +222,22 @@ export function ChatWorkspace({
   };
 
   const missingSession = sessionReady && Boolean(activeSessionId) && !activeSession;
+  const proactiveLabel =
+    proactiveMode === "active"
+      ? "主动思考"
+      : proactiveMode === "off"
+      ? "感知已关"
+      : "仅观察";
 
   return (
     <div className="relative flex flex-1 min-h-0 overflow-hidden">
       <PanelGroup direction="horizontal" className="flex-1 min-h-0">
-        <Panel id="chat" order={1} defaultSize={desktopInspectorOpen ? 70 : 100} minSize={48}>
+        <Panel id="chat" order={1} defaultSize={desktopInspectorOpen ? 64 : 100} minSize={48}>
           <div className="relative flex h-full flex-col justify-between min-w-0">
             {sessionReady && !missingSession && (
-              <ProactiveWorkspace key={activeSessionId ?? "workspace"} sessionId={activeSessionId}
+              <ProactiveWorkspace
+                key={activeSessionId ?? "workspace"}
+                sessionId={activeSessionId}
                 focusApprovalId={approvalTarget && (!approvalTarget.sessionId || approvalTarget.sessionId === activeSessionId)
                   ? approvalTarget.approvalId : undefined}
                 onApprovalFocused={onApprovalFocused}
@@ -199,11 +246,11 @@ export function ChatWorkspace({
             <div
               ref={scrollerRef}
               onScroll={handleScroll}
-              className="flex-1 overflow-y-auto px-5 py-6 sm:px-8"
+              className={turns.length === 0 ? "ambient-hero-glow flex-1 overflow-y-auto px-5 py-6 sm:px-8" : "flex-1 overflow-y-auto px-5 py-6 sm:px-8"}
             >
-              <div className="mx-auto max-w-3xl">
+              <div ref={contentRef} className="mx-auto max-w-3xl">
                 {storageError && (
-                  <div className="mb-4 rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--status-danger)]">
+                  <div className="mb-4 rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--status-danger-ink)]">
                     {storageError}
                   </div>
                 )}
@@ -218,64 +265,109 @@ export function ChatWorkspace({
                     <span>正在读取对话记录...</span>
                   </div>
                 ) : turns.length === 0 ? (
-                  <div className="py-12 sm:py-16 space-y-7">
-                    <div className="space-y-3">
-                      <BrandLogo state="idle" size={40} label="Human Agent" />
-                      <div className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1 text-xs font-medium text-[var(--fg-secondary)]">
-                        <Sparkles className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                        <span>{onConnectModel ? "本地离线模式" : "随时对话 · 专员后台并行处理"}</span>
+                  <motion.div
+                    initial={{ opacity: 0, y: 12 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    transition={{ duration: 0.32, ease: "easeOut" }}
+                    className="py-10 sm:py-16 space-y-8"
+                  >
+                    <div className="space-y-4">
+                      <BrandLogo state="idle" size={44} label="Human Agent" />
+                      <div className="space-y-2">
+                        <h2 className="text-[28px] sm:text-[34px] font-semibold tracking-[-0.03em] leading-tight text-[var(--fg-primary)]">
+                          {onConnectModel ? "欢迎使用 Human Agent" : "今天想推进什么？"}
+                        </h2>
+                        <p className="max-w-xl text-[14px] leading-relaxed text-[var(--fg-secondary)]">
+                          {onConnectModel
+                            ? "你可以先查看历史对话，或告诉我需要记住的工作习惯。连接模型后，就能自由提问或把任务交给专员。"
+                            : "直接交代需求或让我记住你的习惯。查资料、改代码、跑测试会交给后台专员并行处理，期间随时可以继续对话。"}
+                        </p>
                       </div>
-                      <h2 className="font-serif text-[28px] sm:text-[32px] font-medium tracking-[-0.02em] leading-tight text-[var(--fg-primary)]">
-                        {onConnectModel ? "欢迎使用 Human Agent" : "今天想处理什么任务？"}
-                      </h2>
-                      <p className="text-[14px] leading-relaxed text-[var(--fg-secondary)]">
-                        {onConnectModel
-                          ? "你可以先查看历史对话，或告诉我需要记住的工作习惯。连接模型后，就能自由提问或把任务交给专员。"
-                          : "直接交代需求或让我记住你的习惯。查资料、改代码、跑测试会交给后台专员处理，期间你可以随时插话聊别的。"}
-                      </p>
-                    </div>
 
-                    <div className="grid grid-cols-1 gap-2.5">
-                      {onConnectModel ? (
-                        <Button variant="primary" size="md" className="justify-self-start" onClick={onConnectModel}>
-                          连接模型
-                          <ArrowRight aria-hidden className="size-4" />
-                        </Button>
-                      ) : STARTER_PROMPTS.map((item) => (
+                      {/* System Readiness Strip */}
+                      <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
                         <button
-                          key={item.title}
                           type="button"
-                          onClick={() => void sendMessage(item.prompt)}
-                          className="group flex items-center justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-3.5 text-left shadow-[var(--shadow-card)] transition-colors duration-150 hover:border-[var(--accent-primary)]/60 hover:bg-[var(--bg-sidebar)] cursor-pointer"
+                          onClick={() => openSettingsTab("agents")}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--fg-secondary)] shadow-[var(--shadow-card)] transition hover:border-[var(--accent-primary)]/45 hover:text-[var(--fg-primary)] cursor-pointer"
                         >
-                          <div className="space-y-0.5 min-w-0">
-                            <div className="text-sm font-semibold text-[var(--fg-primary)]">
-                              {item.title}
-                            </div>
-                            <div className="truncate text-xs text-[var(--fg-secondary)]">
-                              {item.hint}
-                            </div>
-                          </div>
-                          <ArrowRight className="h-4 w-4 shrink-0 text-[var(--fg-muted)] transition-transform group-hover:translate-x-0.5 group-hover:text-[var(--accent-primary)]" />
+                          <Bot className="size-3.5 text-[var(--status-ok)]" aria-hidden="true" />
+                          <span className="tabular-nums">{readyOrgansCount} 位专员就绪</span>
                         </button>
-                      ))}
-                    </div>
-
-                    {neuronsCount > 0 && (
-                      <div className="pt-1">
                         <button
                           type="button"
                           onClick={() => setActivePage("neurons")}
-                          className="inline-flex items-center gap-1.5 text-xs font-medium text-[var(--accent-primary)] hover:underline cursor-pointer"
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--fg-secondary)] shadow-[var(--shadow-card)] transition hover:border-[var(--accent-primary)]/45 hover:text-[var(--fg-primary)] cursor-pointer"
                         >
-                          <Network className="h-3.5 w-3.5" />
-                          <span>查看已积累的 {neuronsCount} 条记忆与专员网络 →</span>
+                          <Brain className="size-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
+                          <span className="tabular-nums">{neuronsCount} 条长期记忆</span>
                         </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setRightPanelTab("proactive");
+                            setRightInspectorOpen(true);
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--fg-secondary)] shadow-[var(--shadow-card)] transition hover:border-[var(--accent-primary)]/45 hover:text-[var(--fg-primary)] cursor-pointer"
+                        >
+                          <Radar className="size-3.5 text-[var(--accent-tertiary)]" aria-hidden="true" />
+                          <span>{proactiveLabel}</span>
+                        </button>
+                        <span
+                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5 font-mono text-[11px] text-[var(--fg-muted)]"
+                          title={modelInfo.detail}
+                        >
+                          <span className="size-1.5 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
+                          <span>{modelInfo.short}</span>
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* 3-Column Bento Starter Prompts */}
+                    {onConnectModel ? (
+                      <Button variant="primary" size="md" onClick={onConnectModel}>
+                        连接模型
+                        <ArrowRight aria-hidden className="size-4" />
+                      </Button>
+                    ) : (
+                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+                        {STARTER_PROMPTS.map((item) => {
+                          const Icon = item.Icon;
+                          return (
+                            <motion.button
+                              key={item.title}
+                              type="button"
+                              whileHover={{ y: -2 }}
+                              whileTap={{ scale: 0.985 }}
+                              transition={{ type: "spring", stiffness: 450, damping: 28 }}
+                              onClick={() => void sendMessage(item.prompt)}
+                              className="group flex h-full flex-col justify-between gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left shadow-[var(--shadow-card)] transition-colors duration-150 hover:border-[var(--accent-primary)]/50 cursor-pointer"
+                            >
+                              <div className="space-y-3">
+                                <span className={`inline-flex size-8 items-center justify-center rounded-xl ${item.tone}`}>
+                                  <Icon className="size-4" aria-hidden="true" />
+                                </span>
+                                <div className="space-y-1">
+                                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)]">
+                                    {item.title}
+                                  </div>
+                                  <div className="text-xs leading-relaxed text-[var(--fg-secondary)]">
+                                    {item.hint}
+                                  </div>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent-primary)] opacity-80 transition group-hover:opacity-100">
+                                <span>立即开始</span>
+                                <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
+                              </div>
+                            </motion.button>
+                          );
+                        })}
                       </div>
                     )}
-                  </div>
+                  </motion.div>
                 ) : (
-                  <div className="space-y-8 pb-4">
+                  <div className="space-y-7 pb-4">
                     {historyBefore !== null && (
                       <div className="flex justify-center">
                         <Button
@@ -311,11 +403,11 @@ export function ChatWorkspace({
             </div>
 
             {showJumpBottom && (
-              <div className="pointer-events-none absolute bottom-[144px] left-0 right-0 flex justify-center z-20">
+              <div className="pointer-events-none absolute bottom-[148px] left-0 right-0 flex justify-center z-20">
                 <button
                   type="button"
                   onClick={() => scrollToBottom(true)}
-                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] shadow-[var(--shadow-dock)] backdrop-blur transition hover:bg-[var(--bg-sidebar)] cursor-pointer"
+                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] shadow-[var(--shadow-dock)] backdrop-blur transition hover:bg-[var(--bg-hover)] cursor-pointer active:scale-95"
                 >
                   <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
                   <span>回到最新</span>
@@ -329,13 +421,21 @@ export function ChatWorkspace({
 
         {desktopInspectorOpen && (
           <>
-            <PanelResizeHandle aria-label="调整运行详情宽度" className="w-px bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent-primary)] focus-visible:bg-[var(--accent-primary)]" />
+            <PanelResizeHandle
+              aria-label="调整工作台面板宽度"
+              className="group relative w-px bg-[var(--border-subtle)] transition-colors hover:bg-[var(--accent-primary)] focus-visible:bg-[var(--accent-primary)]"
+            >
+              <span
+                aria-hidden="true"
+                className="pointer-events-none absolute left-1/2 top-1/2 h-8 w-1 -translate-x-1/2 -translate-y-1/2 rounded-full bg-[var(--border-strong)] opacity-0 transition group-hover:bg-[var(--accent-primary)] group-hover:opacity-100"
+              />
+            </PanelResizeHandle>
             <Panel
               id="inspector"
               order={2}
-              defaultSize={30}
+              defaultSize={36}
               minSize={24}
-              maxSize={46}
+              maxSize={48}
             >
               <RightInspector onClose={closeInspector} onJumpToApproval={handleApprovalJump} />
             </Panel>
@@ -346,9 +446,9 @@ export function ChatWorkspace({
       {!desktopInspector && (
         <Dialog.Root open={rightInspectorOpen} onOpenChange={setRightInspectorOpen}>
           <Dialog.Portal>
-            <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[1px]" />
+            <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[2px]" />
             <Dialog.Content
-              className="fixed inset-y-0 right-0 z-40 flex h-dvh w-[min(92vw,26rem)] min-w-0 border-l border-[var(--border-subtle)] shadow-2xl focus:outline-none"
+              className="fixed inset-y-0 right-0 z-40 flex h-dvh w-[min(92vw,28rem)] min-w-0 border-l border-[var(--border-subtle)] shadow-2xl focus:outline-none"
               aria-describedby={undefined}
               onOpenAutoFocus={() => {
                 const current = document.activeElement;
@@ -356,7 +456,7 @@ export function ChatWorkspace({
               }}
               onCloseAutoFocus={restoreDrawerFocus}
             >
-              <Dialog.Title className="sr-only">运行详情</Dialog.Title>
+              <Dialog.Title className="sr-only">工作台面板</Dialog.Title>
               <RightInspector
                 onClose={closeInspector}
                 onJumpToApproval={handleApprovalJump}

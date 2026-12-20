@@ -392,3 +392,83 @@ class ProactiveCoordinator:
     def proactive_session_exists(self, session_id: str | None) -> bool:
         b = self._brain
         return not session_id or b._conversations is None or b._conversations.get_session(session_id) is not None
+
+    def refresh_proactive_eligibility(self) -> None:
+        b = self._brain
+        if b._proactive is None:
+            return
+        for observation_id, task in b._observation_appraisals.items():
+            if not b._proactive.can_deliver(observation_id):
+                task.cancel()
+        hidden = {
+            row["observation_id"] for row in b._proactive.deferred_notices()
+            if not b._proactive.can_deliver(row["observation_id"])
+        }
+        if hidden:
+            b._proactive.suppress_notices(list(hidden))
+            b._deferred_yellow_notices[:] = [
+                notice for notice in b._deferred_yellow_notices
+                if notice.scope.get("proactive_observation_id") not in hidden
+            ]
+        for hold in b._spinal.list_held():
+            identifier = hold.get("proactive_observation_id")
+            if identifier and hold["matched_rule"] == "proactive_action" and not b._proactive.can_deliver(identifier):
+                b._spinal.pop_held_ticket(hold["task_id"])
+                b._proactive.transition_proposal(identifier, "pending", "interrupted", "主动模式已关闭或信号源已屏蔽。")
+                b._emit_proactive_thought(identifier, "interrupted")
+
+    def recover_proactive(self) -> None:
+        b = self._brain
+        if b._proactive is None:
+            return
+        b._proactive.recover_unfinished_observations()
+        if b._conversations and b.observations_enabled():
+            try:
+                for sid in b._conversations.pending_reflection_sessions():
+                    b._context(sid)
+            except Exception:
+                logger.exception("Could not restore outstanding reflection checks")
+        for row in b._proactive.proposal_receipts():
+            observation_id = row["observation_id"]
+            if row["approval_state"] == "approved":
+                b._proactive.transition_proposal(
+                    observation_id, "approved", "interrupted", "服务重启，执行结果待确认。",
+                )
+            elif b._proactive.can_deliver(observation_id):
+                data = row["decision"]
+                decision = AppraisalDecision(
+                    AppraisalLevel.PROPOSE_RED, True, data["confidence"], data["urgency"], data["rationale"],
+                    proposed_action_instruction=data["proposed_action_instruction"],
+                    proposed_action_kind=data.get("proposed_action_kind", ""),
+                    proposed_scope_paths=data.get("proposed_scope_paths", []),
+                    proposed_command=data.get("proposed_command", ""),
+                    proposed_channel_id=data.get("proposed_channel_id", ""),
+                    proposed_message=data.get("proposed_message", ""),
+                    delivery_label=data.get("delivery_label", ""),
+                    delivery_revision=data.get("delivery_revision", ""),
+                )
+                b._hold_proactive_ticket(proposal_ticket(observation_id, row["session_id"], row["title"], decision))
+            else:
+                b._proactive.transition_proposal(observation_id, "pending", "interrupted", "主动模式已关闭或信号源已屏蔽。")
+        self.refresh_proactive_eligibility()
+        for row in b._proactive.deferred_notices():
+            if row["source_kind"] == ObservationSourceKind.REFLECTION:
+                session = row["session_id"]
+                if not session or not b._reflection.in_scope(row["source_id"], b._learning_scope, session):
+                    continue
+                state = b._context(session).reflections
+                current = b._reflection.discover(
+                    state.facts, project_key=b._learning_scope, session_id=session,
+                )
+                if not any(event.fingerprint == row["fingerprint"] for event in current):
+                    b._proactive.suppress_notices([row["observation_id"]])
+                    continue
+            scope = {"proactive_observation_id": row["observation_id"]}
+            if row["session_id"]:
+                scope["session_id"] = row["session_id"]
+            notice = str(row["decision"].get("user_notice") or row["title"])
+            if row["stage"] == "proposed_l3":
+                b._send_proactive_notice(notice, SignalLamp.RED, scope)
+            else:
+                b._deferred_yellow_notices.append(DeferredOrganNotice(notice, scope, None, None))
+        b._flush_notices_if_idle()

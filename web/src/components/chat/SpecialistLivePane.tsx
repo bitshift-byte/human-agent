@@ -2,25 +2,30 @@ import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import {
   ArrowDown,
   ArrowUpRight,
+  Brain,
   Check,
   ChevronDown,
   ChevronRight,
-  Circle,
-  CircleAlert,
-  CircleCheck,
   ClipboardList,
-  Clock3,
   Code2,
   Copy,
   Cpu,
   Eye,
-  LoaderCircle,
   Pin,
   ShieldAlert,
   Square,
 } from "lucide-react";
 import { TaskLearning } from "@/components/chat/TaskLearning";
 import { ArtifactGallery } from "@/components/chat/ArtifactGallery";
+import {
+  ElapsedTime,
+  STATUS,
+  TIMELINE_STATUS,
+  getAutomaticStep,
+  getLegacyTimeline,
+  getTaskResult,
+  type TimelineEntry,
+} from "@/components/chat/specialistHelpers";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { Badge, Button } from "@/components/ui/primitives";
 import { cn, formatShortTime } from "@/lib/utils";
@@ -32,33 +37,6 @@ const NO_FEED: TaskFeedItem[] = [];
 const NO_ARTIFACTS: string[] = [];
 const TASK_OVERVIEW = "";
 const SELECT_STYLE = "min-h-8 w-full min-w-0 appearance-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-7 text-xs text-[var(--fg-primary)] outline-offset-2 focus-visible:outline-[var(--accent-neural)]";
-
-const STATUS: Record<string, { label: string; tone: "neutral" | "neural" | "ok" | "warn" | "danger" }> = {
-  pending: { label: "待执行", tone: "neutral" },
-  running: { label: "进行中", tone: "neural" },
-  held: { label: "等待确认", tone: "warn" },
-  completed: { label: "已完成", tone: "ok" },
-  failed: { label: "未完成", tone: "danger" },
-  needs_input: { label: "待补充", tone: "warn" },
-  interrupted: { label: "已中断", tone: "warn" },
-  cancelled: { label: "已取消", tone: "neutral" },
-  rejected: { label: "已拒绝", tone: "danger" },
-};
-
-const TIMELINE_STATUS = {
-  running: { label: "执行中", Icon: LoaderCircle, color: "text-[var(--accent-neural)] motion-safe:animate-spin" },
-  done: { label: "完成", Icon: CircleCheck, color: "text-[var(--status-ok)]" },
-  error: { label: "失败", Icon: CircleAlert, color: "text-[var(--status-danger)]" },
-  recorded: { label: "已记录", Icon: Circle, color: "text-[var(--fg-muted)]" },
-};
-
-type TimelineEntry = {
-  id: string;
-  status: keyof typeof TIMELINE_STATUS;
-  title: string;
-  detail?: string;
-  ts?: string;
-};
 
 interface TaskSelection {
   task: ActiveTaskItem;
@@ -77,69 +55,6 @@ function getSessionTasks(turns: ConversationTurn[], tasksById: Record<string, Ac
     }
   }
   return Array.from(selections.values()).reverse();
-}
-
-function getAutomaticStep(steps: TaskStep[], feed: TaskFeedItem[]) {
-  const updatedByStep = new Map<string, number>();
-  for (const entry of feed) {
-    if (!entry.step_id) continue;
-    const timestamp = Date.parse(entry.ts) || 0;
-    updatedByStep.set(entry.step_id, Math.max(timestamp, updatedByStep.get(entry.step_id) ?? 0));
-  }
-
-  const changedAt = (step: TaskStep) =>
-    Math.max(Date.parse(step.updated_at ?? "") || 0, updatedByStep.get(step.step_id) ?? 0);
-  const running = steps.filter((step) => step.status === "running");
-  const candidates = running.length > 0 ? running : steps.filter((step) => step.status !== "pending");
-  return candidates.reduce<TaskStep | undefined>(
-    (latest, step) => !latest || changedAt(step) >= changedAt(latest) ? step : latest,
-    undefined
-  ) ?? steps[0];
-}
-
-function getLegacyTimeline(task: ActiveTaskItem, step?: TaskStep): TimelineEntry[] {
-  const prefix = step ? `${step.step_id} · ` : "";
-  const history = (task.activity ?? [])
-    .filter((text) => text.startsWith(prefix))
-    .map((text) => text.slice(prefix.length))
-    .filter(Boolean);
-  const messages = history.length > 0 ? history : step?.detail ? [step.detail] : [];
-  const status = step?.status ?? task.status;
-  return messages.map((title, index) => {
-    let appearance: TimelineEntry["status"] = "recorded";
-    if (index === messages.length - 1 && status === "running") appearance = "running";
-    if (index === messages.length - 1 && status === "failed") appearance = "error";
-    return { id: `activity-${index}`, title, status: appearance };
-  });
-}
-
-function getTaskResult(task: ActiveTaskItem, turn: ConversationTurn): string {
-  if (task.final_text?.trim()) return task.final_text;
-  if (["pending", "running", "held"].includes(task.status)) return "";
-  const reply = turn.extraReplies?.filter((item) => item.task_id === task.task_id && !item.approval_id).at(-1);
-  if (reply?.text) return reply.text;
-  if (turn.replyTaskId === task.task_id && turn.replyText) return turn.replyText;
-  return STATUS[task.status] ? task.one_line_status : "";
-}
-
-function ElapsedTime({ started }: { started: number }) {
-  const [now, setNow] = useState(Date.now);
-  useEffect(() => {
-    const timer = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(timer);
-  }, []);
-  const seconds = Math.max(0, Math.floor((now - started) / 1000));
-  const hours = Math.floor(seconds / 3600);
-  const clock = [hours, Math.floor(seconds / 60) % 60, seconds % 60]
-    .slice(hours > 0 ? 0 : 1)
-    .map((value) => String(value).padStart(2, "0"))
-    .join(":");
-  return (
-    <span className="inline-flex shrink-0 items-center gap-1 font-mono text-[11px] text-[var(--fg-secondary)]" aria-label={`已运行 ${seconds} 秒`}>
-      <Clock3 className="size-3" aria-hidden="true" />
-      {clock}
-    </span>
-  );
 }
 
 function WorkTicket({ request, step }: { request: string; step?: TaskStep }) {
@@ -313,6 +228,7 @@ function TaskLiveView({
   onJumpToApproval,
 }: TaskSelection & { visible: boolean; onJumpToApproval: (approvalId: string) => void }) {
   const drafts = useNeuralStore((s) => s.taskDrafts[task.task_id]);
+  const liveThinking = useNeuralStore((s) => s.taskThinking[task.task_id]);
   const openArtifactIndex = useNeuralStore((s) => s.focusedArtifactIndex);
   const focusedTaskId = useNeuralStore((s) => s.focusedTaskId);
   const clearFocusedArtifact = useNeuralStore((s) => s.clearFocusedArtifact);
@@ -343,6 +259,9 @@ function TaskLiveView({
   const stepId = step?.step_id;
   const result = step ? task.step_outputs?.[step.step_id] : taskResult;
   const draft = result ? "" : drafts?.[stepId ?? ""] ?? "";
+  const thinking = step
+    ? liveThinking?.[step.step_id] || task.step_thinking?.[step.step_id] || ""
+    : liveThinking?.[""] || task.thinking_text || "";
   const status = STATUS[task.status] ?? { label: "状态未知", tone: "neutral" as const };
   const started = Date.parse(task.started_at ?? "");
   const structured = feed.length > 0;
@@ -418,7 +337,10 @@ function TaskLiveView({
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col">
-      <div className="shrink-0 space-y-3 border-b border-[var(--border-subtle)] px-4 py-3.5">
+      <div className={cn(
+        "shrink-0 space-y-3 border-b border-[var(--border-subtle)] px-4 py-3.5",
+        task.status === "running" && "live-scanline"
+      )}>
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-2">
           <div className="flex min-w-0 items-center gap-2.5">
             <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]">
@@ -465,7 +387,7 @@ function TaskLiveView({
         </div>
 
         {/* Execution Summary Metrics Strip */}
-        <div className="grid grid-cols-4 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-[11px]">
+        <div className="grid grid-cols-4 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 px-3 py-2 text-[11px]">
           <div className="flex flex-col">
             <span className="text-[var(--fg-muted)]">当前状态</span>
             <span className="font-medium text-[var(--fg-primary)]">{status.label}</span>
@@ -556,6 +478,20 @@ function TaskLiveView({
                     </li>
                   ))}
                 </ol>
+              </section>
+            )}
+            {thinking && (
+              <section aria-label="思考过程" className="rounded-xl border border-[var(--border-subtle)] border-l-2 border-l-[var(--accent-primary)]/60 bg-[var(--bg-recessed)]/75 px-3 py-2.5 space-y-1.5">
+                <div className="flex items-center justify-between text-[11px]">
+                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
+                    <Brain className="size-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
+                    <span>{task.status === "running" && !result && !draft ? "正在思考…" : "思考过程"}</span>
+                  </span>
+                  <span className="font-mono text-[10px] text-[var(--fg-muted)] tabular-nums">{thinking.length} 字</span>
+                </div>
+                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--fg-secondary)]">
+                  {thinking}
+                </div>
               </section>
             )}
             {entries.length > 0 && <Timeline entries={entries} structured={structured} />}

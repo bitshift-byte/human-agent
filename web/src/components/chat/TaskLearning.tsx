@@ -37,7 +37,7 @@ interface Snapshot {
   skill_match?: Match;
   routing: {
     risk_profile?: Risk[]; reason?: string; organ_id?: string; candidates?: Candidate[];
-    intuition_item_ids?: string[]; intuition_chars?: number;
+    intuition_item_ids?: string[]; intuition_chars?: number; intuition_prompt?: string;
   };
   habits: Habit[];
 }
@@ -144,13 +144,22 @@ export function TaskLearning({ session, request, root, completed }: {
         {notice && <p role="status">{notice}</p>}
       </details>}
       <DecisionEvidence risks={route?.risk_profile} match={snapshot?.skill_match} />
-      {!!route?.intuition_item_ids?.length && (
+      {(!!route?.intuition_item_ids?.length || !!route?.intuition_prompt) && (
         <details>
           <summary className="cursor-pointer font-medium text-[var(--fg-primary)] tabular-nums">
-            事前直觉 · 命中 {route.intuition_item_ids.length} 条经验
+            事前直觉 · 命中 {route.intuition_item_ids?.length ?? 0} 条经验
             {route.intuition_chars != null && `（${route.intuition_chars} 字符）`}
           </summary>
-          <p className="mt-1.5 break-all text-[11px]">{route.intuition_item_ids.join("、")}</p>
+          {route.intuition_prompt && (
+            <pre className="mt-1.5 whitespace-pre-wrap break-words rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-2 font-mono text-[11px] leading-relaxed text-[var(--fg-primary)]">
+              {route.intuition_prompt}
+            </pre>
+          )}
+          {!!route.intuition_item_ids?.length && (
+            <p className="mt-1.5 break-all text-[11px] text-[var(--fg-muted)]">
+              依据编号：{route.intuition_item_ids.join("、")}
+            </p>
+          )}
         </details>
       )}
       {route?.reason && (

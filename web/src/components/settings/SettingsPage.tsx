@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { motion } from "motion/react";
 import {
   BellOff,
   BellRing,
@@ -16,8 +17,9 @@ import {
   RefreshCw,
   Server,
   ShieldCheck,
+  Users,
 } from "lucide-react";
-import { Badge, Button } from "@/components/ui/primitives";
+import { Badge, Button, Switch } from "@/components/ui/primitives";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { fetchJson, type SettingsTab, useNeuralStore } from "@/store/useNeuralStore";
 import { OrgansManagementPanel } from "@/components/organs/OrgansPage";
@@ -26,6 +28,7 @@ import { McpServersPanel } from "@/components/organs/McpServersPanel";
 import { SchedulesPanel } from "@/components/organs/SchedulesPanel";
 import { MemoryMarkdownPanel } from "@/components/organs/MemoryMarkdownPanel";
 import { ImGatewayPanel } from "@/components/organs/ImGatewayPanel";
+import { PeerSpacePanel } from "@/components/organs/PeerSpacePanel";
 import type {
   SystemAgentPolicySetting,
   SystemConnectionTestResult,
@@ -44,6 +47,7 @@ const EXTENSION_NAV_ITEMS: Array<{ id: SettingsTab; label: string; Icon: typeof 
   { id: "mcp", label: "MCP 工具服务", Icon: Server },
   { id: "schedules", label: "定时任务", Icon: Clock },
   { id: "memory", label: "记忆与维护", Icon: BookOpen },
+  { id: "peers", label: "同伴协作网络", Icon: Users },
   { id: "im", label: "IM 网关与通知", Icon: MessageSquare },
 ];
 
@@ -83,15 +87,22 @@ export function SettingsPage() {
     spinal_guard_enforced: true,
     trial_promotion_threshold: 2,
     skills_dirs: "",
+    fast_review_skip: false,
+    pre_dispatch_intuition: true,
   });
 
   const refreshState = useNeuralStore((s) => s.refreshState);
+  const pushToast = useNeuralStore((s) => s.pushToast);
   const registeredOrgans = useNeuralStore((s) => s.registeredOrgans);
   const focusDndMode = useNeuralStore((s) => s.focusDndMode);
   const deferredYellow = useNeuralStore((s) => s.deferredYellow);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
   const isSleeping = useNeuralStore((s) => s.isSleeping);
   const runSleepCycle = useNeuralStore((s) => s.runSleepCycle);
+  const nightlySleep = useNeuralStore((s) => s.nightlySleep);
+  const precompiler = useNeuralStore((s) => s.precompiler);
+  const semanticRetrievalEnabled = useNeuralStore((s) => s.semanticRetrievalEnabled);
+  const trustTiers = useNeuralStore((s) => s.trustTiers);
 
   const readyOrgansCount = registeredOrgans.filter((o) => o.available !== false).length;
 
@@ -198,13 +209,17 @@ export function SettingsPage() {
             worktree_backend: policyDraft.worktree_backend,
             auto_spawn: policyDraft.auto_spawn,
             skills_dirs: policyDraft.skills_dirs,
+            fast_review_skip: Boolean(policyDraft.fast_review_skip),
+            pre_dispatch_intuition: policyDraft.pre_dispatch_intuition !== false,
           },
         }),
       });
       hydrateSettings(updated);
       setSkillsRefreshKey((k) => k + 1);
       await refreshState();
-      setSaveToast(updated.restart_required ? "设置已保存（桌面端需重启生效）" : "设置已保存并热加载生效");
+      const msg = updated.restart_required ? "设置已保存（桌面端需重启生效）" : "设置已保存并热加载生效";
+      setSaveToast(msg);
+      pushToast(msg, "ok");
       window.setTimeout(() => setSaveToast(""), 3200);
     } catch (err) {
       setError(err instanceof Error ? err.message : "保存系统设置失败。");
@@ -237,13 +252,21 @@ export function SettingsPage() {
                       aria-selected={selected}
                       onClick={() => setTab(id)}
                       className={cn(
-                        "flex items-center justify-between gap-2 rounded-lg px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors duration-150 cursor-pointer lg:w-full",
+                        "relative flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors duration-150 cursor-pointer lg:w-full",
                         selected
-                          ? "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-[var(--shadow-card)]"
-                          : "border border-transparent text-[var(--fg-secondary)] hover:bg-[var(--bg-sidebar)] hover:text-[var(--fg-primary)]"
+                          ? "text-[var(--fg-primary)]"
+                          : "text-[var(--fg-secondary)] hover:bg-[var(--bg-sidebar)] hover:text-[var(--fg-primary)]"
                       )}
                     >
-                      <span className="flex items-center gap-2.5">
+                      {selected && (
+                        <motion.span
+                          layoutId="settings-active-nav"
+                          transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                          aria-hidden="true"
+                          className="absolute inset-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                        />
+                      )}
+                      <span className="relative z-10 flex items-center gap-2.5">
                         <Icon
                           className={cn("size-4 shrink-0", selected && "text-[var(--accent-primary)]")}
                           aria-hidden="true"
@@ -251,7 +274,7 @@ export function SettingsPage() {
                         <span>{label}</span>
                       </span>
                       {id === "agents" && registeredOrgans.length > 0 && (
-                        <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+                        <span className="relative z-10 font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
                           {readyOrgansCount}/{registeredOrgans.length}
                         </span>
                       )}
@@ -275,13 +298,21 @@ export function SettingsPage() {
                       aria-selected={selected}
                       onClick={() => setTab(id)}
                       className={cn(
-                        "flex items-center justify-between gap-2 rounded-lg px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors duration-150 cursor-pointer lg:w-full",
+                        "relative flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors duration-150 cursor-pointer lg:w-full",
                         selected
-                          ? "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-[var(--shadow-card)]"
-                          : "border border-transparent text-[var(--fg-secondary)] hover:bg-[var(--bg-sidebar)] hover:text-[var(--fg-primary)]"
+                          ? "text-[var(--fg-primary)]"
+                          : "text-[var(--fg-secondary)] hover:bg-[var(--bg-sidebar)] hover:text-[var(--fg-primary)]"
                       )}
                     >
-                      <span className="flex items-center gap-2.5">
+                      {selected && (
+                        <motion.span
+                          layoutId="settings-active-nav"
+                          transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                          aria-hidden="true"
+                          className="absolute inset-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                        />
+                      )}
+                      <span className="relative z-10 flex items-center gap-2.5">
                         <Icon
                           className={cn("size-4 shrink-0", selected && "text-[var(--accent-primary)]")}
                           aria-hidden="true"
@@ -290,7 +321,7 @@ export function SettingsPage() {
                       </span>
                       {id === "im" && focusDndMode && (
                         <span
-                          className="h-2 w-2 shrink-0 rounded-full bg-[var(--accent-primary)]"
+                          className="relative z-10 h-2 w-2 shrink-0 rounded-full bg-[var(--accent-primary)]"
                           title="免打扰已开启"
                         />
                       )}
@@ -321,7 +352,7 @@ export function SettingsPage() {
                   <section aria-label="API 密钥与模型" className="space-y-5">
                     <div className="flex flex-wrap items-start justify-between gap-3">
                       <div className="space-y-1">
-                        <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+                        <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
                           API 密钥与模型路由
                         </h2>
                         <p className="text-[13px] text-[var(--fg-secondary)]">
@@ -555,7 +586,7 @@ export function SettingsPage() {
                 {tab === "agents" && (
                   <section aria-label="专员管理" className="space-y-6">
                     <div className="space-y-1">
-                      <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+                      <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
                         专员管理与隔离策略
                       </h2>
                       <p className="text-[13px] text-[var(--fg-secondary)]">
@@ -566,7 +597,7 @@ export function SettingsPage() {
                     <OrgansManagementPanel />
 
                     <div className="space-y-3 pt-2">
-                      <h3 className="font-serif text-[19px] font-medium tracking-[-0.01em] text-[var(--fg-primary)]">
+                      <h3 className="text-[17px] font-semibold tracking-[-0.015em] text-[var(--fg-primary)]">
                         全局策略与隔离配置
                       </h3>
 
@@ -601,6 +632,7 @@ export function SettingsPage() {
                           >
                             <option value="auto">auto（自动选择最佳隔离）</option>
                             <option value="native">native（原生受限沙箱）</option>
+                            <option value="microvm">microvm（Python 微沙箱）</option>
                             <option value="docker">docker（容器隔离）</option>
                           </select>
                         </div>
@@ -657,6 +689,62 @@ export function SettingsPage() {
                             {policyDraft.trial_promotion_threshold} 次验收
                           </span>
                         </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-4 p-5">
+                          <div className="space-y-0.5">
+                            <label htmlFor="policy-intuition" className="block text-sm font-semibold text-[var(--fg-primary)]">
+                              事前直觉注入（System 2 → System 1）
+                            </label>
+                            <p className="text-xs text-[var(--fg-secondary)]">
+                              派单前自动编译高频避坑规则与已验证经验注入专员上下文。
+                            </p>
+                          </div>
+                          <Switch
+                            id="policy-intuition"
+                            checked={policyDraft.pre_dispatch_intuition !== false}
+                            onCheckedChange={(checked) => setPolicyDraft((p) => ({ ...p, pre_dispatch_intuition: checked }))}
+                          />
+                        </div>
+
+                        <div className="flex flex-wrap items-center justify-between gap-4 p-5">
+                          <div className="space-y-0.5">
+                            <label htmlFor="policy-fast-review" className="block text-sm font-semibold text-[var(--fg-primary)]">
+                              快通道免复核
+                            </label>
+                            <p className="text-xs text-[var(--fg-secondary)]">
+                              对低风险且客观验收已通过的交付跳过额外大模型复核，降低时延与费用。
+                            </p>
+                          </div>
+                          <Switch
+                            id="policy-fast-review"
+                            checked={Boolean(policyDraft.fast_review_skip)}
+                            onCheckedChange={(checked) => setPolicyDraft((p) => ({ ...p, fast_review_skip: checked }))}
+                          />
+                        </div>
+
+                        {trustTiers.length > 0 && (
+                          <details className="p-5 text-xs">
+                            <summary className="cursor-pointer text-sm font-semibold text-[var(--fg-primary)]">
+                              渐进信任分级策略（Tier 0–3）
+                            </summary>
+                            <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
+                              {trustTiers.map((tier) => (
+                                <div key={tier.tier} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 space-y-1">
+                                  <div className="flex flex-wrap items-center justify-between gap-1.5">
+                                    <span className="font-semibold text-[var(--fg-primary)]">{tier.label}</span>
+                                    <Badge tone={tier.require_approval ? "warn" : "ok"}>
+                                      {tier.require_approval ? "需授权/审批" : "自动放行"}
+                                    </Badge>
+                                  </div>
+                                  <p className="text-[var(--fg-secondary)]">{tier.summary}</p>
+                                  <p className="font-mono text-[10px] text-[var(--fg-muted)] break-all">
+                                    {tier.operations.join("、")}
+                                  </p>
+                                </div>
+                              ))}
+                            </div>
+                          </details>
+                        )}
                       </div>
                     </div>
                   </section>
@@ -666,7 +754,7 @@ export function SettingsPage() {
                 {tab === "skills" && (
                   <section aria-label="外部技能设置" className="space-y-5">
                     <div className="space-y-1">
-                      <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+                      <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
                         外部技能 (SKILL.md)
                       </h2>
                       <p className="text-[13px] text-[var(--fg-secondary)]">
@@ -701,7 +789,7 @@ export function SettingsPage() {
                 {tab === "mcp" && (
                   <section aria-label="MCP 工具服务设置" className="space-y-5">
                     <div className="space-y-1">
-                      <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+                      <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
                         MCP 工具服务
                       </h2>
                       <p className="text-[13px] text-[var(--fg-secondary)]">
@@ -717,7 +805,7 @@ export function SettingsPage() {
                 {tab === "schedules" && (
                   <section aria-label="定时任务设置" className="space-y-5">
                     <div className="space-y-1">
-                      <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+                      <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
                         定时任务 (Cron)
                       </h2>
                       <p className="text-[13px] text-[var(--fg-secondary)]">
@@ -733,7 +821,7 @@ export function SettingsPage() {
                 {tab === "memory" && (
                   <section aria-label="记忆与维护" className="space-y-5">
                     <div className="space-y-1">
-                      <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+                      <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
                         记忆文件与整理维护
                       </h2>
                       <p className="text-[13px] text-[var(--fg-secondary)]">
@@ -781,7 +869,114 @@ export function SettingsPage() {
                       </div>
                     </div>
 
+                    {/* Nightly APScheduler & Dual Receipts */}
+                    <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
+                      <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-xs shadow-[var(--shadow-card)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[var(--fg-primary)]">夜间复盘排程（APScheduler）</span>
+                          <Badge tone={nightlySleep?.enabled ? "ok" : "neutral"}>
+                            {nightlySleep?.enabled ? "已开启" : "未开启"}
+                          </Badge>
+                        </div>
+                        {nightlySleep ? (
+                          <>
+                            <p className="text-[var(--fg-secondary)]">
+                              计划时间：每日 {nightlySleep.schedule_time}（{nightlySleep.timezone}）
+                            </p>
+                            {nightlySleep.next_run_at && (
+                              <p className="font-mono text-[11px] text-[var(--fg-muted)]">
+                                下次触发：{nightlySleep.next_run_at.slice(0, 19).replace("T", " ")}
+                              </p>
+                            )}
+                            {nightlySleep.last_occurrence ? (
+                              <div className="rounded-xl bg-[var(--bg-sidebar)] p-3 space-y-1 text-[var(--fg-secondary)]">
+                                <div className="flex items-center justify-between gap-2">
+                                  <span className="font-mono text-[var(--fg-primary)]">
+                                    周期 {nightlySleep.last_occurrence.night}
+                                  </span>
+                                  <Badge
+                                    tone={
+                                      nightlySleep.last_occurrence.state === "succeeded"
+                                        ? "ok"
+                                        : nightlySleep.last_occurrence.state === "failed"
+                                        ? "danger"
+                                        : "warn"
+                                    }
+                                  >
+                                    {nightlySleep.last_occurrence.state === "succeeded"
+                                      ? "成功"
+                                      : nightlySleep.last_occurrence.state === "failed"
+                                      ? "失败"
+                                      : nightlySleep.last_occurrence.state === "deferred"
+                                      ? "已顺延"
+                                      : "执行中"}
+                                  </Badge>
+                                </div>
+                                <p className="tabular-nums">
+                                  尝试 {nightlySleep.last_occurrence.attempts} 次 · 更新于{" "}
+                                  {nightlySleep.last_occurrence.updated_at.slice(0, 19).replace("T", " ")}
+                                </p>
+                                {nightlySleep.last_occurrence.detail && <p>{nightlySleep.last_occurrence.detail}</p>}
+                              </div>
+                            ) : (
+                              <p className="text-[var(--fg-muted)]">尚无夜间复盘回执记录。</p>
+                            )}
+                          </>
+                        ) : (
+                          <p className="text-[var(--fg-muted)]">暂无夜间排程状态。</p>
+                        )}
+                      </div>
+
+                      <div className="space-y-2.5 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-5 text-xs shadow-[var(--shadow-card)]">
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <span className="text-sm font-semibold text-[var(--fg-primary)]">睡眠预编译与语义检索</span>
+                          <Badge tone={semanticRetrievalEnabled ? "ok" : "neutral"}>
+                            {semanticRetrievalEnabled ? "ONNX 语义检索" : "混合检索"}
+                          </Badge>
+                        </div>
+                        <p className="text-[var(--fg-secondary)]">
+                          本地语义编码器：{semanticRetrievalEnabled ? "已加载（HUMAN_AGENT_LOCAL_ENCODER）" : "未配置，使用标准 FTS5 + 混合检索"}
+                        </p>
+                        {precompiler?.compiled ? (
+                          <div className="rounded-xl bg-[var(--bg-sidebar)] p-3 space-y-1.5 text-[var(--fg-secondary)]">
+                            <div className="font-mono text-[10px] text-[var(--fg-muted)]">
+                              最近预编译：{precompiler.compiled_at?.slice(0, 19).replace("T", " ") ?? "—"}
+                            </div>
+                            {precompiler.map && <p className="line-clamp-2">{precompiler.map}</p>}
+                            {precompiler.rules && <p className="line-clamp-2">{precompiler.rules}</p>}
+                            {precompiler.pitfalls && <p className="line-clamp-2 text-[var(--status-warn)]">{precompiler.pitfalls}</p>}
+                          </div>
+                        ) : (
+                          <p className="text-[var(--fg-muted)]">尚未生成工作区预编译摘要，点击上方「立即整理记忆」即可构建。</p>
+                        )}
+                        {nightlySleep?.peer_archive && (
+                          <p className="border-t border-[var(--border-subtle)] pt-2 text-[11px] text-[var(--fg-muted)]">
+                            同伴归档排程：{nightlySleep.peer_archive.enabled ? "已开启" : "已暂停"}
+                            {nightlySleep.peer_archive.last_occurrence
+                              ? ` · 最近 ${nightlySleep.peer_archive.last_occurrence.night}（${nightlySleep.peer_archive.last_occurrence.state}）`
+                              : " · 尚无回执"}
+                          </p>
+                        )}
+                      </div>
+                    </div>
+
                     <MemoryMarkdownPanel />
+                  </section>
+                )}
+
+                {/* Panel 7: 同伴协作网络 */}
+                {tab === "peers" && (
+                  <section aria-label="同伴协作网络" className="space-y-5">
+                    <div className="space-y-1">
+                      <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
+                        同伴协作网络
+                      </h2>
+                      <p className="text-[13px] text-[var(--fg-secondary)]">
+                        查看共享协作空间连接状态、本机身份、在线同伴能力及夜间同伴归档回执。
+                      </p>
+                    </div>
+
+                    <PeerSpacePanel />
                   </section>
                 )}
 
@@ -789,7 +984,7 @@ export function SettingsPage() {
                 {tab === "im" && (
                   <section aria-label="IM 网关与通知" className="space-y-5">
                     <div className="space-y-1">
-                      <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+                      <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
                         IM 网关与通知偏好
                       </h2>
                       <p className="text-[13px] text-[var(--fg-secondary)]">
@@ -834,9 +1029,9 @@ export function SettingsPage() {
         </div>
       </main>
 
-      {/* Bottom-Right Save Bar for system config tabs */}
+      {/* Bottom-Right Frosted Save Bar for system config tabs */}
       {showSaveFooter && (
-        <footer className="flex shrink-0 items-center justify-end gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-app)] px-6 py-3.5 sm:px-8">
+        <footer className="flex shrink-0 items-center justify-end gap-3 border-t border-[var(--border-subtle)] bg-[var(--bg-app)]/85 px-6 py-3.5 backdrop-blur-md sm:px-8">
           {saveToast && (
             <span
               role="status"
@@ -845,15 +1040,17 @@ export function SettingsPage() {
               {saveToast}
             </span>
           )}
-          <button
+          <Button
             type="button"
+            variant="primary"
+            size="md"
             disabled={loading || saving || !snapshot}
             onClick={() => void handleSaveAll()}
-            className="inline-flex h-9 items-center justify-center gap-2 rounded-lg bg-[var(--accent-tertiary)] px-5 text-[13px] font-medium text-white transition-opacity duration-150 hover:opacity-90 disabled:cursor-not-allowed disabled:opacity-45 dark:text-[#003641] cursor-pointer"
+            className="px-5"
           >
             {saving && <Loader2 className="size-3.5 animate-spin" aria-hidden="true" />}
             <span>保存设置</span>
-          </button>
+          </Button>
         </footer>
       )}
     </div>

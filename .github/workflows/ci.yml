@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  python-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.11.18"
+      - name: Install native sandbox dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bubblewrap
+      - name: Sync locked Python environment
+        run: uv sync --frozen --python 3.13
+      - name: Run architecture guardrails
+        run: env -u OPENAI_API_KEY uv run --no-sync python -m unittest tests/test_architecture_guardrails.py -v
+      - name: Run Python test suite
+        run: env -u OPENAI_API_KEY uv run --no-sync python -m unittest discover -s tests -v
+
+  web-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: web/package-lock.json
+      - name: Install web dependencies
+        run: npm --prefix web ci
+      - name: Typecheck web workspace
+        run: npm --prefix web run typecheck
+      - name: Build web workspace
+        run: npm --prefix web run build
+
+  desktop-rust-checks:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install native Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Run desktop shell Rust tests
+        run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml

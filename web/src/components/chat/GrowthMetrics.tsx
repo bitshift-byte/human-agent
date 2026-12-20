@@ -35,9 +35,29 @@ type MetricKey = keyof typeof labels;
 type Metric = { numerator: number | null; value: number | null; samples: number; target: number; target_kind: "relative" | "absolute_gt" | "absolute_gte";
   applicable?: number; missing?: Record<string, number>;
 };
+type OfflineEvalCase = {
+  id: string;
+  dimension: string;
+  passed: boolean;
+  latency_ms?: number;
+  detail?: string;
+};
+type OfflineEvalReport = {
+  mode: string;
+  generated_at: string;
+  total: number;
+  passed: number;
+  pass_rate: number;
+  p50_latency_ms: number;
+  p95_latency_ms: number;
+  max_context_assembly_ms: number;
+  cases: OfflineEvalCase[];
+  history_count: number;
+};
 type Metrics = {
   turns: number; turn_limit: number; assessed_tasks: number; unassessed_tasks: number; visible_notices: number;
   metrics: Record<MetricKey, Metric>;
+  offline_report?: OfflineEvalReport | null;
   phase78?: {methods:number; lessons:number; active:number; observed:number; forecasts:number};
   phase67?: {sources:number; completed:number; cleanups:number; checked:number; reviews:number; skills:number};
   phase6?: { enabled:boolean; training:boolean; previews:number; facts:number; nights:number; candidates:number;
@@ -80,7 +100,7 @@ export function GrowthMetrics({ sessionId }: { sessionId: string }) {
     void fetchJson<ShadowSnapshot>("/api/shadow", { signal })
       .then((snap) => { if (!signal.aborted) setShadow(snap); })
       .catch(() => { if (!signal.aborted) setShadow(null); });
-    void fetchJson<{ status: StatusSnapshot }>("/api/state", { signal })
+    void fetchJson<{ status: StatusSnapshot }>("/api/state?" + new URLSearchParams({ session_id: sessionId }), { signal })
       .then((snap) => { if (!signal.aborted) setBrainStatus(snap.status); })
       .catch(() => { if (!signal.aborted) setBrainStatus(null); });
     return () => controller.abort();
@@ -149,12 +169,28 @@ export function GrowthMetrics({ sessionId }: { sessionId: string }) {
         {shadowNotice && <p role="status">{shadowNotice}</p>}
       </div>
       {brainStatus && (
-        <div className="space-y-1 rounded-lg bg-[var(--bg-hover)] p-3 tabular-nums" data-testid="brain-runtime-card">
+        <div className="space-y-1.5 rounded-lg bg-[var(--bg-hover)] p-3 tabular-nums" data-testid="brain-runtime-card">
           <h4 className="font-medium text-[var(--fg-primary)]">大脑运行态</h4>
           <p>
             事前直觉：{brainStatus.pre_dispatch_intuition_enabled === false ? "已关闭" : "已开启"}
             {" · "}
             快通道：{brainStatus.fast_review_skip ? "已开启" : "已关闭"}
+          </p>
+          <p>
+            上下文模式：{brainStatus.context_epoch_mode === "on" ? "锯齿免压缩" : brainStatus.context_epoch_mode === "shadow" ? "影子对照" : "传统窗口"}
+            {brainStatus.context_window && (
+              <>
+                {" · "}窗口 {(brainStatus.context_window.model_window / 1000).toFixed(0)}k
+                （基线 {(brainStatus.context_window.base_budget / 1000).toFixed(1)}k / 高水位 {(brainStatus.context_window.high_water / 1000).toFixed(1)}k）
+              </>
+            )}
+          </p>
+          <p>
+            本地 ONNX 语义检索：{brainStatus.semantic_retrieval_enabled ? "已启用" : "未配置（回退混合检索）"}
+            {" · "}
+            睡眠预编译：{brainStatus.precompiler?.compiled
+              ? (brainStatus.precompiler.compiled_at ? brainStatus.precompiler.compiled_at.slice(0, 19).replace("T", " ") : "已编译")
+              : "未编译"}
           </p>
           {brainStatus.model_tiers && Object.keys(brainStatus.model_tiers).length > 0 && (
             <p>
@@ -165,6 +201,85 @@ export function GrowthMetrics({ sessionId }: { sessionId: string }) {
             <p>
               记忆漏斗：{Object.entries(brainStatus.latest_memory_funnel).map(([k, v]) => `${k}=${v}`).join(" · ")}
             </p>
+          )}
+        </div>
+      )}
+      {brainStatus?.trust_tiers && brainStatus.trust_tiers.length > 0 && (
+        <details className="space-y-2 rounded-lg bg-[var(--bg-hover)] p-3">
+          <summary className="cursor-pointer font-medium text-[var(--fg-primary)]">
+            渐进信任分级（Tier 0–3）
+          </summary>
+          <div className="mt-2 space-y-2">
+            {brainStatus.trust_tiers.map((tier) => (
+              <div key={tier.tier} className="space-y-0.5 border-t border-[var(--border-subtle)] pt-2 first:border-t-0 first:pt-0">
+                <div className="flex flex-wrap items-center justify-between gap-1">
+                  <span className="font-medium text-[var(--fg-primary)]">{tier.label}</span>
+                  <span className="text-[11px]">{tier.require_approval ? "需授权/审批" : "免打扰自动"}</span>
+                </div>
+                <p className="text-[11px]">{tier.summary}</p>
+                <p className="font-mono text-[10px] text-[var(--fg-muted)] break-all">
+                  {tier.operations.join("、")}
+                </p>
+              </div>
+            ))}
+          </div>
+        </details>
+      )}
+      {data && (
+        <div className="space-y-1.5 rounded-lg bg-[var(--bg-hover)] p-3 tabular-nums" data-testid="offline-eval-card">
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h4 className="font-medium text-[var(--fg-primary)]">离线基准评估报告</h4>
+            {data.offline_report && (
+              <span className="text-[11px]">
+                历史 {data.offline_report.history_count} 份
+              </span>
+            )}
+          </div>
+          {data.offline_report ? (
+            <>
+              <p>
+                通过 <strong className="text-[var(--fg-primary)]">{data.offline_report.passed}/{data.offline_report.total}</strong>
+                {" "}（{(data.offline_report.pass_rate * 100).toFixed(1)}%）
+                · 模式 {data.offline_report.mode}
+              </p>
+              <p>
+                P50 {data.offline_report.p50_latency_ms.toFixed(1)} ms
+                {" · "}P95 {data.offline_report.p95_latency_ms.toFixed(1)} ms
+                {" · "}最大上下文装配 {data.offline_report.max_context_assembly_ms.toFixed(2)} ms
+              </p>
+              {data.offline_report.generated_at && (
+                <p className="text-[11px] text-[var(--fg-muted)]">
+                  生成于 {data.offline_report.generated_at.slice(0, 19).replace("T", " ")} UTC
+                </p>
+              )}
+              {data.offline_report.cases.length > 0 && (
+                <details className="pt-1">
+                  <summary className="cursor-pointer text-[var(--fg-primary)]">
+                    查看 {data.offline_report.cases.length} 项用例明细
+                  </summary>
+                  <ul className="mt-2 max-h-60 space-y-1 overflow-y-auto text-[11px]">
+                    {data.offline_report.cases.map((c) => (
+                      <li key={c.id} className="flex flex-wrap items-baseline justify-between gap-2 border-t border-[var(--border-subtle)] pt-1">
+                        <span className="min-w-0">
+                          <span className={c.passed ? "text-[var(--status-ok)]" : "text-[var(--status-danger)]"}>
+                            {c.passed ? "通过" : "失败"}
+                          </span>
+                          {" · "}
+                          <span className="font-mono text-[var(--fg-primary)]">{c.id}</span>
+                          {c.dimension && <span className="text-[var(--fg-muted)]">（{c.dimension}）</span>}
+                          {c.detail && <span className="block text-[var(--fg-muted)]">{c.detail}</span>}
+                        </span>
+                        {c.latency_ms != null && (
+                          <span className="shrink-0 font-mono text-[var(--fg-muted)]">{c.latency_ms.toFixed(1)} ms</span>
+                        )}
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+            </>
+          ) : (
+            <p className="text-[var(--fg-muted)]">暂无离线基准评估报告（data/logs/eval/latest.json）。</p>
           )}
         </div>
       )}

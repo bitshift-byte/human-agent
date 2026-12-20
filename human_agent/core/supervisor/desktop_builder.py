@@ -382,6 +382,10 @@ class DesktopBuilder:
                 self._anchored_topics.popitem(last=False)
         elif switched or not self._topic or not self._continues_topic(current_input):
             self._topic = uuid4().hex
+        if route is None and current_input.strip() and not _GREETING.fullmatch(current_input.strip()):
+            meta = self._topic_meta.setdefault(self._topic, {"topic": "", "goal": ""})
+            if not meta["goal"]:
+                meta["goal"] = _one_line(current_input, 160)
         organ_catalog = [
             {
                 "organ_id": org.organ_id,

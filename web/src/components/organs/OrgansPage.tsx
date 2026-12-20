@@ -59,10 +59,10 @@ function OrganCard({
   return (
     <article
       className={cn(
-        "flex h-full min-w-0 flex-col justify-between gap-4 rounded-xl border p-5 transition-colors duration-150",
+        "flex h-full min-w-0 flex-col justify-between gap-4 rounded-2xl border p-5 transition-all duration-150",
         archived
-          ? "border-[var(--border-subtle)] bg-[var(--bg-sidebar)]"
-          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)] hover:border-[var(--border-strong)]"
+          ? "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] opacity-85"
+          : "border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)] hover:-translate-y-0.5 hover:border-[var(--accent-primary)]/40 hover:shadow-[var(--shadow-dock)]"
       )}
     >
       <div className="min-w-0 space-y-2.5">

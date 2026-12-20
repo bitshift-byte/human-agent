@@ -3,12 +3,18 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import re
+from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 import numpy as np
 from openai import OpenAI
+
+_LOG = logging.getLogger(__name__)
+_LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
 
 # Lightweight semantic synonym anchors bridging common Chinese/English workplace paraphrases
 SEMANTIC_CONCEPT_CLUSTERS: list[tuple[str, tuple[str, ...]]] = [
@@ -30,7 +36,12 @@ def semantic_cluster_ids(text: str) -> list[str]:
 
 
 class HybridEmbeddingProvider:
-    """Uses `openai.OpenAI().embeddings` when `OPENAI_EMBEDDING_MODEL` is set; otherwise local NumPy 512-d semantic vectors."""
+    """Uses `openai.OpenAI().embeddings` when `OPENAI_EMBEDDING_MODEL` is set; otherwise local NumPy 512-d semantic vectors.
+
+    Supports an independent embedding gateway via `OPENAI_EMBEDDING_BASE_URL` and
+    `OPENAI_EMBEDDING_API_KEY` (falling back to `OPENAI_BASE_URL` / `OPENAI_API_KEY`).
+    Loopback URLs (e.g. Ollama) work without an API key when `OPENAI_EMBEDDING_MODEL` is set.
+    """
 
     def __init__(
         self,
@@ -42,11 +53,29 @@ class HybridEmbeddingProvider:
         self._embed_model = (
             embedding_model if embedding_model is not None else os.getenv("OPENAI_EMBEDDING_MODEL", "")
         ).strip()
-        self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
-        self._base_url = (
-            base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
-        ).rstrip("/")
+        raw_base_url = (
+            base_url
+            if base_url is not None
+            else (
+                os.getenv("OPENAI_EMBEDDING_BASE_URL", "").strip()
+                or os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
+            )
+        )
+        self._base_url = raw_base_url.rstrip("/")
+        raw_api_key = (
+            api_key
+            if api_key is not None
+            else (
+                os.getenv("OPENAI_EMBEDDING_API_KEY", "").strip()
+                or os.getenv("OPENAI_API_KEY", "")
+            )
+        )
+        self._api_key = raw_api_key.strip()
+        if not self._api_key and self._embed_model and urlsplit(self._base_url).hostname in _LOOPBACK_HOSTS:
+            self._api_key = "local"
         self._dim = dim
+        self._fallback_count = 0
+        self._last_error = ""
         self._client: OpenAI | None = None
         if self._embed_model and self._api_key:
             self._client = OpenAI(
@@ -59,6 +88,16 @@ class HybridEmbeddingProvider:
     def dimension(self) -> int:
         return self._dim
 
+    def status(self) -> dict[str, Any]:
+        """Read-only embedding backend health summary (never exposes API keys)."""
+        return {
+            "backend": "remote" if self._client is not None else "hash_fallback",
+            "model": self._embed_model or "local-hash-512",
+            "base_url": self._base_url if self._client is not None else "local",
+            "fallback_count": self._fallback_count,
+            "last_error": self._last_error,
+        }
+
     def embed_one(self, text: str) -> bytes:
         if self._client is not None:
             try:
@@ -68,8 +107,13 @@ class HybridEmbeddingProvider:
                 if norm > 0:
                     vec = vec / norm
                 return vec.tobytes()
-            except Exception:
-                pass
+            except Exception as exc:
+                self._fallback_count += 1
+                self._last_error = f"{type(exc).__name__}"
+                _LOG.warning(
+                    "Remote embedding request failed (%s); falling back to local hash vector",
+                    type(exc).__name__,
+                )
         return self._local_semantic_vec(text).tobytes()
 
     def similarity_scores(self, query_blob: bytes, candidate_blobs: list[bytes]) -> list[float]:

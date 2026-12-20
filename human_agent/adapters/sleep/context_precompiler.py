@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 from collections import Counter
 from collections.abc import Callable
 from pathlib import Path
@@ -11,6 +12,8 @@ from pathlib import Path
 from human_agent.contracts import WorkspaceBrief, utc_now_iso
 from human_agent.core.memory import HippocampalMemoryEngine
 from human_agent.core.skill_evolution import extract_trace_evidence
+
+_LOG = logging.getLogger(__name__)
 
 _IGNORED_DIRS = frozenset({
     ".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".pytest_cache",
@@ -138,6 +141,7 @@ class SleepContextPrecompiler:
             try:
                 digest = self._summary_refiner(brief)
             except Exception:
+                _LOG.warning("Context precompiler digest failed", exc_info=True)
                 digest = None
             if isinstance(digest, str):
                 clean = " ".join(digest.split())[:400]

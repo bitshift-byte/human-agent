@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shlex
+from collections.abc import Collection
 from pathlib import PurePosixPath
 
 _FILES = r"pdf|docx?|xlsx?|md|txt|csv|json|ya?ml|log|py|sh|js|ts|go|rs|java|toml"
@@ -24,6 +25,11 @@ _SOURCE_AFTER_OUTPUT = re.compile(
 _SOURCE_SUFFIX = re.compile(r"(?:原文|原始文件|全文|文件内容|文档|文件|材料|相关条款)+$")
 _FILE_PREFIX = re.compile(r"^(?:请|先|再|阅读|读取|查找|打开|查看|核对|分析|执行|运行|位于|中的|的)+")
 _URL = re.compile(r"https?://[^\s<>\"'（）()【】《》]+")
+_DIR_REF = re.compile(r"(?<![\w:/])((?:[\w.-]+/)+)(?![\w.-])")
+_BROAD_SCOPE_HINT = re.compile(
+    r"(?:工作区|目录|近\s*\d+\s*天|本周|研发记录|开发记录|交付物|项目资料|会话记录|任务记录|任务回执|git\s*log|日志|文档|等(?:\)|）|$)|、)",
+    re.I,
+)
 _BARE_COMMAND = re.compile(
     r"(?:运行|执行)(?:一下|以下|这条)?(?:命令|脚本)?[：:\s]*([a-zA-Z./][^。；，,！!\n]*)|"
     r"\b(?:run|execute)(?: the command)?[ :]+([a-zA-Z./][^,;!\n]*)", re.I,
@@ -135,3 +141,27 @@ def has_source_identity(source: str, label: str) -> bool:
     title = re.split(r"(?:以及|和|或|及|中的|的)", label, maxsplit=1)[0]
     expected = _SOURCE_SUFFIX.sub("", title.strip("《》「」 `"))
     return len(expected) >= 2 and expected.casefold() in name.casefold()
+
+
+def directory_references(text: str) -> set[str]:
+    return {
+        m.lstrip("/")
+        for m in _DIR_REF.findall(_URL.sub("", text))
+        if m and not m.startswith("http")
+    }
+
+
+def source_in_directories(source: str, directories: Collection[str]) -> bool:
+    src = source.lstrip("/")
+    return any(
+        src.startswith(d.lstrip("/").rstrip("/") + "/")
+        for d in directories
+        if d and d.strip("/")
+    )
+
+
+def is_broad_source_scope(label: str) -> bool:
+    cleaned = label.strip()
+    if not cleaned:
+        return False
+    return bool(directory_references(cleaned) or _BROAD_SCOPE_HINT.search(cleaned))

@@ -182,15 +182,21 @@ class WorkspaceSystemSettings:
         workspace_dir: Path,
         *,
         on_llm_reconfigured: Callable[[str | None, str | None, str | None], None] | None = None,
+        on_policy_updated: Callable[[dict[str, Any]], None] | None = None,
         desktop_settings: RuntimeSettingsPort | None = None,
         provider_status: Callable[[], str] | None = None,
     ) -> None:
         self._workspace_dir = workspace_dir.resolve()
         self._env_path = self._workspace_dir / ".env"
         self._on_llm_reconfigured = on_llm_reconfigured
+        self._on_policy_updated = on_policy_updated
         self._desktop_settings = desktop_settings
         self._provider_status = provider_status
         self._lock = RLock()
+
+    def set_policy_callback(self, callback: Callable[[dict[str, Any]], None] | None) -> None:
+        with self._lock:
+            self._on_policy_updated = callback
 
     def _read_provider(self, spec: _ProviderEnvSpec) -> dict[str, Any]:
         if spec.provider_id == "primary" and self._desktop_settings is not None:
@@ -275,6 +281,11 @@ class WorkspaceSystemSettings:
             if auto_spawn not in _AUTO_SPAWN_CHOICES:
                 auto_spawn = "auto"
             skills_dirs = os.getenv("HUMAN_AGENT_SKILLS_DIRS", "").strip()
+            fast_review_skip = os.getenv("HUMAN_AGENT_FAST_REVIEW", "").strip().lower() in {"1", "true", "yes", "on"}
+            pre_dispatch_intuition = (
+                os.getenv("HUMAN_AGENT_PRE_DISPATCH_INTUITION", "1").strip().lower()
+                not in {"0", "false", "no", "off"}
+            )
             active_provider = self._provider_status() if self._provider_status else ""
 
             return {
@@ -288,6 +299,8 @@ class WorkspaceSystemSettings:
                     "spinal_guard_enforced": True,
                     "trial_promotion_threshold": 2,
                     "skills_dirs": skills_dirs,
+                    "fast_review_skip": fast_review_skip,
+                    "pre_dispatch_intuition": pre_dispatch_intuition,
                 },
             }
 
@@ -359,6 +372,7 @@ class WorkspaceSystemSettings:
                         if pid == "primary":
                             primary_reconfig["api_key"] = secret_val
 
+            policy_updates: dict[str, Any] = {}
             policy_in = changes.get("agent_policy")
             if policy_in is not None:
                 if not isinstance(policy_in, dict):
@@ -366,7 +380,7 @@ class WorkspaceSystemSettings:
                 if "sandbox" in policy_in:
                     sb = _validate_text(policy_in["sandbox"], field_name="沙箱模式", max_len=32).lower()
                     if sb not in _SANDBOX_CHOICES:
-                        raise ValueError("请选择有效的沙箱模式（auto / native / docker）。")
+                        raise ValueError("请选择有效的沙箱模式（auto / native / microvm / docker）。")
                     if self._desktop_settings is not None:
                         res = self._desktop_settings.save({"sandbox": sb})
                         restart_required = restart_required or bool(res.get("restart_required"))
@@ -389,6 +403,20 @@ class WorkspaceSystemSettings:
                     dirs_val = _validate_text(policy_in["skills_dirs"], field_name="技能扫描目录", max_len=2048)
                     env_updates["HUMAN_AGENT_SKILLS_DIRS"] = dirs_val or None
 
+                if "fast_review_skip" in policy_in:
+                    if not isinstance(policy_in["fast_review_skip"], bool):
+                        raise ValueError("快通道免复核开关必须是布尔值。")
+                    env_updates["HUMAN_AGENT_FAST_REVIEW"] = "1" if policy_in["fast_review_skip"] else "0"
+                    policy_updates["fast_review_skip"] = policy_in["fast_review_skip"]
+
+                if "pre_dispatch_intuition" in policy_in:
+                    if not isinstance(policy_in["pre_dispatch_intuition"], bool):
+                        raise ValueError("事前直觉开关必须是布尔值。")
+                    env_updates["HUMAN_AGENT_PRE_DISPATCH_INTUITION"] = (
+                        "1" if policy_in["pre_dispatch_intuition"] else "0"
+                    )
+                    policy_updates["pre_dispatch_intuition"] = policy_in["pre_dispatch_intuition"]
+
             if env_updates:
                 for key, val in env_updates.items():
                     if val is None:
@@ -397,6 +425,9 @@ class WorkspaceSystemSettings:
                         os.environ[key] = val
                 if self._desktop_settings is None:
                     _update_dotenv(self._env_path, env_updates)
+
+            if policy_updates and self._on_policy_updated is not None:
+                self._on_policy_updated(policy_updates)
 
             if primary_reconfig and self._on_llm_reconfigured is not None:
                 self._on_llm_reconfigured(

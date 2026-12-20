@@ -123,14 +123,23 @@ class TaskTextFilter:
         self._buf = ""
 
     def feed(self, text: str) -> str:
+        visible, _ = self.feed_parts(text)
+        return visible
+
+    def feed_parts(self, text: str) -> tuple[str, str]:
         self._buf += text
         visible: list[str] = []
+        thinking: list[str] = []
         while self._buf:
             if self._in_think:
                 end = _THINK_CLOSE.search(self._buf)
                 if end is None:
-                    self._buf = self._buf[-7:]
+                    # Keep the last 7 chars in case </think> is split across chunks.
+                    if len(self._buf) > 7:
+                        thinking.append(self._buf[:-7])
+                        self._buf = self._buf[-7:]
                     break
+                thinking.append(self._buf[:end.start()])
                 self._buf = self._buf[end.end():]
                 self._in_think = False
                 continue
@@ -147,7 +156,7 @@ class TaskTextFilter:
                 break
             visible.append(self._buf)
             self._buf = ""
-        return "".join(visible)
+        return "".join(visible), "".join(thinking)
 
     def finish(self) -> str:
         tail = "" if self._in_think else self._buf

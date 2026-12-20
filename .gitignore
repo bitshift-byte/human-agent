@@ -14,3 +14,5 @@ desktop/src-tauri/engine/
 desktop/src-tauri/binaries/
 desktop/src-tauri/gen/
 .alma-snapshots
+output/
+tmp/

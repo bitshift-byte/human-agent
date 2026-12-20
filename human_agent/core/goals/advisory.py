@@ -1,11 +1,14 @@
 """Secondary review can block a release. It cannot provide a positive fact."""
 
 from hashlib import sha256
+import logging
 import time
 
 from human_agent.core.acceptance import repair_field
 
 from .resources import BudgetStop
+
+logger = logging.getLogger(__name__)
 
 
 async def inspect_claims(review, planner, ticket, result, goal):
@@ -70,7 +73,8 @@ async def inspect_claims(review, planner, ticket, result, goal):
             )
     except BudgetStop as exc:
         question["detail"] = str(exc)
-    except Exception:
+    except Exception as exc:
+        logger.warning("Advisory review failed (%s)", type(exc).__name__, exc_info=True)
         question["detail"] = "复核模型未能返回可定位的证据，请手动核对。"
 
 

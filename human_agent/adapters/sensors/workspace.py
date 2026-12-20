@@ -152,6 +152,14 @@ class WorkspaceProbe:
         """Map external receipt names to files explicitly configured on this host."""
         return next((ref for ref, configured in self._reports.items() if configured == path), None)
 
+    def describe(self) -> dict[str, object]:
+        return {
+            "kind": "workspace_probe",
+            "git_watched": True,
+            "logs": sorted(path for key, path in self._reports.items() if key.startswith("log:")),
+            "test_reports": sorted(path for key, path in self._reports.items() if key.startswith("test:")),
+        }
+
     async def read(self, observation: ObservationEvent) -> str:
         ref = observation.raw_ref or ""
         if ref == "git:status" and observation.source_kind == ObservationSourceKind.WORKSPACE_FS:

@@ -70,6 +70,80 @@ class TestArchitectureGuardrails(unittest.TestCase):
 
         self.assertEqual(violations, [], "Package boundary bypass detected:\n" + "\n".join(violations))
 
+    def test_cognition_module_set_is_frozen(self) -> None:
+        """Freeze `core/cognition/` to prevent further concept/metaphor module sprawl."""
+        frozen_modules = {
+            "__init__.py",
+            "branches.py",
+            "delivery.py",
+            "development.py",
+            "exploration.py",
+            "forecasts.py",
+            "global_growth.py",
+            "intuition.py",
+            "knowledge_index.py",
+            "learning.py",
+            "panel.py",
+            "practice.py",
+            "reasoning.py",
+            "recipes.py",
+            "service.py",
+            "shadow.py",
+            "sources.py",
+            "trials.py",
+            "trust_tiers.py",
+        }
+        actual = {p.name for p in (PKG_ROOT / "core" / "cognition").glob("*.py")}
+        self.assertEqual(
+            actual,
+            frozen_modules,
+            "core/cognition/ is frozen; do not add new modules without an approved architecture decision.",
+        )
+
+    def test_god_file_line_budgets(self) -> None:
+        """Prevent regression back into monolithic supervisor or HTTP server files."""
+        budgets = {
+            "human_agent/core/supervisor/brain_loop.py": 1100,
+            "human_agent/dashboard/api/server.py": 750,
+        }
+        for rel, limit in budgets.items():
+            line_count = len((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines())
+            self.assertLessEqual(
+                line_count,
+                limit,
+                f"{rel} has {line_count} lines (budget: {limit}). Extract cohesive modules instead of growing it.",
+            )
+
+    def test_no_silent_exception_swallowing(self) -> None:
+        """Broad except handlers must never silently swallow errors with bare `pass` or `...`."""
+        violations: list[str] = []
+        for py_file in sorted(PKG_ROOT.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            for node in ast.walk(tree):
+                if not isinstance(node, ast.ExceptHandler):
+                    continue
+                is_broad = node.type is None or (
+                    isinstance(node.type, ast.Name) and node.type.id in ("Exception", "BaseException")
+                )
+                if not is_broad:
+                    continue
+                is_silent = len(node.body) == 1 and (
+                    isinstance(node.body[0], ast.Pass)
+                    or (
+                        isinstance(node.body[0], ast.Expr)
+                        and isinstance(node.body[0].value, ast.Constant)
+                        and node.body[0].value.value is Ellipsis
+                    )
+                )
+                if is_silent:
+                    rel = py_file.relative_to(REPO_ROOT)
+                    violations.append(f"{rel}:{node.lineno}")
+        self.assertEqual(
+            violations,
+            [],
+            "Silent broad exception handler detected:\n" + "\n".join(violations),
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

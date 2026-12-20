@@ -18,15 +18,15 @@ from pydantic import ValidationError
 from human_agent.core.goals import BudgetStop, metered, model_call
 from human_agent.adapters.llm.heuristic_brain import HeuristicBrainClient
 from human_agent.contracts import (
-    ActivatedNode, AppraisalDecision, GoalPlan, ObservationEvent, ProspectiveIntention,
+    ActivatedNode, AppraisalDecision, ContextWindowPolicy, GoalPlan, ObservationEvent, ProspectiveIntention,
     ActionType, BrainDecision, BrainReviewAction, BrainReviewDecision, DesktopSnapshot, OrganReportPacket,
-    TopicRouteDecision, TopicSummary,
+    TaskTextFilter, TopicRouteDecision, TopicSummary, estimate_text_tokens,
 )
 
 from .observation_codec import observation_messages, offline_appraisal, parse_observation_response
 from .prompt_codec import (
-    build_messages_with_budget, build_review_messages, build_router_messages, build_tools, parse_response,
-    parse_review_response, parse_route_response,
+    build_epoch_messages_with_budget, build_messages_with_budget, build_review_messages, build_router_messages,
+    build_tools, parse_response, parse_review_response, parse_route_response,
 )
 
 logger = logging.getLogger(__name__)
@@ -44,19 +44,32 @@ class _DraftStream:
     def __init__(self, sink: DeltaCallback) -> None:
         self._sink = sink
         self._buffer = ""
+        self._thinking_buffer = ""
         self._last_flush = time.monotonic()
+        self._last_thinking_flush = time.monotonic()
         self._emitted = False
+        self._sink_warned = False
 
     def _send(self, payload: dict[str, Any]) -> None:
         try:
             self._sink(payload)
         except Exception:
-            pass  # A display observer must never break the decision.
+            if not self._sink_warned:
+                self._sink_warned = True
+                logger.debug("Draft stream observer error", exc_info=True)
 
     def text(self, piece: str) -> None:
         self._buffer += piece
         if len(self._buffer) >= _DELTA_MIN_CHARS or time.monotonic() - self._last_flush >= _DELTA_MAX_WAIT_SEC:
             self.flush()
+
+    def thinking(self, piece: str) -> None:
+        self._thinking_buffer += piece
+        if (
+            len(self._thinking_buffer) >= _DELTA_MIN_CHARS
+            or time.monotonic() - self._last_thinking_flush >= _DELTA_MAX_WAIT_SEC
+        ):
+            self.flush_thinking()
 
     def flush(self) -> None:
         if self._buffer:
@@ -64,6 +77,12 @@ class _DraftStream:
             self._buffer = ""
             self._emitted = True
         self._last_flush = time.monotonic()
+
+    def flush_thinking(self) -> None:
+        if self._thinking_buffer:
+            self._send({"thinking": self._thinking_buffer})
+            self._thinking_buffer = ""
+        self._last_thinking_flush = time.monotonic()
 
     def reset(self) -> None:
         self._buffer = ""
@@ -170,6 +189,7 @@ class OpenAICompatClient:
         timeout_sec: float = 30.0,
         on_trace: TraceCallback | None = None,
         on_delta: DeltaCallback | None = None,
+        context_window_policy: ContextWindowPolicy | None = None,
     ) -> None:
         self._api_key = (api_key if api_key is not None else os.getenv("OPENAI_API_KEY", "")).strip()
         self._base_url = (
@@ -188,6 +208,15 @@ class OpenAICompatClient:
         self._timeout = timeout_sec
         self._on_trace = on_trace
         self._on_delta = on_delta
+        if context_window_policy is not None:
+            self._window_policy = context_window_policy
+        else:
+            raw_win = os.getenv("HUMAN_AGENT_MODEL_CONTEXT_WINDOW", "").strip()
+            try:
+                model_window = max(4000, int(raw_win)) if raw_win else 32000
+            except ValueError:
+                model_window = 32000
+            self._window_policy = ContextWindowPolicy(model_window=model_window)
         self._fallback = HeuristicBrainClient()
         self._async_http = httpx.AsyncClient(
             trust_env=False,
@@ -418,6 +447,7 @@ class OpenAICompatClient:
         finish: str | None = None
         refusal: str | None = None
         usage_dict: dict[str, Any] | None = None
+        think_filter = TaskTextFilter()
         stream = await self._client.chat.completions.create(**params, stream=True)
         async for chunk in stream:
             if getattr(chunk, "usage", None) is not None:
@@ -430,10 +460,14 @@ class OpenAICompatClient:
                 finish = choice.finish_reason
             if getattr(delta, "refusal", None):
                 refusal = (refusal or "") + delta.refusal
+            reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if isinstance(reasoning, str) and reasoning:
+                draft.thinking(reasoning)
             if delta.tool_calls:
                 if not calls:
                     # Text sent beside a tool call is never shown as the reply; drop the draft.
                     texts.clear()
+                    think_filter.reset()
                     draft.reset()
                 for part in delta.tool_calls:
                     slot = calls.setdefault(
@@ -444,8 +478,16 @@ class OpenAICompatClient:
                         slot["function"]["name"] += part.function.name or ""
                         slot["function"]["arguments"] += part.function.arguments or ""
             elif delta.content and not calls:
-                texts.append(delta.content)
-                draft.text(delta.content)
+                visible, inline_thinking = think_filter.feed_parts(delta.content)
+                if inline_thinking:
+                    draft.thinking(inline_thinking)
+                if visible:
+                    texts.append(visible)
+                    draft.text(visible)
+        if not calls and (tail := think_filter.finish()):
+            texts.append(tail)
+            draft.text(tail)
+        draft.flush_thinking()
         draft.flush()
         return _assemble_completion(texts, calls, finish, refusal, usage_dict)
 
@@ -466,15 +508,33 @@ class OpenAICompatClient:
             )
             return decision
 
-        messages, budget_res = build_messages_with_budget(desktop)
-        context_budget = {
-            "used_tokens": budget_res.used_tokens,
-            "max_tokens": budget_res.max_tokens,
-            "included": budget_res.included_names,
-            "dropped": budget_res.dropped_names,
-            "truncated": budget_res.truncated_names,
-        }
         tools = build_tools(desktop)
+        tools_tokens = estimate_text_tokens(json.dumps(tools, ensure_ascii=False)) if tools else 0
+        if desktop.context_epoch is not None:
+            messages, budget_res, gate_info = build_epoch_messages_with_budget(
+                desktop, policy=self._window_policy, tools_tokens=tools_tokens,
+            )
+            context_budget = {
+                "used_tokens": budget_res.used_tokens,
+                "max_tokens": budget_res.max_tokens,
+                "included": budget_res.included_names,
+                "dropped": budget_res.dropped_names,
+                "truncated": budget_res.truncated_names,
+                "epoch_id": desktop.context_epoch.get("epoch_id", ""),
+                "epoch_event": desktop.context_epoch.get("epoch_event", ""),
+                "window_limit": gate_info["max_input"],
+                "total_tokens": gate_info["total_tokens"],
+                "degraded": gate_info["degraded"],
+            }
+        else:
+            messages, budget_res = build_messages_with_budget(desktop)
+            context_budget = {
+                "used_tokens": budget_res.used_tokens,
+                "max_tokens": budget_res.max_tokens,
+                "included": budget_res.included_names,
+                "dropped": budget_res.dropped_names,
+                "truncated": budget_res.truncated_names,
+            }
         prefix_text = messages[0]["content"] if messages else ""
         prefix_hash = hashlib.sha256(prefix_text.encode("utf-8")).hexdigest()[:12]
         prefix_chars = len(prefix_text)

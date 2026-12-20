@@ -362,7 +362,7 @@ export function SynapticCanvas({
   }, [layouted, setNodes, setEdges]);
 
   return (
-    <div className="relative h-[calc(100vh-320px)] min-h-[480px] w-full overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+    <div className="relative h-[calc(100vh-360px)] min-h-[420px] w-full overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
       <ReactFlow
         nodes={nodes}
         edges={edges}

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 from dataclasses import dataclass
 from html.parser import HTMLParser
@@ -11,6 +12,8 @@ import httpx
 from langchain_core.tools import ToolException
 
 from .web_reader import _parse_url
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(slots=True)
@@ -107,6 +110,7 @@ def _search_via_ddgs(query: str, limit: int) -> list[WebSearchResult]:
     try:
         rows = DDGS().text(query, max_results=limit) or []
     except Exception:
+        logger.warning("Web search provider failed", exc_info=True)
         return []
     out: list[WebSearchResult] = []
     for row in rows:

@@ -1,6 +1,6 @@
 """Public entrypoint for HCME v2 core memory engine."""
 
-from .engine import HippocampalMemoryEngine, stated_choices
+from .engine import HippocampalMemoryEngine, mask_large_payload, stated_choices
 from .fact_slots import (
     DEFAULT_FACT_SLOTS,
     FactSlotRegistry,
@@ -24,7 +24,7 @@ __all__ = [
     "FactSlotSpec",
     "StructuredFactProposal",
     "extract_open_fact_proposals",
-    "HippocampalMemoryEngine", "stated_choices",
+    "HippocampalMemoryEngine", "mask_large_payload", "stated_choices",
     "SYNC_END",
     "SYNC_START",
     "parse_memory_markdown",

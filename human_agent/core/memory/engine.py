@@ -16,9 +16,11 @@ from uuid import uuid4
 from human_agent.contracts import (
     BiTemporalEdge,
     ContextTokenBudget,
+    ContextWindowPolicy,
     MemoryContextBundle,
     MemoryEpisode,
     MemoryNode,
+    OmittedIndexItem,
     RecalledEpisode,
     WorkingStateCard,
     WorkspaceBrief,
@@ -29,7 +31,16 @@ from human_agent.contracts import (
 )
 from human_agent.ports import EmbeddingProvider, MemoryEngineStore
 
-from .fact_slots import FactSlotRegistry, FactSlotSpec, StructuredFactProposal, extract_open_fact_proposals
+from .fact_slots import (
+    NEGATED_RE as _NEGATED,
+    SELECTION_RE as _SELECTION,
+    UNCERTAIN_RE as _UNCERTAIN,
+    FactSlotRegistry,
+    FactSlotSpec,
+    StructuredFactProposal,
+    extract_assertions as _assertions,
+    extract_open_fact_proposals,
+)
 
 _LOG = logging.getLogger(__name__)
 
@@ -37,23 +48,6 @@ _CONSTRAINT_RE = re.compile(
     r"(?:必须|不要|不能|禁止|严禁|只用|保持|统一(?:使用|用)|务必|切勿)[^，,；;。！？\n]{2,60}"
 )
 _DECISION_RE = re.compile(r"(?:决定|确定|采用|改用|换成|改为|选择|定下)[^，,；;。！？\n]{2,60}")
-_CODE_BLOCK = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.S)
-_UNCERTAIN = re.compile(
-    r"[?？]|是否|要不要|能否|可否|怎么|如何|为什么|什么|[吗么呢]|哪个|还是|或者|对比|比较|区别|建议|"
-    r"如果|假如|假设|可能|考虑|打算|计划|尝试|例如|比如|举例|能不能|可不可以|尚未|还没|"
-    r"暂定|暂时|备选|待定|尚待|有待|待确认|倾向|或许|提议|引用|示例|假定|不确定|"
-    r"评估|讨论|调研|分析|请问|以前|曾经|过去|历史上|原先|之前|上次|原来|据说|听说|提到|"
-    r"\b(?:if|should|could|would|might|maybe|compare|vs|or|whether|consider|example|suggest|"
-    r"can|shall|do|does|did|previously|formerly|evaluate)\b", re.I,
-)
-_NEGATED = re.compile(r"不|别|未|没|并非|避免|取消|放弃|禁止|拒绝|否决|排除|\b(?:not|never|don't)\b", re.I)
-_SELECTION = re.compile(
-    r"^(?:我(?:们)?|这个项目|本项目|该项目|项目|当前|现在|以后|最终|正式|已经|已|就|统一|"
-    r"确定|决定|确认|记住|请|的|数据库|前端|沙箱|从\s*[a-z0-9_]+|[：:\s])*"
-    r"(?:采用|使用|选用|选择|改用|换成|改为|换为|迁移到|切换到|只用|用|是|为|"
-    r"(?:we (?:use|chose|selected|decided to use)|switch to)\b)"
-    r"\s*(?:了|的是)?\s*`?", re.I,
-)
 _REJECT_RE = re.compile(
     r"(?:放弃|不用|不再用|排除|否决|去掉)[^，,；;。！？\n]{2,50}"
 )
@@ -72,16 +66,6 @@ _WORKSPACE_INTENT = {
 
 _DEFAULT_SLOTS = FactSlotRegistry()
 _SLOT_SUBJECTS = _DEFAULT_SLOTS.slot_relations()
-
-
-def _assertions(text: str) -> list[str]:
-    """Keep user statements, excluding quoted examples, questions and conditional sentences."""
-    clauses = []
-    for sentence in re.findall(r"[^。！？?!；;\n]+[。！？?!；;]?", _CODE_BLOCK.sub("\n", text)):
-        if _UNCERTAIN.search(sentence) or any(mark in sentence for mark in ('"', "“", "「", "『", ">")):
-            continue
-        clauses.extend(part.strip() for part in re.split(r"[,，]", sentence))
-    return clauses
 
 
 def _decisions(clauses: list[str]) -> list[str]:
@@ -151,6 +135,28 @@ def _jaccard_tokens(text: str) -> set[str]:
     return {t for t in conversation_keywords(text.casefold()) if len(t) >= 2}
 
 
+def mask_large_payload(
+    text: str,
+    episode_id: str,
+    artifact_paths: list[str] | None = None,
+    *,
+    threshold_tokens: int = 500,
+) -> tuple[str, bool]:
+    """Fold verbose historical payloads mechanically while preserving head, tail, artifacts, and pointer."""
+    raw = text or ""
+    total_tokens = estimate_text_tokens(raw)
+    if total_tokens <= max(80, threshold_tokens):
+        return raw, False
+    head = raw[:160].rstrip()
+    tail = raw[-120:].lstrip()
+    omitted = max(1, total_tokens - estimate_text_tokens(head) - estimate_text_tokens(tail))
+    paths = [p for p in (artifact_paths or []) if p][:5]
+    paths_note = f"；关联产物：{'、'.join(paths)}" if paths else ""
+    ptr_note = f'；如需精确原文请调用 memory_fetch("mem://ep/{episode_id}")' if episode_id else ""
+    marker = f"... [已折叠约 {omitted} tokens{paths_note}{ptr_note}] ..."
+    return f"{head}\n{marker}\n{tail}", True
+
+
 class HippocampalMemoryEngine:
     """Four-tier HCME v2 engine (L0 Working Desk, L1 Episodes, L2 Bi-Temporal Graph, L3 Consolidation)."""
 
@@ -171,6 +177,23 @@ class HippocampalMemoryEngine:
         self._project_key = project_key or "default"
         self._zone_e_budget = max(400, zone_e_budget)
         self._fact_slots = fact_slots.copy() if fact_slots is not None else _DEFAULT_SLOTS.copy()
+        self._degraded_errors: int = 0
+        self._last_degraded_error: str = ""
+
+    def health_status(self) -> dict[str, Any]:
+        """Read-only runtime health summary for embeddings and degraded memory fallbacks."""
+        embedder_status: dict[str, Any] = {}
+        status_fn = getattr(self._embedder, "status", None)
+        if callable(status_fn):
+            raw = status_fn()
+            if isinstance(raw, dict):
+                embedder_status = dict(raw)
+        return {
+            "degraded_errors": self._degraded_errors,
+            "last_degraded_error": self._last_degraded_error,
+            "embedder": embedder_status,
+            "local_semantic_enabled": self._semantic is not None,
+        }
 
     def register_fact_slot(self, spec: FactSlotSpec) -> None:
         """Register an additional bi-temporal fact slot on this engine instance."""
@@ -181,7 +204,10 @@ class HippocampalMemoryEngine:
             return None
         try:
             return self._embedder.embed_one(text[:2000])
-        except Exception:
+        except Exception as exc:
+            self._degraded_errors += 1
+            self._last_degraded_error = type(exc).__name__
+            _LOG.warning("Memory embedding degraded (%s)", type(exc).__name__, exc_info=True)
             return None
 
     def _similarity_map[Key](self, query: str, blobs: dict[Key, bytes]) -> dict[Key, float]:
@@ -192,7 +218,10 @@ class HippocampalMemoryEngine:
             keys = list(blobs.keys())
             scores = self._embedder.similarity_scores(q_blob, [blobs[k] for k in keys])
             return {k: max(0.0, float(s)) for k, s in zip(keys, scores)}
-        except Exception:
+        except Exception as exc:
+            self._degraded_errors += 1
+            self._last_degraded_error = type(exc).__name__
+            _LOG.warning("Memory similarity scoring degraded (%s)", type(exc).__name__, exc_info=True)
             return {}
 
     def _semantic_hits(self, query: str, project: str, namespace: str, excluded: set[str]) -> dict[str, float]:
@@ -695,6 +724,396 @@ class HippocampalMemoryEngine:
             funnel=funnel,
         )
 
+    def _render_episode_turns(
+        self,
+        ep: MemoryEpisode,
+        *,
+        fold: bool,
+        threshold_tokens: int,
+    ) -> tuple[list[dict[str, str]], bool]:
+        turns: list[dict[str, str]] = []
+        did_fold = False
+        if ep.user_text.strip():
+            text = ep.user_text
+            if fold:
+                text, folded = mask_large_payload(
+                    text, ep.episode_id, ep.artifact_paths, threshold_tokens=threshold_tokens,
+                )
+                did_fold = did_fold or folded
+            turns.append({"role": "user", "content": text})
+        if ep.assistant_text.strip():
+            text = ep.assistant_text
+            if fold:
+                text, folded = mask_large_payload(
+                    text, ep.episode_id, ep.artifact_paths, threshold_tokens=threshold_tokens,
+                )
+                did_fold = did_fold or folded
+            turns.append({"role": "assistant", "content": text})
+        return turns, did_fold
+
+    def select_epoch_context(
+        self,
+        *,
+        session_id: str,
+        topic_id: str,
+        project_key: str | None = None,
+        query: str,
+        policy: ContextWindowPolicy | None = None,
+        recent_turns_fallback: list[dict[str, str]] | None = None,
+        now_iso: str | None = None,
+        namespace: str = "global",
+        persist_new_topic: bool = False,
+    ) -> MemoryContextBundle:
+        """Sawtooth Epoch assembler: 3-slot quotas (pinned / paired tail / weighted relevance) + omitted index."""
+        started = time.perf_counter()
+        del session_id
+        cfg = policy or ContextWindowPolicy()
+        proj = project_key or self._project_key
+        now = _parse_iso(now_iso) or datetime.now(timezone.utc)
+
+        working_state = self._store.get_topic_state(topic_id, namespace=namespace)
+        if working_state is not None and working_state.project_key != proj:
+            raise ValueError("话题不属于当前项目。")
+        if working_state is None:
+            working_state = WorkingStateCard(
+                topic_id=topic_id,
+                project_key=proj,
+                title=_one_line(query, 36) or "当前任务",
+                goal=_one_line(query, 120),
+            )
+            if persist_new_topic:
+                self._store.save_topic_state(working_state, namespace=namespace)
+
+        excluded_state = set(working_state.excluded_episode_ids)
+        raw_topic_eps = self._store.list_topic_episodes(
+            topic_id, after_seq=working_state.goal_after_seq, limit=60, namespace=namespace,
+        )
+        topic_episodes = [
+            ep for ep in raw_topic_eps
+            if ep.project_key == proj and ep.episode_id not in excluded_state
+        ]
+
+        # Slot 2: Continuous paired tail (at least `exempt_recent_turns` verbatim)
+        tail_selected: list[tuple[MemoryEpisode, list[dict[str, str]]]] = []
+        tail_ep_ids: set[str] = set()
+        folded_ids: list[str] = []
+        used_tail_tokens = 0
+        exempt = max(1, cfg.exempt_recent_turns)
+
+        for idx_from_end, ep in enumerate(reversed(topic_episodes)):
+            should_fold = idx_from_end >= exempt
+            turns, did_fold = self._render_episode_turns(
+                ep, fold=should_fold, threshold_tokens=cfg.payload_fold_tokens,
+            )
+            if not turns:
+                continue
+            cost = sum(estimate_text_tokens(t["content"]) + 10 for t in turns)
+            if idx_from_end >= exempt and used_tail_tokens + cost > cfg.tail_quota:
+                break
+            tail_selected.append((ep, turns))
+            tail_ep_ids.add(ep.episode_id)
+            used_tail_tokens += cost
+            if did_fold:
+                folded_ids.append(ep.episode_id)
+
+        # System 1 + System 2 recall across older topic episodes & project history
+        fts_hits = self._store.search_episodes_fts(query, limit=30, namespace=namespace)
+        recent_hits = self._store.list_recent_episodes(
+            project_key=proj, max_age_hours=96.0, limit=40, namespace=namespace,
+        )
+        excluded_for_rank = excluded_state | tail_ep_ids
+        fts_rank = {ep.episode_id: idx + 1 for idx, ep in enumerate(fts_hits) if ep.project_key == proj}
+        older_topic_ids = {ep.episode_id for ep in topic_episodes if ep.episode_id not in excluded_for_rank}
+        candidate_ids = (
+            set(fts_rank)
+            | {ep.episode_id for ep in recent_hits if ep.project_key == proj}
+            | older_topic_ids
+        ) - excluded_for_rank
+
+        ep_blobs = self._store.list_episode_embeddings(list(candidate_ids), namespace=namespace)
+        ep_vec_scores = self._similarity_map(query, ep_blobs)
+        semantic_hits = self._semantic_hits(query, proj, namespace, excluded_for_rank)
+        candidate_ids.update(semantic_hits)
+        for eid, score in semantic_hits.items():
+            ep_vec_scores[eid] = max(score, ep_vec_scores.get(eid, 0.0))
+        vec_sorted = sorted(ep_vec_scores.items(), key=lambda x: x[1], reverse=True)
+        vec_rank = {eid: idx + 1 for idx, (eid, score) in enumerate(vec_sorted) if score > 0.25}
+
+        query_terms = _jaccard_tokens(query)
+        active_edges: list[BiTemporalEdge] = []
+        ppr_stats: dict[str, int] = {}
+        try:
+            active_edges = self._store.list_active_edges(limit=400, namespace=namespace, project_key=proj)
+            ppr_scores = self._graph_recall(
+                query, proj, namespace, active_edges, fts_rank, vec_rank, stats=ppr_stats,
+            )
+        except Exception as exc:
+            _LOG.warning("Graph recall unavailable (%s), using lexical and recent candidates", type(exc).__name__)
+            ppr_scores = {}
+
+        ranked_graph = sorted(
+            ((score, key[3:]) for key, score in ppr_scores.items() if key.startswith("ep:") and score > 0
+             and key[3:] not in excluded_for_rank and key[3:] not in candidate_ids), reverse=True,
+        )
+        graph_added_ids = [eid for _, eid in ranked_graph[:8]]
+        candidate_ids.update(graph_added_ids)
+        all_candidates = self._store.get_recall_episodes(candidate_ids, project_key=proj, namespace=namespace)
+
+        slot_relations = self._fact_slots.slot_relations()
+        related_technology = self._fact_slots.related_relations(query)
+        history_requested = bool(related_technology and _HISTORY_QUERY.search(query))
+        available = self._visible_facts(
+            [edge for edge in active_edges if edge.relation != "mentions"], proj, namespace, excluded_state,
+        )
+        current_choices = {edge.relation: edge for edge in available if edge.relation in slot_relations}
+
+        # Slot 1: Pinned hard constraints & active bi-temporal facts
+        working_state.constraints = [
+            text for text in working_state.constraints if not self._fact_slots.conflicts_with_choice(text, current_choices)
+        ]
+        working_state.decisions = [
+            item for item in working_state.decisions
+            if not item.get("episode_id") or (
+                item["episode_id"] not in excluded_state
+                and all(slot in current_choices and item["episode_id"] == current_choices[slot].source_episode_id
+                        for slot in self._fact_slots.related_relations(str(item.get("text", ""))))
+            )
+        ]
+        scored_facts: list[tuple[float, BiTemporalEdge]] = []
+        for edge in available:
+            if edge.relation.startswith("workspace_"):
+                intent = _WORKSPACE_INTENT.get(edge.relation)
+                if not intent or not intent.search(query) or edge.src_id != f"workspace:{proj}":
+                    continue
+                if edge.relation == "workspace_rules":
+                    constraints, decisions = self.collect_project_signals(
+                        proj, namespace=namespace, excluded=working_state.excluded_episode_ids,
+                    )
+                    current = WorkspaceBrief(
+                        project_key=proj, workspace_root="",
+                        active_constraints=constraints, active_decisions=decisions,
+                    )
+                    if edge.fact_text != current.rules_fact_text():
+                        continue
+            elif edge.relation in slot_relations:
+                if edge.relation not in related_technology:
+                    continue
+            elif not (query_terms & _jaccard_tokens(edge.fact_text) or ppr_scores.get(edge.src_id, 0) > 0.01):
+                continue
+            edge_score = (
+                ppr_scores.get(edge.src_id, 0.0)
+                + ppr_scores.get(edge.dst_id, 0.0)
+                + (0.3 if len(query_terms & _jaccard_tokens(edge.fact_text)) > 0 else 0.0)
+                + edge.weight * 0.25
+            )
+            scored_facts.append((edge_score, edge))
+        scored_facts.sort(key=lambda item: item[0], reverse=True)
+
+        zone_d_cap = max(200, cfg.pinned_quota // 2)
+        active_facts: list[BiTemporalEdge] = []
+        used_d_tokens = 0
+        for _, edge in scored_facts:
+            if len(active_facts) >= 8:
+                break
+            tok = estimate_text_tokens(edge.fact_text) + 8
+            if active_facts and used_d_tokens + tok > zone_d_cap:
+                continue
+            active_facts.append(edge)
+            used_d_tokens += tok
+
+        historical_facts: list[BiTemporalEdge] = []
+        if history_requested:
+            past = self._store.list_project_facts(
+                project_key=proj, namespace=namespace, historical_relations=related_technology, limit=40,
+            )
+            for edge in self._visible_facts(past, proj, namespace, excluded_state):
+                cost = estimate_text_tokens(edge.fact_text + edge.valid_from + (edge.valid_until or "")) + 12
+                if used_d_tokens + cost <= zone_d_cap:
+                    historical_facts.append(edge)
+                    used_d_tokens += cost
+                if len(historical_facts) == 4:
+                    break
+
+        # Slot 3: Weighted × Time × Relevance paired turns (borrows unused tail budget)
+        ranked_budget = cfg.ranked_quota + max(0, cfg.tail_quota - used_tail_tokens)
+        scored_episodes: list[tuple[float, float, str, MemoryEpisode]] = []
+        for eid, ep in all_candidates.items():
+            if not history_requested and related_technology:
+                slots = self._fact_slots.related_relations(ep.user_text) & related_technology
+                if any(slot in current_choices and current_choices[slot].source_episode_id != eid
+                       and _DECISION_RE.search(ep.user_text) for slot in slots):
+                    continue
+            rrf = (1.0 / (20 + fts_rank[eid]) if eid in fts_rank else 0.0) + (
+                1.0 / (20 + vec_rank[eid]) if eid in vec_rank else 0.0
+            )
+            ep_tokens = _jaccard_tokens(f"{ep.summary} {ep.user_text[:200]}")
+            lexical_overlap = len(query_terms & ep_tokens) / max(1, len(query_terms))
+            semantic = ep_vec_scores[eid] if eid in vec_rank else 0.0
+            rel_hybrid = min(1.0, rrf * 16.0 + lexical_overlap * 0.65 + semantic * 0.5)
+            ppr_val = min(1.0, ppr_scores.get(f"ep:{eid}", 0.0) * 6.0)
+            age_h = _age_hours(ep.created_at, now)
+            stability = max(24.0, float(ep.stability_hours))
+            recency = max(0.15, math.exp(-age_h / stability))
+            if ep.topic_id == topic_id:
+                affinity = 1.35
+                reason = "同话题历史"
+            else:
+                affinity = 1.20
+                reason = "同项目近期对话" if age_h <= 72.0 else "同项目历史记录"
+            if eid in semantic_hits and eid not in fts_rank:
+                reason = "本地语义关联"
+            if ppr_val > 0.25 and rel_hybrid < 0.2:
+                reason = "图谱多跳关联"
+            imp = max(0.6, min(1.4, 0.65 + ep.importance * 0.75))
+            combined_rel = 0.55 * rel_hybrid + 0.45 * ppr_val
+            if ep.topic_id != topic_id and combined_rel < 0.06 and age_h > 72.0:
+                continue
+            final_score = max(0.02, combined_rel) * recency * affinity * imp
+            if ep.topic_id == topic_id or (age_h <= 72.0 and ep.project_key == proj and combined_rel >= 0.05) or combined_rel >= 0.12:
+                scored_episodes.append((final_score, age_h, reason, ep))
+
+        scored_episodes.sort(key=lambda item: item[0], reverse=True)
+        ranked_selected: list[tuple[MemoryEpisode, list[dict[str, str]]]] = []
+        recent_episodes: list[RecalledEpisode] = []
+        used_ranked_tokens = 0
+        seen_token_sets: list[set[str]] = []
+        for score, age_h, reason, ep in scored_episodes:
+            summary = ep.summary or _one_line(ep.assistant_text or ep.user_text, 180)
+            toks = _jaccard_tokens(summary)
+            if toks and any(
+                len(toks & prev) / max(1, len(toks | prev)) > 0.78
+                for prev in seen_token_sets
+            ):
+                continue
+            same_topic = ep.topic_id == topic_id
+            added_to_hot = False
+            if same_topic:
+                # Only same-topic episodes may enter native user/assistant hot_turns.
+                turns, did_fold = self._render_episode_turns(
+                    ep, fold=True, threshold_tokens=cfg.payload_fold_tokens,
+                )
+                if turns:
+                    cost = sum(estimate_text_tokens(t["content"]) + 10 for t in turns)
+                    if used_ranked_tokens + cost <= ranked_budget:
+                        ranked_selected.append((ep, turns))
+                        used_ranked_tokens += cost
+                        added_to_hot = True
+                        if did_fold:
+                            folded_ids.append(ep.episode_id)
+            if added_to_hot or len(recent_episodes) < 4:
+                seen_token_sets.append(toks)
+            if len(recent_episodes) < 4:
+                recent_episodes.append(RecalledEpisode(
+                    episode_id=ep.episode_id,
+                    session_id=ep.session_id,
+                    topic_id=ep.topic_id,
+                    title=_one_line(ep.user_text, 36) or "历史记录",
+                    summary=summary,
+                    artifact_paths=list(ep.artifact_paths),
+                    created_at=ep.created_at,
+                    score=round(score, 4),
+                    age_hours=round(age_h, 2),
+                    reason=reason,
+                ))
+
+        recent_ep_ids = {item.episode_id for item in recent_episodes}
+        selected_ep_ids = tail_ep_ids | {ep.episode_id for ep, _ in ranked_selected}
+        omitted_exclude_ids = selected_ep_ids | recent_ep_ids
+        if recent_episodes:
+            self._store.touch_episodes([item.episode_id for item in recent_episodes], namespace=namespace)
+
+        # Chronological merge of Slot 3 + Slot 2 to preserve causal order
+        merged = sorted(
+            [*ranked_selected, *tail_selected],
+            key=lambda pair: (pair[0].created_at, pair[0].sequence, pair[0].episode_id),
+        )
+        hot_turns: list[dict[str, str]] = [turn for _, turns in merged for turn in turns]
+        if not topic_episodes and not working_state.goal_after_seq and not excluded_state and recent_turns_fallback:
+            hot_turns = [
+                {"role": str(t.get("role", "user")), "content": str(t.get("content", "")).strip()}
+                for t in recent_turns_fallback if str(t.get("content", "")).strip()
+            ]
+
+        # Compact omitted-history directory stub (<= max_items, <= max_tokens)
+        omitted_pool: dict[str, MemoryEpisode] = {}
+        for ep in [*topic_episodes, *recent_hits]:
+            if ep.project_key != proj or ep.episode_id in omitted_exclude_ids or ep.episode_id in excluded_state:
+                continue
+            omitted_pool.setdefault(ep.episode_id, ep)
+        omitted_ranked: list[tuple[float, float, str, MemoryEpisode]] = []
+        for ep in omitted_pool.values():
+            age_h = _age_hours(ep.created_at, now)
+            recency = max(0.15, math.exp(-age_h / max(24.0, float(ep.stability_hours))))
+            affinity = 1.35 if ep.topic_id == topic_id else 1.0
+            score = affinity * max(0.5, float(ep.importance)) * recency
+            reason = "同话题未载入" if ep.topic_id == topic_id else "同项目未载入"
+            omitted_ranked.append((score, age_h, reason, ep))
+        omitted_ranked.sort(key=lambda item: item[0], reverse=True)
+
+        omitted_index: list[OmittedIndexItem] = []
+        used_omitted_tokens = 0
+        for _, age_h, reason, ep in omitted_ranked:
+            if len(omitted_index) >= cfg.omitted_index_max_items:
+                break
+            label = _one_line(ep.user_text or ep.summary, 24) or "历史对话"
+            arts = list(dict.fromkeys(p for p in ep.artifact_paths if p))[:3]
+            stub = f"- mem://ep/{ep.episode_id} | {age_h:.0f}h | {label}" + (f" | {'、'.join(arts)}" if arts else "")
+            cost = estimate_text_tokens(stub) + 4
+            if omitted_index and used_omitted_tokens + cost > cfg.omitted_index_max_tokens:
+                break
+            if not omitted_index and cost > cfg.omitted_index_max_tokens:
+                break
+            used_omitted_tokens += cost
+            omitted_index.append(OmittedIndexItem(
+                episode_id=ep.episode_id,
+                age_hours=round(age_h, 2),
+                label=label,
+                artifact_paths=arts,
+                reason=reason,
+            ))
+
+        zone_b_tokens = estimate_text_tokens(str(working_state.to_dict()))
+        zone_a_tokens = 950
+        budget = ContextTokenBudget(
+            total_limit=cfg.base_budget,
+            zone_a_tokens=zone_a_tokens,
+            zone_b_tokens=zone_b_tokens,
+            zone_c_tokens=used_ranked_tokens,
+            zone_d_tokens=used_d_tokens,
+            zone_e_tokens=used_tail_tokens,
+            used_total=zone_a_tokens + zone_b_tokens + used_ranked_tokens + used_d_tokens + used_tail_tokens,
+        )
+        elapsed_ms = (time.perf_counter() - started) * 1000.0
+        funnel = {
+            "fts_hits": len(fts_rank),
+            "recent_hits": len(recent_hits),
+            "semantic_hits": len(semantic_hits),
+            "graph_added": len(graph_added_ids),
+            "candidate_pool": len(all_candidates),
+            "scored_pass": len(scored_episodes),
+            "selected_episodes": len(recent_episodes),
+            "active_facts_selected": len(active_facts),
+            "hub_edges_dampened": ppr_stats.get("hub_edges_dampened", 0),
+            "tail_turns": len(tail_selected),
+            "ranked_turns": len(ranked_selected),
+            "folded_count": len(dict.fromkeys(folded_ids)),
+            "omitted_index_count": len(omitted_index),
+        }
+        return MemoryContextBundle(
+            topic_id=topic_id,
+            project_key=proj,
+            working_state=working_state,
+            recent_episodes=recent_episodes,
+            active_facts=active_facts,
+            historical_facts=historical_facts,
+            hot_turns=hot_turns,
+            budget=budget,
+            assembly_ms=elapsed_ms,
+            funnel=funnel,
+            omitted_index=omitted_index,
+            folded_episode_ids=list(dict.fromkeys(folded_ids)),
+        )
+
     def ingest_episode(
         self,
         *,
@@ -708,6 +1127,7 @@ class HippocampalMemoryEngine:
         created_at: str | None = None,
         episode_id: str | None = None,
         namespace: str = "global",
+        skip_milestone_compaction: bool = False,
     ) -> MemoryEpisode:
         """Async slow path: persist immutable episode, extract bi-temporal facts, and compact overflow."""
         proj = project_key or self._project_key
@@ -864,7 +1284,8 @@ class HippocampalMemoryEngine:
                 state.key_artifacts.append(art)
         self._store.save_topic_state(state, namespace=namespace)
 
-        self.compact_topic_if_needed(topic_id, namespace=namespace)
+        if not skip_milestone_compaction:
+            self.compact_topic_if_needed(topic_id, namespace=namespace)
         return episode
 
     def record_fact(
@@ -1314,6 +1735,41 @@ class HippocampalMemoryEngine:
                 namespace=namespace,
             ))
         return edges
+
+    @property
+    def has_semantic_embedder(self) -> bool:
+        return self._semantic is not None
+
+    def get_workspace_brief_summary(self, project_key: str, *, namespace: str = "global") -> dict[str, Any]:
+        """Return active pre-compiled workspace brief facts for read-only UI inspection."""
+        src_id = f"workspace:{project_key}"
+        relations = {
+            "workspace_map": "map",
+            "workspace_rules": "rules",
+            "workspace_pitfalls": "pitfalls",
+            "workspace_digest": "digest",
+        }
+        result: dict[str, Any] = {
+            "compiled": False,
+            "compiled_at": None,
+            "map": None,
+            "rules": None,
+            "pitfalls": None,
+            "digest": None,
+        }
+        latest_ts = ""
+        for rel, key in relations.items():
+            edges = self._store.list_active_edges(src_id=src_id, relation=rel, namespace=namespace)
+            if not edges:
+                continue
+            edge = sorted(edges, key=lambda e: e.valid_from, reverse=True)[0]
+            result[key] = edge.fact_text
+            if edge.valid_from and edge.valid_from > latest_ts:
+                latest_ts = edge.valid_from
+        if latest_ts or any(result[k] for k in ("map", "rules", "pitfalls", "digest")):
+            result["compiled"] = True
+            result["compiled_at"] = latest_ts or None
+        return result
 
     def consolidate(self, *, now_iso: str | None = None, namespace: str = "global") -> dict[str, int]:
         """L3 offline sleep consolidation: reinforce frequently recalled episodes & count superseded facts."""

@@ -1,8 +1,10 @@
 import { Suspense, lazy, useEffect, useState } from "react";
+import { MotionConfig } from "motion/react";
 import { AlertCircle, X } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { TooltipProvider } from "@/components/ui/primitives";
+import { ToastViewport } from "@/components/ui/ToastViewport";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { CommandPalette } from "@/components/layout/CommandPalette";
@@ -161,20 +163,23 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
         </div>
 
         <CommandPalette />
+        <ToastViewport />
       </div>
   );
 }
 
 export function App() {
   return (
-    <TooltipProvider>
-      {isDesktopRuntime() ? (
-        <DesktopRuntimeGate>
-          {(openSettings) => <Workbench onOpenRuntimeSettings={openSettings} />}
-        </DesktopRuntimeGate>
-      ) : (
-        <Workbench />
-      )}
-    </TooltipProvider>
+    <MotionConfig reducedMotion="user">
+      <TooltipProvider>
+        {isDesktopRuntime() ? (
+          <DesktopRuntimeGate>
+            {(openSettings) => <Workbench onOpenRuntimeSettings={openSettings} />}
+          </DesktopRuntimeGate>
+        ) : (
+          <Workbench />
+        )}
+      </TooltipProvider>
+    </MotionConfig>
   );
 }

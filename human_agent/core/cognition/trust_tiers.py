@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Any
+
 from human_agent.contracts import TrustDecision, TrustTier
 
 _TIER_0_OPS = frozenset({
@@ -36,6 +38,39 @@ _TIER_3_OPS = frozenset({
 
 class TrustPolicyEngine:
     """Deterministic risk-tiered gate preventing over-friction on Tier-0 and bypassing on Tier-3."""
+
+    @staticmethod
+    def describe_tiers() -> list[dict[str, Any]]:
+        return [
+            {
+                "tier": TrustTier.TIER_0_OBSERVE.value,
+                "label": "Tier 0 · 静默观察",
+                "summary": "仅记录脱敏元数据与统计指标，无副作用，不改变交付产物。",
+                "require_approval": False,
+                "operations": sorted(_TIER_0_OPS),
+            },
+            {
+                "tier": TrustTier.TIER_1_ADVISORY.value,
+                "label": "Tier 1 · 只读建议",
+                "summary": "派前直觉提示、只读核查、预演与推荐专员，无写入副作用。",
+                "require_approval": False,
+                "operations": sorted(_TIER_1_OPS),
+            },
+            {
+                "tier": TrustTier.TIER_2_REVERSIBLE_WRITE.value,
+                "label": "Tier 2 · 可撤销写入",
+                "summary": "暂存修复、草稿写入、试用技能等可逆操作，需会话授权，否则仅保留影子预演。",
+                "require_approval": True,
+                "operations": sorted(_TIER_2_OPS),
+            },
+            {
+                "tier": TrustTier.TIER_3_IRREVERSIBLE.value,
+                "label": "Tier 3 · 不可逆高风险",
+                "summary": "合并分支、删除文件、外联发送、跨域迁移与高危命令，必须逐项人工审批。",
+                "require_approval": True,
+                "operations": sorted(_TIER_3_OPS),
+            },
+        ]
 
     @staticmethod
     def classify(operation_kind: str) -> TrustTier:

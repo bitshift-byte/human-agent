@@ -181,7 +181,7 @@ def build_workspace_tools(
         extensions = _FILE_TYPES.get(extension, (extension,)) if extension else ()
         try:
             relative = workspace.relative_path(rel_path)
-            with workspace.snapshot(relative) as snapshot:
+            with workspace.snapshot(relative, extensions=extensions, max_file_bytes=2 * 1024 * 1024) as snapshot:
                 return _search_snapshot(workspace, snapshot, relative, pattern, extensions, context)
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc

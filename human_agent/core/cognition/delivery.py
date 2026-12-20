@@ -25,6 +25,71 @@ logger = logging.getLogger(__name__)
 DOCUMENT = re.compile(
     r"(?<![\w./-])data/artifacts/[\w./-]+\.(?:md|csv|txt|tsv|json)(?![\w./-])", re.I
 )
+DOCUMENT_DIR = re.compile(
+    r"(?<![\w./-])(data/artifacts/[\w./-]+/)(?![\w./-])", re.I
+)
+_OUTPUT_CLAUSE = re.compile(
+    r"(?:保存(?:为|到)?|输出(?:文件|到|为)?|写入|写出|存到|生成[^。；\n]{0,16}?(?:文件|报告|周报)|save\s+(?:to|as)|write\s+to)[^。；\n]*",
+    re.I,
+)
+
+
+def _split_scope_paths(scope_paths: list[str] | tuple[str, ...]) -> tuple[list[str], list[str]]:
+    files: list[str] = []
+    dirs: list[str] = []
+    for raw in scope_paths:
+        entry = raw.strip().lstrip("/")
+        if not entry:
+            continue
+        basename = entry.rsplit("/", 1)[-1]
+        if entry.endswith("/") or "." not in basename:
+            normalized = entry.rstrip("/") + "/"
+            if normalized not in dirs:
+                dirs.append(normalized)
+        elif entry not in files:
+            files.append(entry)
+    return files, dirs
+
+
+def _extract_instruction_targets(
+    instruction: str, source_needed: str | None,
+) -> tuple[list[str], list[str]]:
+    if not instruction:
+        return [], []
+    source_text = source_needed or ""
+    source_paths = set(DOCUMENT.findall(source_text))
+    source_dirs = {d.rstrip("/") + "/" for d in DOCUMENT_DIR.findall(source_text)}
+    output_clauses = _OUTPUT_CLAUSE.findall(instruction)
+    files = list(
+        dict.fromkeys(
+            p
+            for clause in output_clauses
+            for p in DOCUMENT.findall(clause)
+            if p not in source_paths
+        )
+    )
+    if not files:
+        files = list(
+            dict.fromkeys(
+                p for p in DOCUMENT.findall(instruction) if p not in source_paths
+            )
+        )
+    dirs = list(
+        dict.fromkeys(
+            d.rstrip("/") + "/"
+            for clause in output_clauses
+            for d in DOCUMENT_DIR.findall(clause)
+        )
+    )
+    if not dirs:
+        dirs = list(
+            dict.fromkeys(
+                d.rstrip("/") + "/"
+                for d in DOCUMENT_DIR.findall(instruction)
+                if d.rstrip("/") + "/" not in source_dirs
+            )
+        )
+    return files, dirs
 
 
 def signature(value):
@@ -129,6 +194,12 @@ class GlobalDelivery:
         plan = ticket.limb_plan
         docs = bool(plan and plan.document_plan)
         kind = "file" if ticket.expected_result == "file" else "code"
+        scope_files, scope_dirs = _split_scope_paths(ticket.scope_paths)
+        instr_files, instr_dirs = (
+            _extract_instruction_targets(ticket.instruction, ticket.source_needed)
+            if kind == "file" and not docs
+            else ([], [])
+        )
         paths = (
             [
                 path
@@ -137,10 +208,13 @@ class GlobalDelivery:
                 for path in step.scope_paths
             ]
             if docs
-            else ticket.scope_paths or DOCUMENT.findall(ticket.user_request)
+            else scope_files
+            or list(dict.fromkeys(DOCUMENT.findall(ticket.user_request)))
+            or instr_files
         )
         if target := ticket.requirements.get("artifact"):
             paths = [target]
+        target_dirs = (scope_dirs or instr_dirs) if (kind == "file" and not paths) else []
         sources = [
             s["digest"]
             for s in ticket.requirements.get("sources", [])
@@ -166,6 +240,7 @@ class GlobalDelivery:
             kind=kind,
             goal=signature([ticket.user_request, ticket.requirements]),
             targets=paths,
+            target_dirs=target_dirs,
             review=docs,
             mode=self.mode,
             version=1,
@@ -335,17 +410,36 @@ class GlobalDelivery:
             logical = [
                 path.replace("app-artifacts/", "data/artifacts/", 1) for path in actual
             ]
-            same = (
-                bool(targets)
-                and len(targets) == len(actual) == len(set(actual))
+            if targets:
+                same = (
+                    len(targets) == len(actual) == len(set(actual))
+                    and set(verified) == set(actual)
+                )
+                for target in targets:
+                    stem, _, suffix = target.rpartition(".")
+                    if target not in logical and not (
+                        result.repair_count and stem + "-v2." + suffix in logical
+                    ):
+                        same = False
+            elif (
+                not contract.get("review")
+                and not ticket.requirements.get("artifact")
+                and bool(actual)
+                and len(actual) == len(set(actual))
                 and set(verified) == set(actual)
-            )
-            for target in targets:
-                stem, _, suffix = target.rpartition(".")
-                if target not in logical and not (
-                    result.repair_count and stem + "-v2." + suffix in logical
-                ):
-                    same = False
+            ):
+                allowed_dirs = [
+                    d.lstrip("/").rstrip("/") + "/"
+                    for d in (contract.get("target_dirs") or ["data/artifacts/"])
+                    if d and d.strip("/")
+                ]
+                same = bool(allowed_dirs) and all(
+                    ".." not in path.lstrip("/").split("/")
+                    and any(path.lstrip("/").startswith(prefix) for prefix in allowed_dirs)
+                    for path in logical
+                )
+            else:
+                same = False
             if same:
                 for path in actual:
                     f = verified[path]
@@ -356,13 +450,17 @@ class GlobalDelivery:
                         break
                     manifest.append(dict(path=path, digest=f.digest))
             if not same or not prior.get("artifact_digest"):
+                if same:
+                    pub_detail = "逐份回读与写入摘要一致。"
+                elif not actual or set(verified) != set(actual):
+                    pub_detail = "缺少可核验的文件写入回执。"
+                else:
+                    pub_detail = "缺少匹配的目标、版本或写入回执。"
                 checks.append(
                     check(
                         "publication",
                         "passed" if same else "unknown",
-                        "逐份回读与写入摘要一致。"
-                        if same
-                        else "缺少匹配的目标、版本或写入回执。",
+                        pub_detail,
                     )
                 )
             if contract["review"]:

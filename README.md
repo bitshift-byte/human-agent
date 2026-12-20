@@ -10,6 +10,12 @@
 在项目根目录使用 Python 3.12 或更高版本。首次安装可用 uv 创建环境并安装项目依赖（本项目使用 Python 3.13 验证）。
 
 ```bash
+uv sync --frozen --python 3.13
+```
+
+如果需要手动安装而不使用锁定文件，也可以用：
+
+```bash
 uv venv --python 3.13 .venv
 uv pip install --python .venv/bin/python -r pyproject.toml
 ```
@@ -70,7 +76,11 @@ OPENAI_MODEL=gpt-4o-mini
 
 | 可选变量 | 作用 | 省略时的行为 |
 | --- | --- | --- |
-| `OPENAI_EMBEDDING_MODEL` | 使用同一网关和密钥调用 embeddings 接口，填写网关支持的嵌入模型名 | 使用本地 NumPy 哈希向量与同义词簇。仅支持对话的网关请留空 |
+| `HUMAN_AGENT_LLM_PROVIDER` | 选择默认模型网关预设：`openai_compat`（默认）、`ollama`、`deepseek`、`zhipu`/`glm`、`heuristic` | 使用 `openai_compat` |
+| `OPENAI_EMBEDDING_MODEL` | 调用 embeddings 接口，填写嵌入模型名（如 `text-embedding-3-small` 或本地 Ollama `nomic-embed-text`） | 使用本地 NumPy 哈希向量与同义词簇。仅支持对话的网关请留空 |
+| `OPENAI_EMBEDDING_BASE_URL` | 独立 embeddings 网关地址（可与对话网关分离，支持本机 Ollama `http://127.0.0.1:11434/v1`） | 回退到 `OPENAI_BASE_URL` |
+| `OPENAI_EMBEDDING_API_KEY` | 独立 embeddings 网关密钥（本机回环地址可留空） | 回退到 `OPENAI_API_KEY` |
+| `HUMAN_AGENT_ENABLE_IM_GATEWAY` | 是否启用冻结中的 IM 网关子系统（设为 `0` 关闭） | 默认 `1`（兼容现有配置） |
 | `HUMAN_AGENT_LOCAL_ENCODER` | 可选。指定本地 ONNX 编码模型绝对路径，同目录放 tokenizer.json。仅为当前项目已授权的记忆补充候选，需安装 semantic 可选依赖 | 关闭。加载失败沿用原有检索，旧向量保持不变 |
 | `OPENAI_SLEEP_MODEL` | 指定夜间复盘使用的对话模型 | 使用 `OPENAI_MODEL`，两者均省略时使用 `gpt-4o-mini` |
 

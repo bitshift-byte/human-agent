@@ -24,6 +24,7 @@ class HeartbeatScheduler:
         self._enabled = enabled
         self._sources: list[ObservationSource] = []
         self._clock: AsyncIOScheduler | None = None
+        self._interval_sec: int = 60
 
     def trigger_routine_patrol(self, check_name: str = "定时健康巡检") -> NeuralEvent:
         return self.publish_observation(ObservationEvent.create(
@@ -53,14 +54,25 @@ class HeartbeatScheduler:
         return ev
 
     def start(self, *, enabled: Callable[[], bool], interval: int = 60) -> None:
+        self._interval_sec = max(1, int(interval))
         if self._clock is not None or not self._sources:
             return
         self._clock = AsyncIOScheduler()
         self._clock.add_job(
-            self.collect, "interval", seconds=interval, args=[enabled], coalesce=True, max_instances=1,
+            self.collect, "interval", seconds=self._interval_sec, args=[enabled], coalesce=True, max_instances=1,
             next_run_time=datetime.now(timezone.utc),
         )
         self._clock.start()
+
+    def status(self) -> dict[str, object]:
+        return {
+            "running": self._clock is not None,
+            "interval_sec": self._interval_sec,
+            "sources": [
+                s.describe() if hasattr(s, "describe") else {"kind": type(s).__name__}
+                for s in self._sources
+            ],
+        }
 
     def stop(self) -> None:
         if self._clock is not None:

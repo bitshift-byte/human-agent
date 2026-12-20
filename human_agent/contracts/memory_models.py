@@ -135,6 +135,136 @@ class RecalledEpisode:
         return asdict(self)
 
 
+@dataclass(frozen=True, slots=True)
+class ContextWindowPolicy:
+    """Clamped sawtooth context window policy derived from the configured model window."""
+
+    model_window: int = 32000
+    base_ratio: float = 0.20
+    high_water_ratio: float = 0.70
+    payload_fold_tokens: int = 500
+    min_base_tokens: int = 4000
+    max_base_tokens: int = 20000
+    min_high_water_tokens: int = 12000
+    max_high_water_tokens: int = 64000
+    omitted_index_max_items: int = 8
+    omitted_index_max_tokens: int = 240
+    exempt_recent_turns: int = 2
+
+    @property
+    def base_budget(self) -> int:
+        raw = int(self.model_window * self.base_ratio)
+        base = max(self.min_base_tokens, min(self.max_base_tokens, raw))
+        if self.model_window < self.min_base_tokens * 2:
+            base = max(400, min(base, int(self.model_window * 0.35)))
+        return base
+
+    @property
+    def high_water(self) -> int:
+        raw = int(self.model_window * self.high_water_ratio)
+        hw = min(self.max_high_water_tokens, raw)
+        if self.model_window >= 20000:
+            hw = max(self.min_high_water_tokens, hw)
+        return max(hw, min(int(self.model_window * 0.80), self.base_budget * 2))
+
+    @property
+    def pinned_quota(self) -> int:
+        return max(200, int(self.base_budget * 0.20))
+
+    @property
+    def tail_quota(self) -> int:
+        return max(400, int(self.base_budget * 0.40))
+
+    @property
+    def ranked_quota(self) -> int:
+        return max(400, self.base_budget - self.pinned_quota - self.tail_quota)
+
+    @property
+    def output_reserve(self) -> int:
+        return min(
+            max(256, self.model_window // 4),
+            min(4096, max(1024, int(self.model_window * 0.15))),
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "model_window": self.model_window,
+            "base_budget": self.base_budget,
+            "high_water": self.high_water,
+            "pinned_quota": self.pinned_quota,
+            "tail_quota": self.tail_quota,
+            "ranked_quota": self.ranked_quota,
+            "output_reserve": self.output_reserve,
+            "payload_fold_tokens": self.payload_fold_tokens,
+        }
+
+
+@dataclass(slots=True)
+class OmittedIndexItem:
+    """Compact directory stub pointing to an episode omitted from the current epoch."""
+
+    episode_id: str
+    age_hours: float
+    label: str
+    artifact_paths: list[str] = field(default_factory=list)
+    reason: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class ContextEpochState:
+    """Serializable sawtooth epoch state for one conversation topic."""
+
+    epoch_id: str
+    topic_id: str
+    epoch_event: str = "cold_start"
+    anchor_turns: list[dict[str, str]] = field(default_factory=list)
+    anchor_episode_ids: list[str] = field(default_factory=list)
+    appended_turns: list[dict[str, str]] = field(default_factory=list)
+    appended_request_ids: list[str] = field(default_factory=list)
+    folded_episode_ids: list[str] = field(default_factory=list)
+    omitted_index: list[dict[str, Any]] = field(default_factory=list)
+    anchor_tokens: int = 0
+    estimated_tokens: int = 0
+    base_budget: int = 6400
+    high_water: int = 22400
+    created_at: str = field(default_factory=utc_now_iso)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+    @classmethod
+    def from_dict(cls, raw: dict[str, Any]) -> ContextEpochState:
+        return cls(
+            epoch_id=str(raw.get("epoch_id", "")),
+            topic_id=str(raw.get("topic_id", "")),
+            epoch_event=str(raw.get("epoch_event") or "cold_start"),
+            anchor_turns=[
+                {"role": str(t.get("role", "user")), "content": str(t.get("content", ""))}
+                for t in raw.get("anchor_turns", ()) if isinstance(t, dict)
+            ],
+            anchor_episode_ids=[str(x) for x in raw.get("anchor_episode_ids", ()) if str(x).strip()],
+            appended_turns=[
+                {
+                    "role": str(t.get("role", "user")),
+                    "content": str(t.get("content", "")),
+                    **({"request_id": str(t["request_id"])} if t.get("request_id") else {}),
+                }
+                for t in raw.get("appended_turns", ()) if isinstance(t, dict)
+            ],
+            appended_request_ids=[str(x) for x in raw.get("appended_request_ids", ()) if str(x).strip()],
+            folded_episode_ids=[str(x) for x in raw.get("folded_episode_ids", ()) if str(x).strip()],
+            omitted_index=[dict(x) for x in raw.get("omitted_index", ()) if isinstance(x, dict)],
+            anchor_tokens=int(raw.get("anchor_tokens", 0)),
+            estimated_tokens=int(raw.get("estimated_tokens", 0)),
+            base_budget=int(raw.get("base_budget", 6400)),
+            high_water=int(raw.get("high_water", 22400)),
+            created_at=str(raw.get("created_at") or utc_now_iso()),
+        )
+
+
 @dataclass(slots=True)
 class ContextTokenBudget:
     total_limit: int = 16000
@@ -161,6 +291,9 @@ class MemoryContextBundle:
     budget: ContextTokenBudget = field(default_factory=ContextTokenBudget)
     assembly_ms: float = 0.0
     funnel: dict[str, int] = field(default_factory=dict)
+    omitted_index: list[OmittedIndexItem] = field(default_factory=list)
+    epoch_event: str = ""
+    folded_episode_ids: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -174,4 +307,7 @@ class MemoryContextBundle:
             "budget": self.budget.to_dict(),
             "assembly_ms": round(self.assembly_ms, 2),
             "funnel": dict(self.funnel),
+            "omitted_index": [item.to_dict() for item in self.omitted_index],
+            "epoch_event": self.epoch_event,
+            "folded_episode_ids": list(self.folded_episode_ids),
         }

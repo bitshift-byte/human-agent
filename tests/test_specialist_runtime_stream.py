@@ -53,7 +53,7 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result.file_readback().lines, ("蓝杉简讯", "2026-12-18"))
             self.assertFalse((workspace / "card.md").exists())
 
-    async def test_callbacks_emit_only_visible_text_and_reset_the_draft_on_a_new_model_call(self):
+    async def test_callbacks_split_visible_text_and_thinking_and_reset_the_draft_on_a_new_model_call(self):
         with tempfile.TemporaryDirectory() as directory:
             stream = []
             progress = _TaskProgress(Path(directory), lambda _text: None, None, "", stream.append)
@@ -69,8 +69,10 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
             await progress.on_llm_new_token(chunk.message.content, chunk=chunk)
             self.assertEqual(stream, [
                 {"kind": "text_delta", "delta": "Visible "},
+                {"kind": "thinking_delta", "delta": "private reasoning"},
                 {"kind": "text_delta", "delta": " prose"},
                 {"kind": "text_delta", "delta": "", "reset": True},
+                {"kind": "thinking_delta", "delta": "private reasoning block"},
                 {"kind": "text_delta", "delta": "Next draft"},
             ])
 
@@ -213,3 +215,40 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
                 )
             self.assertTrue(output.success)
             self.assertEqual(output.deliverable_text, report)
+
+    async def test_thinking_filter_splits_chunks_and_emits_thinking_delta(self):
+        from types import SimpleNamespace
+        from human_agent.contracts import ActiveTaskItem, TaskTextFilter
+
+        flt = TaskTextFilter()
+        vis_parts, think_parts = [], []
+        for chunk in ("前文<thi", "nk>先分析", "第一步</thi", "nk>结论。"):
+            v, t = flt.feed_parts(chunk)
+            vis_parts.append(v)
+            think_parts.append(t)
+        vis_parts.append(flt.finish())
+        self.assertEqual("".join(vis_parts), "前文结论。")
+        self.assertEqual("".join(think_parts), "先分析第一步")
+
+        # Legacy ActiveTaskItem JSON without thinking fields still deserializes cleanly.
+        legacy = ActiveTaskItem(task_id="t1", organ_id="o1", organ_name="专员", one_line_status="完成")
+        self.assertEqual(legacy.thinking_text, "")
+        self.assertEqual(legacy.step_thinking, {})
+
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory)
+            stream = []
+            progress = _TaskProgress(workspace, lambda _: None, None, "", stream.append)
+            await progress.on_llm_new_token(
+                "",
+                chunk=SimpleNamespace(
+                    message=AIMessage(
+                        content="<think>检查路径</think>已开始处理",
+                        additional_kwargs={"reasoning_content": "先确认目标。"},
+                    )
+                ),
+            )
+            thinking_out = "".join(e["delta"] for e in stream if e["kind"] == "thinking_delta")
+            text_out = "".join(e["delta"] for e in stream if e["kind"] == "text_delta")
+            self.assertEqual(thinking_out, "先确认目标。检查路径")
+            self.assertEqual(text_out, "已开始处理")

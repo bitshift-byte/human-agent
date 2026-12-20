@@ -64,6 +64,8 @@ class ActiveTaskItem:
     acceptance: dict[str, Any] = field(default_factory=dict)
     skill_match: dict[str, Any] = field(default_factory=dict)
     specialist_tokens: int | None = None
+    thinking_text: str = ""
+    step_thinking: dict[str, str] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -177,6 +179,8 @@ class DesktopSnapshot:
     schedules_available: bool = False
     prospective_available: bool = False
     protected_project: bool = False
+    context_epoch: dict[str, Any] | None = None
+    omitted_index: list[dict[str, Any]] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -206,6 +210,8 @@ class DesktopSnapshot:
             **({"memory_fetch_available": True} if self.memory_fetch_available else {}),
             **({"pinned_user_profile": self.pinned_user_profile} if self.pinned_user_profile else {}),
             **({"schedules_available": True} if self.schedules_available else {}),
+            **({"context_epoch": self.context_epoch} if self.context_epoch is not None else {}),
+            **({"omitted_index": list(self.omitted_index)} if self.omitted_index else {}),
         }
 
 

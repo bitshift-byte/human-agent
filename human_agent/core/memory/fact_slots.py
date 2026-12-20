@@ -14,6 +14,14 @@ def cue_pattern(cue: str) -> str:
     return rf"(?<![a-z0-9_]){re.escape(cue)}(?![a-z0-9_])" if cue.isascii() else re.escape(cue)
 
 
+_CODE_BLOCK_RE = re.compile(r"(```|~~~).*?(?:\1|\Z)", re.S)
+_EN_SELECTION_ALT = (
+    r"(?:(?:we|our\s+team|this\s+project|our\s+project|the\s+project|project)\s+"
+    r"(?:(?:now|will|officially|always)\s+)?"
+    r"(?:use|uses|chose|selected|decided\s+to\s+use|switched\s+to|migrated\s+to|changed\s+to|standardize\s+on|standardized\s+on|prefer|prefers|adopt|adopts)\b)"
+    r"|(?:(?:database|frontend|sandbox|package\s+manager|test\s+runner|backend\s+framework|output\s+format)\s+(?:is|now\s+uses|switched\s+to|changed\s+to)\b)"
+    r"|(?:switch(?:ed)?\s+to|migrat(?:ed)?\s+to|chang(?:ed)?\s+to)\b"
+)
 _SELECTION_RE = re.compile(
     r"^(?:另外|此外|同时|顺便|还有|"
     r"我(?:们)?|这个项目|本项目|该项目|项目|当前|现在|以后|最终|正式|已经|已|就|统一|"
@@ -22,21 +30,43 @@ _SELECTION_RE = re.compile(
     r"后端框架|接口框架|服务框架|输出格式|文档格式|报告格式|"
     r"从\s*[a-z0-9_]+|[：:\s])*"
     r"(?:采用|使用|选用|选择|改用|换成|改为|换为|迁移到|切换到|只用|用|是|为|"
-    r"(?:we (?:use|chose|selected|decided to use)|switch to)\b)"
-    r"\s*(?:了|的是)?\s*`?",
+    + _EN_SELECTION_ALT
+    + r")\s*(?:了|的是)?\s*`?",
     re.I,
 )
-_NEGATED_RE = re.compile(r"不|别|未|没|并非|避免|取消|放弃|禁止|拒绝|否决|排除|\b(?:not|never|don't)\b", re.I)
-_REVISION_RE = re.compile(r"改用|换成|改为|换为|迁移到|切换到|最终|switch to", re.I)
+_NEGATED_RE = re.compile(r"不|别|未|没|并非|避免|取消|放弃|禁止|拒绝|否决|排除|\b(?:not|never|don't|do not|won't|avoid)\b", re.I)
+_REVISION_RE = re.compile(
+    r"改用|换成|改为|换为|迁移到|切换到|最终|\b(?:switch(?:ed)?\s+to|migrat(?:ed)?\s+to|chang(?:ed)?\s+to|now\s+uses?)\b",
+    re.I,
+)
 _OPEN_SLOT_KEY_RE = re.compile(r"^[a-z][a-z0-9_]{1,40}$")
 _UNCERTAIN_EVIDENCE_RE = re.compile(
     r"[?？]|是否|要不要|能否|可否|怎么|如何|为什么|什么|[吗么呢]|哪个|还是|或者|对比|比较|区别|建议|"
-    r"如果|假如|假设|可能|考虑|打算|计划|尝试|例如|比如|举例|暂定|暂时|备选|待定|待确认|倾向|或许|提议|"
-    r"引用|示例|假定|不确定|据说|听说|提到|[\"“「『>]|"
-    r"\b(?:if|should|could|would|might|maybe|compare|vs|or|whether|consider|example|suggest)\b",
+    r"如果|假如|假设|可能|考虑|打算|计划|尝试|例如|比如|举例|能不能|可不可以|尚未|还没|"
+    r"暂定|暂时|备选|待定|尚待|有待|待确认|倾向|或许|提议|引用|示例|假定|不确定|"
+    r"评估|讨论|调研|分析|请问|以前|曾经|过去|历史上|原先|之前|上次|原来|据说|听说|提到|"
+    r"[\"“「『>]|"
+    r"\b(?:if|should|could|would|might|maybe|compare|vs|or|whether|consider|example|suggest|"
+    r"can|shall|do|does|did|previously|formerly|evaluate)\b",
     re.I,
 )
 _CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+# Public aliases so memory engine and slot registry share a single source of truth.
+SELECTION_RE = _SELECTION_RE
+NEGATED_RE = _NEGATED_RE
+REVISION_RE = _REVISION_RE
+UNCERTAIN_RE = _UNCERTAIN_EVIDENCE_RE
+
+
+def extract_assertions(text: str) -> list[str]:
+    """Keep user statements, excluding quoted examples, questions, and conditional sentences."""
+    clauses: list[str] = []
+    for sentence in re.findall(r"[^。！？?!；;\n]+[。！？?!；;]?", _CODE_BLOCK_RE.sub("\n", text)):
+        if _UNCERTAIN_EVIDENCE_RE.search(sentence) or any(mark in sentence for mark in ('"', "“", "「", "『", ">")):
+            continue
+        clauses.extend(part.strip() for part in re.split(r"[,，]", sentence))
+    return clauses
 
 
 @dataclass(frozen=True, slots=True)
@@ -181,8 +211,8 @@ class FactSlotRegistry:
             + extra
             + r"从\s*[a-z0-9_]+|[：:\s])*"
             r"(?:采用|使用|选用|选择|改用|换成|改为|换为|迁移到|切换到|只用|用|是|为|"
-            r"(?:we (?:use|chose|selected|decided to use)|switch to)\b)"
-            r"\s*(?:了|的是)?\s*`?",
+            + _EN_SELECTION_ALT
+            + r")\s*(?:了|的是)?\s*`?",
             re.I,
         )
 
@@ -294,7 +324,11 @@ _OPEN_CN_FACT_RE = re.compile(
     re.I,
 )
 _OPEN_EN_FACT_RE = re.compile(
-    r"\bproject\s+([a-z][a-z0-9_]{1,32})\s+(?:uses|switched to|changed to|adopts)\s+`?([A-Za-z0-9_./-]{2,48})`?",
+    r"\b(?:(?:this|our)\s+)?project\s+([a-z][a-z0-9_]{1,32})\s+(?:uses|is|switched to|changed to|adopts)\s+`?([A-Za-z0-9_./-]{2,48})`?",
+    re.I,
+)
+_OPEN_EN_FOR_RE = re.compile(
+    r"\bwe\s+(?:use|switched to|adopted|standardized on)\s+`?([A-Za-z0-9_./-]{2,48})`?\s+for\s+([a-z][a-z0-9_]{1,32})\b",
     re.I,
 )
 
@@ -311,9 +345,14 @@ def extract_open_fact_proposals(
         clause = sentence.strip()
         if not clause:
             continue
-        for match in (*_OPEN_CN_FACT_RE.finditer(clause), *_OPEN_EN_FACT_RE.finditer(clause)):
-            raw_key = match.group(1).strip()
-            raw_val = match.group(2).strip().rstrip(".,;:!?，。；：！？")
+        pairs: list[tuple[str, str]] = [
+            (match.group(1), match.group(2))
+            for match in (*_OPEN_CN_FACT_RE.finditer(clause), *_OPEN_EN_FACT_RE.finditer(clause))
+        ]
+        pairs.extend((match.group(2), match.group(1)) for match in _OPEN_EN_FOR_RE.finditer(clause))
+        for raw_key, raw_val in pairs:
+            raw_key = raw_key.strip()
+            raw_val = raw_val.strip().rstrip(".,;:!?，。；：！？")
             mapped = _COMMON_OPEN_SLOTS.get(raw_key.casefold()) or _COMMON_OPEN_SLOTS.get(raw_key)
             if mapped is not None:
                 slot_key, relation = mapped

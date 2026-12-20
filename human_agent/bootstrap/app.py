@@ -18,7 +18,7 @@ from human_agent.adapters.collaboration import WorkspacePeerService
 from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring, WorkspaceSystemSettings
 from human_agent.adapters.embedding import LocalEncoder, LocalOnnx
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
-from human_agent.adapters.llm.openai_compat import OpenAICompatClient
+from human_agent.adapters.llm import build_llm_client
 from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
 from human_agent.adapters.memory_markdown import SpecialistMemory, WorkspaceMemoryMarkdownBridge
 from human_agent.adapters.peer_space import PeerSpaceSettings
@@ -48,7 +48,7 @@ from human_agent.adapters.telemetry.file_logger import TelemetryLogger
 from human_agent.channels.cli import run_cli_loop
 from human_agent.channels.im_gateway import IMChannelGateway, JSONIMChannelStore
 from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings, UserScheduleManager
-from human_agent.contracts import EventKind, NeuralEvent, ObservationSourceKind, SignalLamp
+from human_agent.contracts import ContextWindowPolicy, EventKind, NeuralEvent, ObservationSourceKind, SignalLamp
 from human_agent.ports import (
     CliTicketRuntime, IMGatewayPort, MCPRegistryPort, MemoryMarkdownPort, RuntimeSettingsPort, SkillEvolutionPort,
     SkillRegistryPort, TicketRuntime, UserSchedulePort, WorktreeError,
@@ -153,7 +153,17 @@ def assemble_system(
             kind=EventKind.BRAIN_REPLY_DELTA, lamp=SignalLamp.GREEN, source="llm_adapter", payload=delta_payload,
         ))
 
-    llm = OpenAICompatClient(on_trace=_on_llm_trace, on_delta=_on_llm_delta)
+    raw_epoch_mode = os.getenv("HUMAN_AGENT_CONTEXT_EPOCH_MODE", "on").strip().lower()
+    context_epoch_mode = raw_epoch_mode if raw_epoch_mode in {"on", "shadow", "off"} else "on"
+    raw_win = os.getenv("HUMAN_AGENT_MODEL_CONTEXT_WINDOW", "").strip()
+    try:
+        model_window = max(4000, int(raw_win)) if raw_win else 32000
+    except ValueError:
+        model_window = 32000
+    window_policy = ContextWindowPolicy(model_window=model_window)
+    llm = build_llm_client(
+        on_trace=_on_llm_trace, on_delta=_on_llm_delta, context_window_policy=window_policy,
+    )
     telemetry.write_banner(f"大脑模型驱动已就绪：{llm.provider_name}")
 
     def _reconfigure_llm(api_key: str | None, base_url: str | None, model: str | None) -> None:
@@ -190,7 +200,17 @@ def assemble_system(
         memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store, learning_scope=learning_scope,
         fast_review_skip=os.getenv("HUMAN_AGENT_FAST_REVIEW", "").strip().lower() in {"1", "true", "yes", "on"},
         shadow_store=shadow_store,
+        context_epoch_mode=context_epoch_mode,
+        context_window_policy=window_policy,
     )
+
+    def _apply_runtime_policy(updates: dict) -> None:
+        if "fast_review_skip" in updates:
+            brain.set_fast_review_skip(bool(updates["fast_review_skip"]))
+        if "pre_dispatch_intuition" in updates:
+            brain.set_pre_dispatch_intuition_enabled(bool(updates["pre_dispatch_intuition"]))
+
+    system_settings.set_policy_callback(_apply_runtime_policy)
     app_root = Path(__file__).resolve().parents[2]
     contains_app = workspace.is_relative_to(app_root) or app_root.is_relative_to(workspace)
     database_paths = (Path(resolved_db).resolve(),) if str(resolved_db) != ":memory:" else ()
@@ -232,11 +252,16 @@ def assemble_system(
     brain.set_user_schedules(user_schedules)
     brain.set_memory_markdown(memory_markdown)
     im_config_path = (desktop_paths.root / "im_channels.json") if desktop_paths is not None else (workspace / ".human-agent" / "im_channels.json")
-    im_gateway = IMChannelGateway(
-        store=JSONIMChannelStore(im_config_path),
-        bus=bus,
-        conversations=conversations,
-        observe_ambient=brain.observations_enabled,
+    im_enabled = os.getenv("HUMAN_AGENT_ENABLE_IM_GATEWAY", "1").strip().lower() not in {"0", "false", "no", "off"}
+    im_gateway = (
+        IMChannelGateway(
+            store=JSONIMChannelStore(im_config_path),
+            bus=bus,
+            conversations=conversations,
+            observe_ambient=brain.observations_enabled,
+        )
+        if im_enabled
+        else None
     )
     context_precompiler = SleepContextPrecompiler(
         workspace_dir=workspace,
@@ -472,6 +497,7 @@ def assemble_system(
             proactive_webhook=lambda payload: parse_webhook(payload, workspace_probe.reference),
             proactive_webhook_token=os.environ.get("HUMAN_AGENT_PROACTIVE_WEBHOOK_TOKEN", ""),
             proactive_store=proactive_store,
+            logs_dir=logs,
         )
         if enable_dashboard
         else None

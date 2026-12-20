@@ -92,7 +92,7 @@ export function NeuronDetailPanel({
             <span className="font-mono text-[11px] text-[var(--fg-muted)]">{neuron.neuron_id}</span>
           </div>
 
-          <h3 className="font-serif text-[21px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+          <h3 className="text-[19px] font-semibold tracking-[-0.02em] text-[var(--fg-primary)]">
             {neuron.title}
           </h3>
 
@@ -110,7 +110,7 @@ export function NeuronDetailPanel({
           <div className="text-xs font-medium text-[var(--fg-secondary)]">
             内容摘要
           </div>
-          <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 font-serif text-[14px] leading-[1.7] text-[var(--fg-primary)]">
+          <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 text-[13px] leading-[1.65] text-[var(--fg-primary)]">
             {neuron.core_summary}
           </p>
         </div>

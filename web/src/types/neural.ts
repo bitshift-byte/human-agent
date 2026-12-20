@@ -100,6 +100,7 @@ export type OrganStreamPayload = {
 } & (
   | { kind: "tool_start" | "tool_end"; feed_item: TaskFeedItem }
   | { kind: "text_delta"; delta: string; reset?: boolean }
+  | { kind: "thinking_delta"; delta: string; reset?: boolean }
   | { kind: "message"; text: string }
 );
 
@@ -241,6 +242,8 @@ export interface ActiveTaskItem {
   feed?: TaskFeedItem[];
   final_text?: string;
   step_outputs?: Record<string, string>;
+  thinking_text?: string;
+  step_thinking?: Record<string, string>;
   followup_timeline?: OrganAttempt[];
   organ_status?: OrganLifecycle;
   organ_origin?: OrganOrigin;
@@ -310,6 +313,117 @@ export interface ContextTokenBudget {
   used_total: number;
 }
 
+export interface OmittedIndexItem {
+  episode_id: string;
+  label?: string;
+  title?: string;
+  summary?: string;
+  artifact_paths?: string[];
+  created_at?: string;
+  age_hours?: number;
+  reason?: string;
+}
+
+export interface ContextWindowSummary {
+  model_window: number;
+  base_budget: number;
+  high_water: number;
+}
+
+export interface ContextEpochSnapshot {
+  epoch_id: string;
+  topic_id: string;
+  epoch_event: string;
+  estimated_tokens: number;
+  base_budget: number;
+  high_water: number;
+  anchor_tokens?: number;
+  anchor_episode_ids?: string[];
+  folded_episode_ids?: string[];
+  omitted_index?: OmittedIndexItem[];
+  created_at?: string;
+}
+
+export interface DesktopContextDirectory {
+  other_topics: Array<{ topic_id: string; topic: string; summary: string }>;
+  recent_sessions: Array<{
+    session_id: string;
+    title: string;
+    updated_at: string;
+    last_summary: string;
+    artifact_paths?: string[];
+  }>;
+  recalled_notes: Array<{
+    source_topic_id?: string | null;
+    source_session_id?: string | null;
+    label: string;
+    summary: string;
+    artifact_paths?: string[];
+  }>;
+}
+
+export interface NightlyOccurrence {
+  night: string;
+  scheduled_at: string;
+  state: string;
+  attempts: number;
+  updated_at: string;
+  detail?: string | null;
+}
+
+export interface NightlyJobStatus {
+  enabled: boolean;
+  schedule_time: string;
+  timezone: string;
+  next_run_at: string | null;
+  last_occurrence: NightlyOccurrence | null;
+}
+
+export interface NightlySleepStatus extends NightlyJobStatus {
+  peer_archive?: NightlyJobStatus | null;
+}
+
+export interface PeerProfileItem {
+  peer_id: string;
+  name: string;
+  title: string;
+  capabilities: string[];
+  updated_at?: string;
+}
+
+export interface PeerSpaceDetail {
+  enabled: boolean;
+  connected?: boolean;
+  state?: string;
+  mode?: string;
+  instance_id?: string;
+  space_name?: string;
+  name?: string;
+  title?: string;
+  capabilities?: string[];
+  peer_count?: number;
+  observation_count?: number;
+  detail?: string | null;
+  online_peers?: PeerProfileItem[];
+}
+
+export interface TrustTierDescriptor {
+  tier: string;
+  label: string;
+  summary: string;
+  require_approval: boolean;
+  operations: string[];
+}
+
+export interface PrecompilerStatus {
+  compiled: boolean;
+  compiled_at: string | null;
+  map: string | null;
+  rules: string | null;
+  pitfalls: string | null;
+  digest: string | null;
+}
+
 export interface MemoryContextBundle {
   topic_id: string;
   project_key: string;
@@ -320,6 +434,13 @@ export interface MemoryContextBundle {
   hot_turns: Array<{ role: string; content: string }>;
   budget: ContextTokenBudget;
   assembly_ms: number;
+  context_epoch?: ContextEpochSnapshot | null;
+  context_epoch_mode?: string;
+  context_window?: ContextWindowSummary | null;
+  omitted_index?: OmittedIndexItem[];
+  folded_episode_ids?: string[];
+  funnel?: Record<string, number>;
+  desktop_context?: DesktopContextDirectory | null;
 }
 
 export interface MemoryEpisodeDetail {
@@ -371,6 +492,8 @@ export interface DesktopSnapshot {
     core_summary: string;
   }>;
   memory_context?: MemoryContextBundle | null;
+  context_epoch?: ContextEpochSnapshot | null;
+  omitted_index?: OmittedIndexItem[];
 }
 
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "interrupted";
@@ -389,7 +512,10 @@ export interface TurnMetrics {
   output_tokens?: number;
   cached_tokens?: number;
   total_tokens?: number;
+  specialist_tokens?: number;
+  review_tokens?: number;
   elapsed_ms?: number;
+  end_to_end_ms?: number;
   model?: string;
 }
 
@@ -460,6 +586,13 @@ export interface StatusSnapshot {
   fast_review_skip?: boolean;
   latest_memory_funnel?: Record<string, number>;
   model_tiers?: Record<string, string>;
+  nightly_sleep?: NightlySleepStatus | null;
+  peer_space?: PeerSpaceDetail | null;
+  context_epoch_mode?: string;
+  context_window?: ContextWindowSummary | null;
+  semantic_retrieval_enabled?: boolean;
+  precompiler?: PrecompilerStatus | null;
+  trust_tiers?: TrustTierDescriptor[];
 }
 
 export interface NeuralEvent {
@@ -683,6 +816,7 @@ export interface WorkspaceSnapshot {
   neurons: Neuron[];
   synapses: Synapse[];
   task_drafts?: Record<string, Record<string, string>>;
+  task_thinking?: Record<string, Record<string, string>>;
   reply_drafts?: Record<string, string>;
   storage_error: string | null;
 }
@@ -782,6 +916,8 @@ export interface ConversationTurn {
   replyPreviewText?: string;
   replyTaskId?: string | null;
   streamingText?: string;
+  streamingThinking?: string;
+  thinkingText?: string;
   replyLamp?: SignalLamp;
   replyCreatedAt?: string;
   extraReplies?: WorkspaceReply[];
@@ -816,6 +952,8 @@ export interface SystemAgentPolicySetting {
   spinal_guard_enforced: boolean;
   trial_promotion_threshold: number;
   skills_dirs: string;
+  fast_review_skip?: boolean;
+  pre_dispatch_intuition?: boolean;
 }
 
 export interface SystemSettingsSnapshot {

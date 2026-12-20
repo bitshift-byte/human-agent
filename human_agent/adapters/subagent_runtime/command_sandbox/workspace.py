@@ -25,7 +25,7 @@ _PRIVATE_NAMES = {
     ".human-agent", ".human-agent-worktrees", ".cli-state",
 }
 _SNAPSHOT_EXCLUDED_DIR_NAMES = {
-    "target", "dist", "build", "out", "coverage", ".angular", "__pypackages__", "storybook-static",
+    "target", "dist", "build", "out", "coverage", ".angular", "__pypackages__", "storybook-static", ".alma-snapshots",
 }
 _SNAPSHOT_EXCLUDED_PATHS = {
     ("desktop", "src-tauri", "target"),
@@ -190,8 +190,16 @@ class WorkspaceFiles:
                     pass
 
     @contextmanager
-    def snapshot(self, relative: Path = Path("."), *, preserve_mode: bool = False) -> Iterator[Path]:
+    def snapshot(
+        self,
+        relative: Path = Path("."),
+        *,
+        preserve_mode: bool = False,
+        extensions: Collection[str] = (),
+        max_file_bytes: int | None = None,
+    ) -> Iterator[Path]:
         """Copy permitted regular files into a private, bounded staging directory."""
+        ext_set = {ext.lower().lstrip(".") for ext in extensions if ext}
         with TemporaryDirectory(prefix=_SNAPSHOT_TEMP_PREFIX) as temp:
             root = Path(temp).resolve() / "workspace"
             root.mkdir()
@@ -203,8 +211,12 @@ class WorkspaceFiles:
                 files = self.entries(relative)
             except NotADirectoryError:
                 # Preserve the relative path for searching a single regular file.
-                (root / relative).parent.mkdir(parents=True, exist_ok=True)
-                self._copy_file(relative, root / relative, remaining, preserve_mode=preserve_mode)
+                if (
+                    (not ext_set or relative.suffix.lower().lstrip(".") in ext_set)
+                    and (max_file_bytes is None or self.open_stat_size(relative) <= max_file_bytes)
+                ):
+                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                    self._copy_file(relative, root / relative, remaining, preserve_mode=preserve_mode)
                 yield root
                 return
             while pending:
@@ -225,8 +237,16 @@ class WorkspaceFiles:
                             continue
                         pending.append(path)
                     else:
+                        if ext_set and path.suffix.lower().lstrip(".") not in ext_set:
+                            continue
+                        if max_file_bytes is not None and info.st_size > max_file_bytes:
+                            continue
                         remaining -= self._copy_file(path, root / path, remaining, preserve_mode=preserve_mode)
             yield root
+
+    def open_stat_size(self, relative: Path) -> int:
+        with self.open_file(relative) as source:
+            return os.fstat(source.fileno()).st_size
 
     def _copy_file(self, relative: Path, destination: Path, remaining: int, *, preserve_mode: bool) -> int:
         with self.open_file(relative) as source:

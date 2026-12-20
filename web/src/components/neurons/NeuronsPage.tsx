@@ -1,22 +1,27 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
+import { motion } from "motion/react";
+import * as Dialog from "@radix-ui/react-dialog";
 import {
   Eye,
   EyeOff,
+  History,
   LayoutGrid,
   ListFilter,
   Loader2,
   Moon,
+  RefreshCw,
   Search,
   Table2,
   X,
 } from "lucide-react";
-import { useNeuralStore } from "@/store/useNeuralStore";
+import { fetchJson, useNeuralStore } from "@/store/useNeuralStore";
 import { SynapticCanvas } from "@/components/neurons/SynapticCanvas";
 import { NeuronDetailPanel } from "@/components/neurons/NeuronDetailPanel";
 import { Badge, Button } from "@/components/ui/primitives";
 import { cn, formatRelativeTime } from "@/lib/utils";
+import type { BiTemporalEdge, MemoryEpisodeDetail } from "@/types/neural";
 
-type SubView = "graph" | "directory";
+type SubView = "graph" | "directory" | "facts";
 type TypeFilter = "all" | "habit" | "concept" | "organ" | "peer";
 
 const TYPE_LABELS: Record<string, string> = {
@@ -31,6 +36,54 @@ export function NeuronsPage() {
   const [typeFilter, setTypeFilter] = useState<TypeFilter>("all");
   const [showExpired, setShowExpired] = useState(false);
   const [query, setQuery] = useState("");
+  const [facts, setFacts] = useState<BiTemporalEdge[]>([]);
+  const [factsLoading, setFactsLoading] = useState(false);
+  const [factsError, setFactsError] = useState("");
+  const [includeHistoricalFacts, setIncludeHistoricalFacts] = useState(true);
+  const [factsRevision, setFactsRevision] = useState(0);
+  const [inspectedEpisode, setInspectedEpisode] = useState<MemoryEpisodeDetail | null>(null);
+
+  const precompiler = useNeuralStore((s) => s.precompiler);
+  const semanticRetrievalEnabled = useNeuralStore((s) => s.semanticRetrievalEnabled);
+  const fetchMemoryEpisode = useNeuralStore((s) => s.fetchMemoryEpisode);
+
+  useEffect(() => {
+    if (subView !== "facts") return;
+    const controller = new AbortController();
+    setFactsLoading(true);
+    setFactsError("");
+    const url = `/api/memory/facts?include_historical=${includeHistoricalFacts ? "1" : "0"}`;
+    void fetchJson<{ facts: BiTemporalEdge[] }>(url, { signal: controller.signal })
+      .then((res) => {
+        if (!controller.signal.aborted) setFacts(res.facts ?? []);
+      })
+      .catch((err) => {
+        if (!controller.signal.aborted) {
+          setFactsError(err instanceof Error ? err.message : "读取项目事实失败。");
+        }
+      })
+      .finally(() => {
+        if (!controller.signal.aborted) setFactsLoading(false);
+      });
+    return () => controller.abort();
+  }, [subView, includeHistoricalFacts, factsRevision]);
+
+  const filteredFacts = useMemo(() => {
+    const q = query.trim().toLowerCase();
+    if (!q) return facts;
+    return facts.filter(
+      (f) =>
+        f.fact_text.toLowerCase().includes(q) ||
+        f.src_id.toLowerCase().includes(q) ||
+        f.dst_id.toLowerCase().includes(q) ||
+        f.relation.toLowerCase().includes(q)
+    );
+  }, [facts, query]);
+
+  const openEpisode = async (episodeId: string) => {
+    const ep = await fetchMemoryEpisode(episodeId.replace(/^mem:\/\/ep\//, ""));
+    if (ep) setInspectedEpisode(ep);
+  };
 
   const neurons = useNeuralStore((s) => s.neurons);
   const synapses = useNeuralStore((s) => s.synapses);
@@ -108,10 +161,10 @@ export function NeuronsPage() {
         {/* Page Header */}
         <div className="flex flex-wrap items-end justify-between gap-4">
           <div className="space-y-1">
-            <h2 className="font-serif text-[26px] font-medium tracking-[-0.015em] text-[var(--fg-primary)]">
+            <h2 className="text-[24px] font-semibold tracking-[-0.025em] text-[var(--fg-primary)]">
               神经突触与记忆图谱
             </h2>
-            <p className="text-[14px] text-[var(--fg-secondary)]">
+            <p className="text-[13.5px] text-[var(--fg-secondary)]">
               查看系统记住的长期偏好、主题概念与专员关联权重；常用经验会自动加固，失效连接在整理时清理。
             </p>
           </div>
@@ -132,32 +185,35 @@ export function NeuronsPage() {
             </Button>
 
             <div className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-1 text-xs">
-              <button
-                type="button"
-                onClick={() => setSubView("graph")}
-                className={cn(
-                  "flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer",
-                  subView === "graph"
-                    ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-[var(--shadow-card)]"
-                    : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
-                )}
-              >
-                <LayoutGrid className="h-3.5 w-3.5" />
-                <span>关系图谱</span>
-              </button>
-              <button
-                type="button"
-                onClick={() => setSubView("directory")}
-                className={cn(
-                  "flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition cursor-pointer",
-                  subView === "directory"
-                    ? "bg-[var(--bg-surface)] text-[var(--fg-primary)] shadow-[var(--shadow-card)]"
-                    : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
-                )}
-              >
-                <Table2 className="h-3.5 w-3.5" />
-                <span>列表检索</span>
-              </button>
+              {[
+                { id: "graph" as const, label: "关系图谱", Icon: LayoutGrid },
+                { id: "directory" as const, label: "列表检索", Icon: Table2 },
+                { id: "facts" as const, label: "项目事实库", Icon: History },
+              ].map(({ id, label, Icon }) => {
+                const active = subView === id;
+                return (
+                  <button
+                    key={id}
+                    type="button"
+                    onClick={() => setSubView(id)}
+                    className={cn(
+                      "relative flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors cursor-pointer",
+                      active ? "text-[var(--fg-primary)]" : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                    )}
+                  >
+                    {active && (
+                      <motion.span
+                        layoutId="neurons-subview-pill"
+                        transition={{ type: "spring", stiffness: 460, damping: 36 }}
+                        aria-hidden="true"
+                        className="absolute inset-0 rounded-lg bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                      />
+                    )}
+                    <Icon className={cn("relative z-10 h-3.5 w-3.5", active && "text-[var(--accent-primary)]")} />
+                    <span className="relative z-10">{label}</span>
+                  </button>
+                );
+              })}
             </div>
           </div>
         </div>
@@ -197,62 +253,90 @@ export function NeuronsPage() {
 
         {/* 4 KPI Metric Cards */}
         <section aria-label="图谱统计指标" className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
-            <div className="text-xs font-medium text-[var(--fg-secondary)]">记忆与节点总数</div>
-            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--fg-primary)]">
-              {neurons.length}
+          {[
+            { label: "记忆与节点总数", value: neurons.length, dot: "bg-[var(--accent-primary)]", numClass: "text-[var(--fg-primary)]" },
+            { label: "正式生效连接", value: activeSynCount, dot: "bg-[var(--status-ok)]", numClass: "text-[var(--status-ok)]" },
+            { label: "观察试用中", value: trialSynCount, dot: "bg-[var(--status-warn)]", numClass: "text-[var(--status-warn)]" },
+            { label: "已停用历史连线", value: expiredSynCount, dot: "bg-[var(--fg-muted)]", numClass: "text-[var(--fg-muted)]" },
+          ].map((stat) => (
+            <div key={stat.label} className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
+              <div className="flex items-center gap-1.5 text-xs font-medium text-[var(--fg-secondary)]">
+                <span className={cn("h-1.5 w-1.5 rounded-full", stat.dot)} aria-hidden="true" />
+                <span>{stat.label}</span>
+              </div>
+              <div className={cn("mt-2 text-[28px] font-semibold leading-none tracking-tight tabular-nums", stat.numClass)}>
+                {stat.value}
+              </div>
             </div>
-          </div>
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
-            <div className="text-xs font-medium text-[var(--fg-secondary)]">正式生效连接</div>
-            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--status-ok)]">
-              {activeSynCount}
-            </div>
-          </div>
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
-            <div className="text-xs font-medium text-[var(--fg-secondary)]">观察试用中</div>
-            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--status-warn)]">
-              {trialSynCount}
-            </div>
-          </div>
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 shadow-[var(--shadow-card)]">
-            <div className="text-xs font-medium text-[var(--fg-secondary)]">已停用历史连线</div>
-            <div className="mt-1.5 text-[28px] font-bold leading-none tracking-tight tabular-nums text-[var(--fg-muted)]">
-              {expiredSynCount}
-            </div>
-          </div>
+          ))}
         </section>
 
         {/* Filter Chips & Edge Legend */}
         <div className="flex flex-wrap items-center justify-between gap-3 text-xs">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="mr-0.5 inline-flex items-center gap-1 text-[var(--fg-muted)]">
-              <ListFilter className="h-3.5 w-3.5" />
-              <span>分类</span>
-            </span>
-            {filterItems.map((f) => {
-              const selected = typeFilter === f.id;
-              return (
-                <button
-                  key={f.id}
-                  type="button"
-                  aria-pressed={selected}
-                  onClick={() => setTypeFilter(f.id)}
-                  className={cn(
-                    "inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 font-medium transition-colors duration-150 tabular-nums cursor-pointer",
-                    selected
-                      ? "bg-[var(--accent-inverse)] text-[var(--accent-inverse-fg)] shadow-[var(--shadow-card)]"
-                      : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-primary)] hover:bg-[var(--bg-sidebar)]"
-                  )}
-                >
-                  <span>{f.label}</span>
-                  <span className={cn("font-mono text-[11px]", selected ? "opacity-80" : "text-[var(--fg-muted)]")}>
-                    ({f.count})
-                  </span>
-                </button>
-              );
-            })}
-          </div>
+          {subView === "facts" ? (
+            <div className="flex flex-wrap items-center gap-2">
+              <Badge tone={semanticRetrievalEnabled ? "ok" : "neutral"}>
+                {semanticRetrievalEnabled ? "本地 ONNX 语义检索：已启用" : "语义检索：标准混合检索"}
+              </Badge>
+              <Badge tone={precompiler?.compiled ? "neural" : "neutral"}>
+                {precompiler?.compiled
+                  ? `睡眠预编译：${formatRelativeTime(precompiler.compiled_at)}`
+                  : "睡眠预编译：尚未生成"}
+              </Badge>
+              <button
+                type="button"
+                onClick={() => setIncludeHistoricalFacts((v) => !v)}
+                className={cn(
+                  "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 font-medium cursor-pointer",
+                  includeHistoricalFacts
+                    ? "border-[var(--accent-primary)] bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)]"
+                )}
+              >
+                <History className="h-3.5 w-3.5" />
+                <span>{includeHistoricalFacts ? "包含已替代旧事实" : "仅生效中事实"}</span>
+              </button>
+              <Button
+                type="button"
+                size="xs"
+                variant="secondary"
+                disabled={factsLoading}
+                onClick={() => setFactsRevision((n) => n + 1)}
+              >
+                <RefreshCw className={cn("h-3 w-3", factsLoading && "animate-spin")} />
+                <span>刷新事实</span>
+              </Button>
+            </div>
+          ) : (
+            <div className="flex flex-wrap items-center gap-2">
+              <span className="mr-0.5 inline-flex items-center gap-1 text-[var(--fg-muted)]">
+                <ListFilter className="h-3.5 w-3.5" />
+                <span>分类</span>
+              </span>
+              {filterItems.map((f) => {
+                const selected = typeFilter === f.id;
+                return (
+                  <button
+                    key={f.id}
+                    type="button"
+                    aria-pressed={selected}
+                    onClick={() => setTypeFilter(f.id)}
+                    className={cn(
+                      "inline-flex items-center gap-1 rounded-full px-3.5 py-1.5 font-medium transition-colors duration-150 tabular-nums cursor-pointer",
+                      selected
+                        ? "bg-[var(--accent-inverse)] text-[var(--accent-inverse-fg)] shadow-[var(--shadow-card)]"
+                        : "border border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-primary)] hover:bg-[var(--bg-sidebar)]"
+                    )}
+                  >
+                    <span>{f.label}</span>
+                    <span className={cn("font-mono text-[11px]", selected ? "opacity-80" : "text-[var(--fg-muted)]")}>
+                      ({f.count})
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          )}
 
           {subView === "graph" ? (
             <div className="flex flex-wrap items-center gap-4 text-xs text-[var(--fg-secondary)]">
@@ -293,7 +377,7 @@ export function NeuronsPage() {
           )}
         </div>
 
-        {/* Main Content: Graph Split vs Directory Table */}
+        {/* Main Content: Graph Split vs Directory Table vs Bi-Temporal Facts */}
         {subView === "graph" ? (
           <div className="grid grid-cols-1 gap-4 lg:grid-cols-12">
             <div className="lg:col-span-8">
@@ -314,6 +398,133 @@ export function NeuronsPage() {
                 synapses={synapses}
                 onSelectNeuron={(id) => selectNeuron(id)}
               />
+            </div>
+          </div>
+        ) : subView === "facts" ? (
+          <div className="space-y-4">
+            {precompiler?.compiled && (
+              <div className="rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-xs shadow-[var(--shadow-card)] space-y-2">
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <span className="font-semibold text-[var(--fg-primary)]">睡眠预编译工作区摘要</span>
+                  {precompiler.compiled_at && (
+                    <span className="font-mono text-[11px] text-[var(--fg-muted)]">
+                      编译时间：{precompiler.compiled_at}
+                    </span>
+                  )}
+                </div>
+                <div className="grid grid-cols-1 gap-2 md:grid-cols-2">
+                  {precompiler.map && (
+                    <div className="rounded-lg bg-[var(--bg-sidebar)] p-2.5 text-[var(--fg-secondary)]">
+                      <div className="mb-0.5 text-[10px] font-medium text-[var(--fg-muted)]">目录与测试命令</div>
+                      <div className="whitespace-pre-wrap">{precompiler.map}</div>
+                    </div>
+                  )}
+                  {precompiler.rules && (
+                    <div className="rounded-lg bg-[var(--bg-sidebar)] p-2.5 text-[var(--fg-secondary)]">
+                      <div className="mb-0.5 text-[10px] font-medium text-[var(--fg-muted)]">生效规则</div>
+                      <div className="whitespace-pre-wrap">{precompiler.rules}</div>
+                    </div>
+                  )}
+                  {precompiler.pitfalls && (
+                    <div className="rounded-lg bg-[var(--bg-sidebar)] p-2.5 text-[var(--fg-secondary)]">
+                      <div className="mb-0.5 text-[10px] font-medium text-[var(--fg-muted)]">高频避坑</div>
+                      <div className="whitespace-pre-wrap">{precompiler.pitfalls}</div>
+                    </div>
+                  )}
+                  {precompiler.digest && (
+                    <div className="rounded-lg bg-[var(--bg-sidebar)] p-2.5 text-[var(--fg-secondary)]">
+                      <div className="mb-0.5 text-[10px] font-medium text-[var(--fg-muted)]">工作区精炼摘要</div>
+                      <div className="whitespace-pre-wrap">{precompiler.digest}</div>
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
+
+            {factsError && (
+              <p role="alert" className="rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-4 py-3 text-xs text-[var(--status-danger)]">
+                {factsError}
+              </p>
+            )}
+
+            <div className="overflow-hidden rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]">
+              <div className="overflow-x-auto">
+                <table className="w-full border-collapse text-left text-xs">
+                  <thead>
+                    <tr className="border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-xs font-medium text-[var(--fg-secondary)]">
+                      <th className="px-4 py-3">状态</th>
+                      <th className="px-3 py-3">事实内容</th>
+                      <th className="px-3 py-3">关系三元组</th>
+                      <th className="px-3 py-3 text-right">置信/权重</th>
+                      <th className="px-3 py-3">有效区间</th>
+                      <th className="px-4 py-3 text-right">溯源</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[var(--border-subtle)]">
+                    {factsLoading && filteredFacts.length === 0 ? (
+                      <tr>
+                        <td colSpan={6} className="py-10 text-center text-[var(--fg-muted)]">
+                          正在读取项目事实库…
+                        </td>
+                      </tr>
+                    ) : filteredFacts.length > 0 ? (
+                      filteredFacts.map((fact) => {
+                        const active = !fact.valid_until;
+                        return (
+                          <tr key={fact.edge_id} className={cn(!active && "opacity-70")}>
+                            <td className="px-4 py-3 whitespace-nowrap">
+                              <Badge tone={active ? "ok" : "neutral"}>
+                                {active ? "生效中" : "已替代"}
+                              </Badge>
+                            </td>
+                            <td className="max-w-md px-3 py-3 text-[var(--fg-primary)]">
+                              <div className={cn(!active && "line-through text-[var(--fg-muted)]")}>
+                                {fact.fact_text}
+                              </div>
+                              {fact.superseded_by && (
+                                <div className="mt-0.5 font-mono text-[10px] text-[var(--fg-muted)]">
+                                  替代者：{fact.superseded_by}
+                                </div>
+                              )}
+                            </td>
+                            <td className="max-w-[260px] px-3 py-3 font-mono text-[11px] text-[var(--fg-secondary)]">
+                              <div className="truncate" title={`${fact.src_id} -> ${fact.relation} -> ${fact.dst_id}`}>
+                                {fact.src_id} · {fact.relation} · {fact.dst_id}
+                              </div>
+                            </td>
+                            <td className="px-3 py-3 text-right font-mono tabular-nums text-[var(--fg-secondary)] whitespace-nowrap">
+                              {fact.confidence.toFixed(2)} / {fact.weight.toFixed(2)}
+                            </td>
+                            <td className="px-3 py-3 font-mono text-[10px] text-[var(--fg-muted)] whitespace-nowrap">
+                              <div>起：{formatRelativeTime(fact.valid_from)}</div>
+                              {fact.valid_until && <div>止：{formatRelativeTime(fact.valid_until)}</div>}
+                            </td>
+                            <td className="px-4 py-3 text-right whitespace-nowrap">
+                              {fact.source_episode_id ? (
+                                <button
+                                  type="button"
+                                  onClick={() => void openEpisode(fact.source_episode_id!)}
+                                  className="font-mono text-[11px] text-[var(--accent-neural)] hover:underline cursor-pointer"
+                                >
+                                  原文
+                                </button>
+                              ) : (
+                                <span className="text-[var(--fg-muted)]">—</span>
+                              )}
+                            </td>
+                          </tr>
+                        );
+                      })
+                    ) : (
+                      <tr>
+                        <td colSpan={6} className="py-12 text-center text-sm text-[var(--fg-muted)]">
+                          暂无匹配的双时间项目事实记录。
+                        </td>
+                      </tr>
+                    )}
+                  </tbody>
+                </table>
+              </div>
             </div>
           </div>
         ) : (
@@ -390,6 +601,55 @@ export function NeuronsPage() {
           </div>
         )}
       </div>
+
+      <Dialog.Root
+        open={inspectedEpisode !== null}
+        onOpenChange={(open) => {
+          if (!open) setInspectedEpisode(null);
+        }}
+      >
+        <Dialog.Portal>
+          <Dialog.Overlay className="fixed inset-0 z-50 bg-black/55 backdrop-blur-[2px]" />
+          <Dialog.Content
+            aria-describedby={undefined}
+            className="fixed left-1/2 top-1/2 z-50 flex max-h-[80vh] w-[92vw] max-w-xl -translate-x-1/2 -translate-y-1/2 flex-col overflow-hidden rounded-2xl border border-[var(--border-strong)] bg-[var(--bg-surface)] shadow-2xl focus:outline-none"
+          >
+            <div className="flex items-center justify-between border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-2.5">
+              <Dialog.Title className="truncate font-mono text-xs font-semibold text-[var(--fg-primary)]">
+                原始情景回溯 · mem://ep/{inspectedEpisode?.episode_id}
+              </Dialog.Title>
+              <Dialog.Close asChild>
+                <button
+                  type="button"
+                  aria-label="关闭"
+                  className="rounded-md p-1 text-[var(--fg-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] cursor-pointer"
+                >
+                  <X className="size-4" />
+                </button>
+              </Dialog.Close>
+            </div>
+            {inspectedEpisode && (
+              <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+                <div className="font-mono text-[10px] text-[var(--fg-muted)]">
+                  会话：{inspectedEpisode.session_id} · 记录时间：{inspectedEpisode.created_at}
+                </div>
+                <div className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-3">
+                  <div className="text-[11px] font-medium text-[var(--fg-secondary)]">当时提问</div>
+                  <div className="whitespace-pre-wrap leading-relaxed text-[var(--fg-primary)]">
+                    {inspectedEpisode.user_text}
+                  </div>
+                </div>
+                <div className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+                  <div className="text-[11px] font-medium text-[var(--fg-secondary)]">当时回复 / 交付</div>
+                  <div className="whitespace-pre-wrap leading-relaxed text-[var(--fg-primary)]">
+                    {inspectedEpisode.assistant_text || "（无正文记录）"}
+                  </div>
+                </div>
+              </div>
+            )}
+          </Dialog.Content>
+        </Dialog.Portal>
+      </Dialog.Root>
     </div>
   );
 }

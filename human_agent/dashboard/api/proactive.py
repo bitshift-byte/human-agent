@@ -40,6 +40,8 @@ def _journal(row: dict[str, Any]) -> dict[str, Any]:
 
 def workbench(
     store: ProactiveStore, brain: SupervisorBrain, session_id: str | None, *, details: bool, zone: str,
+    sensors: dict[str, Any] | None = None,
+    webhook: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     payload = {
         "mode": store.mode(),
@@ -53,5 +55,7 @@ def workbench(
             journal=[_journal(row) for row in store.workspace_observations(session_id)],
             intentions=[asdict(item) for item in store.list_intentions(session_id)],
             thresholds=store.attention_overrides(session_id),
+            **({"sensors": sensors} if sensors is not None else {}),
+            **({"webhook": webhook} if webhook is not None else {}),
         )
     return payload

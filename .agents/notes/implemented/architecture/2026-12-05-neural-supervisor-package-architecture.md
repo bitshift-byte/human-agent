@@ -819,3 +819,70 @@ scripts/eval78.py 处理两阶段预登记、签名复验、前置阶段回算�
 - 全量单元测试 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`（允许本机 loopback 与 macOS 原生沙箱）：**988 项运行，975 项通过，13 项按平台/Docker 开关跳过，0 失败，0 错误（113.320s）**。
 - 隔离临时工作区真实模型复验（进程级环境变量指定 `http://127.0.0.1:3425/v1` 与 `auto/deepseek-v4-flash`，未修改 `.env`，未打印密钥）：第 1 轮调用 `2547.4ms`；开放事实槽位 `trunk_based` → `gitflow` 双时间失效通过；`compile_contract_from_text` 生成合约并对真实模型输出 `json_keys` 首轮 `passed`（`1717.4ms`）；重启后 `shadow.db` 保留 `count=1` 且一键 `purge` 归 `0`；`SalienceWeights.prior` 经 `HELPFUL` 反馈从 `0.45` 调至 `0.466` 并跨重启精确读回。
 - 证据边界：尚未完成 30 天真实日常工作流随访与等预算独立盲评，当前仍维持 `HOLD` 判断。
+
+
+## 2026-12-20 周报会话根因修复（多轮连续性、泛化材料核验、防死循环与开放目标验收）
+
+### PDF 设计目标
+
+对照《Human Agent 类脑设计图解 2.0》第 1–5 页：大脑（Supervisor）只管轻巧感知、上下文衔接与发令，不吞原始工具日志，但必须能看见手脚回传的一句话结果并保持主目标连贯（第 1–2 页）；核验依据必须是实际读到的客观证据，不能用死板的字面规则误杀合法产物，也不能用假文案掩盖失败原因（第 4–5 页）。
+
+### 代码已具备行为（入口、责任边界、失败行为与零表结构迁移）
+
+1. **开放目标与工单输出路径验收修复**（[delivery.py](../../../../human_agent/core/cognition/delivery.py)、[prompt_codec.py](../../../../human_agent/adapters/llm/openai_compat/prompt_codec.py)）：
+   - `GlobalDelivery.prepare()` 新增 `_split_scope_paths()` 与 `_extract_instruction_targets()`（纯标准库 `re`，不违反 `core/` 边界）：当 `scope_paths` 与 `user_request` 未显式写出文件时，自动从 `ticket.instruction` 输出子句提取 `data/artifacts/...` 文件或目录，写入契约 `targets` / `target_dirs`。
+   - `GlobalDelivery._review()` 对非空 `targets` 保持原有严格一对一匹配与 SHA-256 核验不变；当 `targets` 为空且非复核/非固定单件契约时，仅在产物位于 `target_dirs`（或 `data/artifacts/`）内、无 `..` 穿越、且逐份具备 SHA-256 写入回执并通过 `verifier.matches()` 时放行。失败文案区分“缺少可核验的文件写入回执”与“缺少匹配的目标、版本或写入回执”。旧 `delivery_pending` 缺 `target_dirs` 字段向后兼容。
+   - 更新 `DispatchArgs.scope_paths` 与 `DispatchArgs.source_needed` 描述，引导总管填写具体输出路径与可核验材料范围。
+
+2. **`context_epoch` 与情景记忆异步回写同步 + 初始主目标锚定**（[review_coordinator.py](../../../../human_agent/core/supervisor/review_coordinator.py)、[brain_loop.py](../../../../human_agent/core/supervisor/brain_loop.py)、[desktop_builder.py](../../../../human_agent/core/supervisor/desktop_builder.py)）：
+   - `ReviewCoordinator.deliver_organ_result()` 在 `context_epoch_mode == "on"` 时，复用 `ContextEpochManager.append_exchange()` 按 `request_id` 幂等原地替换 `"交给检索专员处理。"` 为专员真实回复；`brain_loop.py` 审批拒绝与任务取消路径同步回写。
+   - `ReviewCoordinator.review_and_finish()` 在 `ask`（`needs_input`）分支同样更新 `memory_episodes` 真实追问，但未验收时传 `artifact_paths=[]`，避免污染记忆。
+   - `DesktopBuilder.build()` 在 `route is None`（冷启动首轮）且非问候语时将首句写入 `topic_meta["goal"]`，防止后续子步骤覆写主目标；显式 `revise_goal` 仍按原规则更新。
+
+3. **泛化 `source_needed` 核验、重复调用防死循环与真实错误保留**（[targets.py](../../../../human_agent/adapters/subagent_runtime/langgraph_runner/targets.py)、[runner.py](../../../../human_agent/adapters/subagent_runtime/langgraph_runner/runner.py)）：
+   - 新增 `directory_references()`、`source_in_directories()`、`is_broad_source_scope()`：仅在 `source_needed` 不含具体文件名/URL 且属于开放式多目录/时间范围描述时进入泛化核验模式（仍拒绝 `README.md`/运行日志等样板文件及超出限定目录的文件，且仍要求逐字摘录原文）。具体文档名（如 `采购合同原文`、`工作记录`）保持严格 `has_source_identity()`。
+   - 在 `require_action_approval` 内对读/搜/核对工具按 `(name, args)` 计数：第 3 次相同调用返回纠正提示，第 5 次抛出 `_ToolLoopAbort` 并保存轨迹后干净中止。
+   - 修复 `runner.py` 对 `request_missing_input` 长回复（>120 字）与上游代理循环终止文本的误覆盖，不再硬改写为 `"我没读到..."`。
+
+4. **`rg_search` 快照过滤**（[workspace.py](../../../../human_agent/adapters/subagent_runtime/command_sandbox/workspace.py)、[toolset.py](../../../../human_agent/adapters/subagent_runtime/builtin_tools/toolset.py)）：
+   - `WorkspaceFiles.snapshot()` 支持可选 `extensions` 与 `max_file_bytes` 过滤并排除 `.alma-snapshots`，`rg_search` 传入 `extensions=extensions, max_file_bytes=2 MiB`，命令沙箱默认行为不变。
+
+5. **前端展示专员真实消耗与端到端耗时**（[neural.ts](../../../../web/src/types/neural.ts)、[TurnItem.tsx](../../../../web/src/components/chat/TurnItem.tsx)、[Composer.tsx](../../../../web/src/components/chat/Composer.tsx)）：
+   - `TurnMetrics` 补齐 `specialist_tokens`、`review_tokens`、`end_to_end_ms`；`TurnItem` 在单轮指标栏和悬浮详情中展示端到端/总管耗时与专员 Token 消耗；`Composer` 会话累计 Token 统计同步计入专员与复核消耗。
+
+- **旧数据兼容**：**零 SQLite Schema 变更**，现有 `brain.db` / `memory.db` 无需迁移。
+
+### 实测证据与边界
+
+- **专项回归测试**：[test_weekly_report_session_root_causes.py](../../../../tests/test_weekly_report_session_root_causes.py) **6/6 通过**（覆盖 `GlobalDelivery` 从 `instruction` 提取具体路径/目录目标与安全边界、`context_epoch` 与 `memory_episodes` 异步回写及主目标锚定、泛化 `source_needed` 核验与样板文件拒收、重复调用防死循环与长追问/代理停机文本保留、65 MiB 大文件下 `rg_search` 快照过滤）。
+- **AST 架构门禁**：`tests/test_architecture_guardrails.py` **2/2 通过**。
+- **全量单元测试**：`env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`（允许本机 loopback 与原生沙箱）：**1010 项运行，997 项通过，13 项按平台/Docker 开关跳过，0 失败，0 错误（131.726s）**。
+- **前端构建**：`npm --prefix web run typecheck && npm --prefix web run build` 通过（`vite build` 2.51s）。
+- **临时工作区真实模型 + 实端口 Web 复验**（`cpa/deepseek-v4-flash`，`HUMAN_AGENT_CONTEXT_EPOCH=on`，`HUMAN_AGENT_GLOBAL_DELIVERY=enforce`，含 65 MiB 稀疏二进制文件 `large_asset.bin`，`GET /` 返回 `200` / 2902 字节）：
+  - 第 1 轮（“帮我整理一份本周项目的研发进展周报。”）：`21.1s`，`specialist_tokens=21471`、`review_tokens=1674`、`end_to_end_ms=21000`，`status=completed`，产出 `data/artifacts/live_req_1/weekly_report.md` 并通过 `GlobalDelivery` 验收；`context_epoch` 写入真实周报回复。
+  - 第 2 轮（“看看有哪些正在工作的目录？”）：`16.6s`，`specialist_tokens=14036`、`end_to_end_ms=15000`，`status=completed`，`context_epoch` 写入真实目录盘点表格（含 `large_asset.bin` 未触发 64 MiB 报错）。
+  - 第 3 轮（“选择1”）：`7.6s`，总管在 `recent_turns` 中看到第 2 轮真实目录盘点表格（不再是孤零零的“交给检索专员处理。”），直接基于上轮结果澄清“上一轮我给的是目录盘点，没有列出可选项”，未再盲目重派。
+  - 刷新复查 `GET /api/sessions/{sid}` 完整返回 3 轮持久化消息、指标与产物路径。
+- **证据边界**：上述真实模型复验在隔离临时工作区完成（单会话 3 轮）；第 2 轮中话题路由器将其判为新话题 `查看当前有哪些正在使用的工作目录`，而 `concept_weekly` 保留了第 1 轮主目标与周报回执。长期跨会话多日观测及等预算独立盲评仍属后续范围。
+
+## 2026-12-20 工程底座加固与架构拆分（10 项治理问题）
+
+### 范围与边界决定
+
+- **依赖锁定与 CI**：`pyproject.toml` 为 `openai` (`<4`)、`pydantic` (`<3`)、`httpx` (`<1`)、`numpy` (`<3`)、`langchain` (`<2`)、`langchain-openai` (`<2`)、`langgraph` (`<2`) 补充主版本上限（与 `desktop/scripts/requirements.lock`  pins 兼容），生成根 `uv.lock`（94 个包）；新增 `.github/workflows/ci.yml`（`python-tests`、`web-checks`、`desktop-rust-checks`）。
+- **上帝文件拆分（保持零外部破坏）**：
+  - `human_agent/core/supervisor/brain_loop.py`（2,808 行 -> 1,082 行）：沿用 `ProactiveCoordinator` / `ReviewCoordinator` 模式，拆出 `context_coordinator.py`、`dispatch_coordinator.py`、`turn_coordinator.py`，并将 `refresh_proactive_eligibility` / `recover_proactive` 迁入 `proactive_coordinator.py`。`SupervisorBrain` 保留全部公开及测试调用的薄转发方法；`context_coordinator.py` 保留 `human_agent.core.supervisor.brain_loop` logger 名以兼容既有日志断言；`report_plan_step` 在未挂载协调器的 `Mock` 绑定调用下安全回退到临时 `DispatchCoordinator(self)`。
+  - `human_agent/dashboard/api/server.py`（2,088 行 -> 484 行）：拆出 `http_transport.py`、`routes_goals.py`、`routes_sessions.py`、`routes_admin.py`，`DashboardServer` 仅保留生命周期、`NerveBus` 订阅与 SSE 广播、`build_full_state` 及请求分发；`_read_offline_eval_report` 返回结构保持逐字段兼容。
+- **冻结子系统与 AST 门禁**：`tests/test_architecture_guardrails.py` 新增 `test_cognition_module_set_is_frozen`（锁定 `core/cognition/` 19 个文件）、`test_god_file_line_budgets`（`brain_loop.py <= 1100`、`server.py <= 750`）、`test_no_silent_exception_swallowing`（禁止宽泛 `except` 仅含 `pass` / `...`）。`bootstrap/app.py` 支持 `HUMAN_AGENT_ENABLE_IM_GATEWAY=0` 关闭冻结的 IM 网关。
+- **异常可观测性与健康快照**：移除 `nerve_bus.py`、`advisory.py`、`regression.py`、`openai_compat/client.py`、`context_precompiler.py`、`web_search.py`、`hybrid_embedder/provider.py`、`context_coordinator.py`、`http_transport.py`、`routes_admin.py` 中的静默吞没；`HippocampalMemoryEngine` 增加 `_degraded_errors` / `health_status()`，`HybridEmbeddingProvider` 增加 `_fallback_count` / `status()`，`SupervisorBrain.get_status_snapshot()` 暴露 `health` 汇总（含 `frozen_subsystems_enabled`）。
+- **独立嵌入网关与 LLM 工厂**：`HybridEmbeddingProvider` 读取 `OPENAI_EMBEDDING_BASE_URL`、`OPENAI_EMBEDDING_API_KEY`（本机回环地址可免密钥使用 Ollama）；新增 `human_agent/adapters/llm/__init__.py::build_llm_client` 支持 `HUMAN_AGENT_LLM_PROVIDER`（`openai_compat`、`ollama`、`deepseek`、`zhipu`/`glm`、`heuristic`）。
+- **双语记忆事实提取收口**：`fact_slots.py` 成为 `SELECTION_RE` / `NEGATED_RE` / `REVISION_RE` / `UNCERTAIN_RE` 与 `extract_assertions` 的单一真源，`engine.py` 取消重复正则定义；增强英文声明与切换表达识别，同时保持疑问、假设、引用与否定拦截。
+- **仓库卫生与安全边界**：`.gitignore` 忽略 `output/` 与 `tmp/`；5 份受跟踪设计 PDF 通过 `git mv` 移入 `docs/design/` 并更新 `AGENTS.md` 链接；新增 `docs/README.md`（主线/冻结清单及 `SpinalGuard` 三层纵深防御契约）与 `scripts/README.md`（活跃脚本与测试引用历史脚本分类）。
+
+### 兼容与验证证据
+
+- **旧数据兼容**：零 SQLite Schema 变更。
+- **架构门禁与专项测试**：`tests/test_architecture_guardrails.py`（5/5）及 `tests/test_engineering_hardening.py`（8/8）全部通过（13/13 OK）。
+- **全量 Python 单测**：`env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`（允许本机 loopback / 原生沙箱）：1,022 项中 1,006 项直接通过、13 项按平台/Docker 开关跳过；暴露的 3 处拆分兼容问题（`context_coordinator` logger 名 2 例与 `report_plan_step` 未绑定 `Mock` 调用 1 例）已修复并逐项复验通过（3/3 OK）。
+- **前端检查**：`npm --prefix web run typecheck && npm --prefix web run build` 通过（`vite build` 2.79s）。
+- **证据边界**：本轮为结构加固与本地测试验证；GitHub Actions 工作流（`.github/workflows/ci.yml`）尚未在远端 Runner 上实际触发，独立外部 Ollama / 嵌入网关也仅通过 Mock 与配置单测验证。

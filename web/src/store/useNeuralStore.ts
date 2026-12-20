@@ -6,6 +6,7 @@ import type {
   ActiveTaskItem,
   ApprovalMode,
   BoardUpdateEvent,
+  ContextWindowSummary,
   ConversationTurn,
   DesktopSnapshot,
   EnvironmentSummary,
@@ -15,14 +16,18 @@ import type {
   MemoryEpisodeDetail,
   NeuralEvent,
   Neuron,
+  NightlySleepStatus,
   OrganStreamPayload,
+  PeerSpaceDetail,
   PlanBoardSnapshot,
   PlanBoardSummary,
   PlasticityNotice,
+  PrecompilerStatus,
   RegisteredOrgan,
   SessionSearchResult,
   SleepReport,
   Synapse,
+  TrustTierDescriptor,
   TurnAttachment,
   WorkingStateCard,
   WorkspaceApproval,
@@ -34,11 +39,24 @@ import type {
 } from "@/types/neural";
 
 type ActivePage = "chat" | "neurons" | "settings";
-export type SettingsTab = "api" | "agents" | "skills" | "mcp" | "schedules" | "memory" | "im";
-const SETTINGS_TABS: readonly SettingsTab[] = ["api", "agents", "skills", "mcp", "schedules", "memory", "im"];
+export type SettingsTab = "api" | "agents" | "skills" | "mcp" | "schedules" | "memory" | "peers" | "im";
+const SETTINGS_TABS: readonly SettingsTab[] = ["api", "agents", "skills", "mcp", "schedules", "memory", "peers", "im"];
 type ThemeMode = "light" | "dark";
-type RightPanelTab = "specialist" | "board" | "memory";
+export type RightPanelTab = "specialist" | "board" | "memory" | "proactive" | "growth";
+export type ToastTone = "ok" | "warn" | "danger" | "neutral";
+export interface ToastItem {
+  id: string;
+  message: string;
+  tone?: ToastTone;
+}
+export interface ProactiveSummary {
+  mode: string;
+  noticeCount: number;
+  pendingApprovalCount: number;
+}
 type TaskDrafts = Record<string, Record<string, string>>;
+const toastTimers = new Map<string, number>();
+let toastSeq = 0;
 
 const VALID_SESSION_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const SEEN_EVENT_IDS = new Set<string>();
@@ -124,7 +142,10 @@ function getInitialLeftSidebarOpen(): boolean {
 
 function getInitialRightInspectorOpen(): boolean {
   if (typeof window === "undefined") return false;
-  return window.localStorage.getItem("ha-right-inspector") === "1";
+  const saved = window.localStorage.getItem("ha-right-inspector");
+  if (saved === "1") return true;
+  if (saved === "0") return false;
+  return window.innerWidth >= 1280;
 }
 
 function readDismissedTasks(): Set<string> {
@@ -205,6 +226,8 @@ function projectWorkspaceTurn(
     replyPreviewText: firstReply?.preview_text,
     replyTaskId: firstReply?.task_id,
     streamingText: isPending ? existing?.streamingText : undefined,
+    streamingThinking: isPending ? existing?.streamingThinking : undefined,
+    thinkingText: existing?.thinkingText ?? existing?.streamingThinking,
     replyLamp: firstReply?.lamp,
     replyCreatedAt: firstReply?.created_at,
     extraReplies: extraReplies.length > 0 ? extraReplies : undefined,
@@ -277,13 +300,8 @@ function focusNewRunningTask(state: NeuralStoreState, tasks: ActiveTaskItem[]): 
   if (!started.length) return {};
   const seenRunningTaskIds = new Set([...state.seenRunningTaskIds, ...started.map((task) => task.task_id)]);
   const task = started.filter((item) => !state.dismissedTaskIds.has(item.task_id)).at(-1);
-  return task ? {
-    seenRunningTaskIds,
-    focusedTaskId: task.task_id,
-    focusedArtifactIndex: null,
-    rightPanelTab: "specialist",
-    rightInspectorOpen: true,
-  } : { seenRunningTaskIds };
+  // Inline specialist card expands inside the main chat stream; keep the user's current right tab intact.
+  return task ? { seenRunningTaskIds, focusedTaskId: task.task_id, focusedArtifactIndex: null } : { seenRunningTaskIds };
 }
 
 function retainRunningDrafts(drafts: TaskDrafts, tasks: ActiveTaskItem[]): TaskDrafts {
@@ -305,13 +323,18 @@ function retainRunningDrafts(drafts: TaskDrafts, tasks: ActiveTaskItem[]): TaskD
 }
 
 function resetTaskFocus(state: NeuralStoreState): Partial<NeuralStoreState> {
+  const keepOpenTab =
+    state.rightPanelTab === "memory" ||
+    state.rightPanelTab === "proactive" ||
+    state.rightPanelTab === "growth";
   return {
     focusedTaskId: null,
     focusedArtifactIndex: null,
-    rightInspectorOpen: state.rightPanelTab === "memory" && state.rightInspectorOpen,
-    rightPanelTab: "memory",
+    rightInspectorOpen: keepOpenTab && state.rightInspectorOpen,
+    rightPanelTab: keepOpenTab ? state.rightPanelTab : "memory",
     tasksById: {},
     taskDrafts: {},
+    taskThinking: {},
   };
 }
 
@@ -340,6 +363,14 @@ interface NeuralStoreState {
   storageError: string | null;
   llmProvider: string;
   environment: EnvironmentSummary | null;
+  nightlySleep: NightlySleepStatus | null;
+  peerSpace: PeerSpaceDetail | null;
+  precompiler: PrecompilerStatus | null;
+  semanticRetrievalEnabled: boolean;
+  trustTiers: TrustTierDescriptor[];
+  contextEpochMode: string;
+  contextWindow: ContextWindowSummary | null;
+  latestMemoryFunnel: Record<string, number>;
   focusDndMode: boolean;
   approvalMode: ApprovalMode;
   deferredYellow: string[];
@@ -356,6 +387,7 @@ interface NeuralStoreState {
   organRegistryRevision: number;
   tasksById: Record<string, ActiveTaskItem>;
   taskDrafts: TaskDrafts;
+  taskThinking: TaskDrafts;
   heldApprovals: HeldApproval[];
   recentEvents: NeuralEvent[];
   plasticityFeed: PlasticityNotice[];
@@ -395,6 +427,8 @@ interface NeuralStoreState {
   seenRunningTaskIds: Set<string>;
   commandPaletteOpen: boolean;
   theme: ThemeMode;
+  proactiveSummary: ProactiveSummary;
+  toasts: ToastItem[];
 
   // Actions
   connectSSE: () => () => void;
@@ -412,6 +446,7 @@ interface NeuralStoreState {
   toggleDnd: () => Promise<void>;
   setApprovalMode: (mode: ApprovalMode) => Promise<void>;
   runSleepCycle: () => Promise<SleepReport | null>;
+  triggerPatrol: (anomaly?: boolean) => Promise<boolean>;
   dismissSleepReport: () => void;
   clearError: () => void;
 
@@ -450,6 +485,9 @@ interface NeuralStoreState {
   setBoardModalOpen: (open: boolean) => void;
   setCommandPaletteOpen: (open: boolean) => void;
   toggleTheme: () => void;
+  setProactiveSummary: (summary: ProactiveSummary) => void;
+  pushToast: (message: string, tone?: ToastTone) => void;
+  dismissToast: (id: string) => void;
 }
 
 const initialRoute = readInitialRoute();
@@ -538,6 +576,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             synapses: snap.synapses.length ? snap.synapses : prev.synapses,
             tasksById,
             taskDrafts: snap.task_drafts ?? {},
+            taskThinking: snap.task_thinking ?? {},
             heldApprovals: sessionPending,
             latestTrace: lastTrace,
           };
@@ -594,6 +633,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             turns,
             tasksById,
             taskDrafts: retainRunningDrafts(prev.taskDrafts, incoming.tasks),
+            taskThinking: retainRunningDrafts(prev.taskThinking, incoming.tasks),
             latestTrace,
             heldApprovals: collectPendingApprovals(turns),
           };
@@ -609,13 +649,23 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         const { payload } = JSON.parse((msg as MessageEvent).data) as NeuralEvent;
         if (payload.session_id !== sessionId || typeof payload.request_id !== "string") return;
         const text = typeof payload.text === "string" ? payload.text : "";
+        const thinking = typeof payload.thinking === "string" ? payload.thinking : "";
         const reset = payload.reset === true;
-        if (!text && !reset) return;
+        if (!text && !thinking && !reset) return;
         set((state) => {
           const index = state.turns.findIndex((turn) => turn.requestId === payload.request_id && turn.pending);
           if (index < 0) return state;
           const turns = [...state.turns];
-          turns[index] = { ...turns[index], streamingText: reset ? undefined : ((turns[index].streamingText ?? "") + text).slice(0, 32000) };
+          const prevTurn = turns[index];
+          turns[index] = {
+            ...prevTurn,
+            ...(text || reset
+              ? { streamingText: reset ? undefined : ((prevTurn.streamingText ?? "") + text).slice(0, 32000) }
+              : {}),
+            ...(thinking
+              ? { streamingThinking: ((prevTurn.streamingThinking ?? "") + thinking).slice(0, 16000) }
+              : {}),
+          };
           return { turns };
         });
       } catch (err) {
@@ -647,6 +697,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             };
           }
 
+          if (payload.kind === "thinking_delta") {
+            const step = payload.step_id ?? "";
+            const thoughts = state.taskThinking[task.task_id] ?? {};
+            const prefix = !payload.reset ? thoughts[step] ?? "" : "";
+            const text = (prefix + payload.delta).slice(0, 16000);
+            return { taskThinking: { ...state.taskThinking, [task.task_id]: { ...thoughts, [step]: text } } };
+          }
           if (payload.kind !== "message" && payload.kind !== "text_delta") return state;
           const step = payload.step_id ?? "";
           const drafts = state.taskDrafts[task.task_id] ?? {};
@@ -786,6 +843,14 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     storageError: null,
     llmProvider: "连接中...",
     environment: null,
+    nightlySleep: null,
+    peerSpace: null,
+    precompiler: null,
+    semanticRetrievalEnabled: false,
+    trustTiers: [],
+    contextEpochMode: "on",
+    contextWindow: null,
+    latestMemoryFunnel: {},
     focusDndMode: false,
     approvalMode: "on-request",
     deferredYellow: [],
@@ -801,6 +866,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     organRegistryRevision: 0,
     tasksById: {},
     taskDrafts: {},
+    taskThinking: {},
     heldApprovals: [],
     recentEvents: [],
     plasticityFeed: [],
@@ -835,6 +901,8 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     seenRunningTaskIds: new Set(),
     commandPaletteOpen: false,
     theme: initialTheme,
+    proactiveSummary: { mode: "observe_only", noticeCount: 0, pendingApprovalCount: 0 },
+    toasts: [],
 
     connectSSE: () => {
       let disposed = false;
@@ -860,6 +928,14 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           synapses: prev.synapses.length ? prev.synapses : snap.synapses ?? [],
           llmProvider: snap.status.llm_provider,
           environment: snap.status.environment ?? prev.environment,
+          nightlySleep: snap.status.nightly_sleep ?? prev.nightlySleep,
+          peerSpace: snap.status.peer_space ?? prev.peerSpace,
+          precompiler: snap.status.precompiler ?? prev.precompiler,
+          semanticRetrievalEnabled: snap.status.semantic_retrieval_enabled ?? prev.semanticRetrievalEnabled,
+          trustTiers: snap.status.trust_tiers ?? prev.trustTiers,
+          contextEpochMode: snap.status.context_epoch_mode ?? prev.contextEpochMode,
+          contextWindow: snap.status.context_window ?? prev.contextWindow,
+          latestMemoryFunnel: snap.status.latest_memory_funnel ?? prev.latestMemoryFunnel,
           focusDndMode: snap.status.focus_dnd_mode,
           approvalMode: snap.status.approval_mode ?? prev.approvalMode,
           deferredYellow: snap.status.deferred_yellow ?? [],
@@ -997,7 +1073,9 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
 
     refreshState: async () => {
       try {
-        const snap = await fetchJson<FullStateSnapshot>("/api/state");
+        const sid = get().activeSessionId;
+        const url = sid ? `/api/state?session_id=${encodeURIComponent(sid)}` : "/api/state";
+        const snap = await fetchJson<FullStateSnapshot>(url);
         const tasksMap: Record<string, ActiveTaskItem> = {};
         for (const t of snap.status.recent_tasks ?? []) tasksMap[t.task_id] = t;
         for (const t of snap.status.active_tasks ?? []) tasksMap[t.task_id] = t;
@@ -1007,6 +1085,14 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           synapses: snap.synapses ?? prev.synapses,
           llmProvider: snap.status.llm_provider,
           environment: snap.status.environment ?? prev.environment,
+          nightlySleep: snap.status.nightly_sleep ?? prev.nightlySleep,
+          peerSpace: snap.status.peer_space ?? prev.peerSpace,
+          precompiler: snap.status.precompiler ?? prev.precompiler,
+          semanticRetrievalEnabled: snap.status.semantic_retrieval_enabled ?? prev.semanticRetrievalEnabled,
+          trustTiers: snap.status.trust_tiers ?? prev.trustTiers,
+          contextEpochMode: snap.status.context_epoch_mode ?? prev.contextEpochMode,
+          contextWindow: snap.status.context_window ?? prev.contextWindow,
+          latestMemoryFunnel: snap.status.latest_memory_funnel ?? prev.latestMemoryFunnel,
           focusDndMode: snap.status.focus_dnd_mode,
           approvalMode: snap.status.approval_mode ?? prev.approvalMode,
           deferredYellow: snap.status.deferred_yellow ?? [],
@@ -1212,6 +1298,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             ...(options?.grantScope ? { grant_scope: options.grantScope } : {}),
           }),
         });
+        get().pushToast(approved ? "已批准并继续执行" : "已拒绝该操作", approved ? "ok" : "neutral");
       } catch (err) {
         set({
           errorBanner: describeError(err, "提交审批决定失败"),
@@ -1331,6 +1418,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           method: "DELETE",
         });
         removeSession(sessionId);
+        get().pushToast("已删除对话", "neutral");
       } catch (err) {
         set({ errorBanner: describeError(err, "删除对话失败") });
       }
@@ -1435,6 +1523,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           focusDndMode: Boolean(data.focus_dnd_mode),
           deferredYellow: nextEnabled ? get().deferredYellow : [],
         });
+        get().pushToast(data.focus_dnd_mode ? "已开启免打扰模式" : "已关闭免打扰模式", "neutral");
       } catch (err) {
         set({
           focusDndMode: !nextEnabled,
@@ -1453,6 +1542,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           body: JSON.stringify({ mode }),
         });
         set({ approvalMode: data.mode });
+        const modeLabels: Record<ApprovalMode, string> = {
+          untrusted: "严格审批",
+          "on-request": "按风险审批",
+          "workspace-auto": "开发免打扰",
+          never: "跳过审批",
+        };
+        get().pushToast(`审批粒度已切换为「${modeLabels[data.mode] ?? data.mode}」`, data.mode === "never" ? "warn" : "ok");
       } catch (err) {
         set({
           approvalMode: previous,
@@ -1464,12 +1560,14 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     runSleepCycle: async () => {
       if (get().isSleeping) return null;
       set({ isSleeping: true, errorBanner: null });
+      get().pushToast("正在整理长期记忆…", "neutral");
       try {
         const data = await fetchJson<{ report: SleepReport }>("/api/sleep", {
           method: "POST",
         });
         await get().refreshState();
         set({ isSleeping: false, latestSleepReport: data.report });
+        get().pushToast("记忆整理已完成", "ok");
         return data.report;
       } catch (err) {
         set({
@@ -1477,6 +1575,21 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           errorBanner: describeError(err, "夜间睡眠整理失败"),
         });
         return null;
+      }
+    },
+
+    triggerPatrol: async (anomaly = false) => {
+      try {
+        await fetchJson<{ ok: boolean }>("/api/patrol", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ anomaly }),
+        });
+        set((prev) => ({ proactiveRevision: prev.proactiveRevision + 1 }));
+        return true;
+      } catch (err) {
+        set({ errorBanner: describeError(err, "触发巡检失败") });
+        return false;
       }
     },
 
@@ -1537,7 +1650,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         const dismissed = !next && task && (task.status === "running" || task.status === "held");
         const dismissedTaskIds = dismissed ? new Set([...state.dismissedTaskIds, task.task_id].slice(-128)) : state.dismissedTaskIds;
         if (typeof window !== "undefined") {
-          window.localStorage.setItem("ha-right-inspector", next && state.rightPanelTab === "memory" ? "1" : "0");
+          window.localStorage.setItem("ha-right-inspector", next ? "1" : "0");
           if (dismissed) window.sessionStorage.setItem("ha-dismissed-specialist-tasks", JSON.stringify([...dismissedTaskIds]));
         }
         return { rightInspectorOpen: next, dismissedTaskIds };
@@ -1628,5 +1741,45 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         applyThemeClass(next);
         return { theme: next };
       }),
+
+    setProactiveSummary: (summary) =>
+      set((state) => {
+        const prev = state.proactiveSummary;
+        if (
+          prev.mode === summary.mode &&
+          prev.noticeCount === summary.noticeCount &&
+          prev.pendingApprovalCount === summary.pendingApprovalCount
+        ) {
+          return state;
+        }
+        return { proactiveSummary: summary };
+      }),
+
+    pushToast: (message, tone = "neutral") => {
+      const id = `toast_${Date.now()}_${++toastSeq}`;
+      set((state) => ({
+        toasts: [...state.toasts.slice(-3), { id, message, tone }],
+      }));
+      if (typeof window !== "undefined") {
+        const timer = window.setTimeout(() => {
+          toastTimers.delete(id);
+          set((state) => ({
+            toasts: state.toasts.filter((t) => t.id !== id),
+          }));
+        }, 2600);
+        toastTimers.set(id, timer);
+      }
+    },
+
+    dismissToast: (id) => {
+      const timer = toastTimers.get(id);
+      if (timer !== undefined) {
+        window.clearTimeout(timer);
+        toastTimers.delete(id);
+      }
+      set((state) => ({
+        toasts: state.toasts.filter((t) => t.id !== id),
+      }));
+    },
   };
 });

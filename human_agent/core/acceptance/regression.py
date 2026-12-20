@@ -1,9 +1,12 @@
 """Grade structured execution receipts. Never interpret a specialist's message as a run."""
 
 from hashlib import sha256
+import logging
 import re
 
 from human_agent.contracts import OrganResult
+
+logger = logging.getLogger(__name__)
 
 
 _GRADING = re.compile(
@@ -80,6 +83,7 @@ def regression_checks(spec: dict, result: OrganResult | None) -> list[dict]:
     try:
         receipt = readback()
     except Exception:
+        logger.warning("Failed to read isolated regression receipt", exc_info=True)
         return [dict(missing, detail="无法回读隔离测试回执，请重新复验。")]
     if not isinstance(receipt, dict):
         return [missing]

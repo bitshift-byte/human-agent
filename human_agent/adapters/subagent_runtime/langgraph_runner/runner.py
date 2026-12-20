@@ -40,11 +40,26 @@ from human_agent.ports import CommandSandboxPort, MCPRegistryPort, SkillRegistry
 
 from .evidence import command_outcome, resolve_expected_result
 from .targets import (
-    has_source_identity, output_paths, path_is, requested_verbatim_command, required_sources, source_matches, web_references,
+    directory_references, has_source_identity, is_broad_source_scope, output_paths, path_is,
+    requested_verbatim_command, required_sources, source_in_directories, source_matches, web_references,
 )
 
 
 _DOCUMENT_READ_CALL_SECONDS = 180
+_BOILERPLATE_SOURCE_NAMES = frozenset({
+    "readme.md", "supervisor.log", "neural_events.jsonl", "dashboard_process.log",
+})
+_REPEAT_GUARD_TOOLS = frozenset({
+    "read_file_slice", "list_workspace_dir", "rg_search", "view_file_outline", "confirm_task_source",
+})
+
+
+class _ToolLoopAbort(RuntimeError):
+    """Raised when a specialist repeatedly invokes the exact same read/search/verify call."""
+
+
+def _is_proxy_loop_stop(text: str) -> bool:
+    return "这一轮在发给模型之前已被停止" in text or ("连续" in text and "调用了同一个工具" in text)
 
 
 @wrap_model_call
@@ -135,6 +150,10 @@ class _TaskProgress(AsyncCallbackHandler):
         self.artifact_paths: list[str] = []
         self._source_label = source_needed or ""
         self._required_sources = required_sources(self._source_label, user_request) if source_needed else set()
+        self._source_dirs = directory_references(self._source_label) if source_needed else set()
+        self._broad_source = bool(
+            source_needed and not self._required_sources and is_broad_source_scope(self._source_label)
+        )
         self._confirmed_sources: set[str] = set()
 
     @property
@@ -159,12 +178,30 @@ class _TaskProgress(AsyncCallbackHandler):
         msg = getattr(chunk, "message", None)
         if isinstance(msg, AIMessage) and (getattr(msg, "tool_call_chunks", None) or msg.tool_calls or msg.invalid_tool_calls):
             self._saw_tool_chunk = True
+        thinking_parts: list[str] = []
+        if isinstance(msg, AIMessage):
+            extra = getattr(msg, "additional_kwargs", None) or {}
+            reasoning = extra.get("reasoning_content") or extra.get("reasoning")
+            if isinstance(reasoning, str) and reasoning:
+                thinking_parts.append(reasoning)
+            if isinstance(msg.content, list):
+                for block in msg.content:
+                    if isinstance(block, dict) and block.get("type") in ("thinking", "reasoning"):
+                        value = block.get("thinking") or block.get("reasoning") or block.get("text") or block.get("summary")
+                        if isinstance(value, str) and value:
+                            thinking_parts.append(value)
+        if thinking_parts:
+            self._emit_stream({"kind": "thinking_delta", "delta": "".join(thinking_parts)})
         if self._saw_tool_chunk:
             return
         text = msg.text if isinstance(msg, AIMessage) else token if isinstance(token, str) else ""
-        if text and (visible := self._think.feed(text)):
-            self._has_draft = True
-            self._emit_stream({"kind": "text_delta", "delta": visible})
+        if text:
+            visible, inline_thinking = self._think.feed_parts(text)
+            if inline_thinking:
+                self._emit_stream({"kind": "thinking_delta", "delta": inline_thinking})
+            if visible:
+                self._has_draft = True
+                self._emit_stream({"kind": "text_delta", "delta": visible})
 
     def reset_draft(self) -> None:
         self._think.reset()
@@ -263,8 +300,29 @@ class _TaskProgress(AsyncCallbackHandler):
         quote = excerpt.strip()
         if len(quote) < 8 or not any(quote in text for text in self._read_excerpts.get(source, [])):
             raise ToolException("请从实际读到的原文中引用一句话，并填写读取时使用的路径或网址。")
-        matched = {target for target in self._required_sources if source_matches(source, target)}
-        if not self._required_sources and has_source_identity(source, self._source_label):
+        matched: set[str] = set()
+        if self._required_sources:
+            matched = {target for target in self._required_sources if source_matches(source, target)}
+            if not matched:
+                missing = ", ".join(sorted(self._required_sources - self._confirmed_sources)) or ", ".join(
+                    sorted(self._required_sources)
+                )
+                raise ToolException(f"这里读到的内容和工单指定的原文不一致。请读取并核对：{missing}。")
+        elif self._broad_source:
+            basename = Path(source).name.casefold()
+            if basename in _BOILERPLATE_SOURCE_NAMES and not (
+                self._source_dirs and source_in_directories(source, self._source_dirs)
+            ):
+                raise ToolException("项目说明或运行日志不能充当所需材料。请读取实际业务或研发记录。")
+            if (
+                self._source_dirs
+                and "等" not in self._source_label
+                and not source_in_directories(source, self._source_dirs)
+            ):
+                dirs = ", ".join(sorted(self._source_dirs))
+                raise ToolException(f"这里读到的内容不在工单指定目录内。请从以下目录读取并核对：{dirs}。")
+            matched.add(source)
+        elif has_source_identity(source, self._source_label):
             matched.add(source)
         if not matched:
             raise ToolException("这里读到的内容和工单指定的原文不一致。请查找所需材料。")
@@ -510,6 +568,7 @@ class LangGraphSubAgentRuntime:
         extra_approval = set(execution.extra_approval_tools) - {request_missing_input.name}
         tool_calls = 0
         approved_command_used = False
+        identical_call_counts: dict[tuple[str, str], int] = {}
 
         async def authorize_action(action: str, rule: str | None = None) -> bool:
             if approve is None or (rule == "organ_extra_tool_approval" and not rule_aware):
@@ -540,6 +599,17 @@ class LangGraphSubAgentRuntime:
             tool_calls += 1
             if execution.max_steps is not None and tool_calls > execution.max_steps and name != request_missing_input.name:
                 return ToolMessage("工具步数已达到上限。", tool_call_id=call["id"], name=name, status="error")
+            if name in _REPEAT_GUARD_TOOLS:
+                sig = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+                repeat_count = identical_call_counts.get(sig, 0) + 1
+                identical_call_counts[sig] = repeat_count
+                if repeat_count >= 5:
+                    raise _ToolLoopAbort(f"专员重复调用 {name} 已达 {repeat_count} 次且无进展，已提前中止。请缩小目录范围或重试。")
+                if repeat_count >= 3:
+                    return ToolMessage(
+                        "你已经多次以相同参数调用过该工具且结果完全一致。不要重复读取相同内容，请直接基于已读材料调用 confirm_task_source / write_workspace_file 或给出结论。",
+                        tool_call_id=call["id"], name=name, status="error",
+                    )
             if name in {"write_workspace_file", "apply_patch"} and (read_only or not writable):
                 return ToolMessage("用户要求只读，未写入文件。", tool_call_id=call["id"], name=name, status="error")
             if name == "save_organ_memory" and (
@@ -938,12 +1008,23 @@ class LangGraphSubAgentRuntime:
                     ), "")
                     result_text = select_specialist_prose(result_text, before_handoff=handoff_prose)
             missing_text = missing.text.strip() if missing is not None else ""
+            if missing is None and _is_proxy_loop_stop(result_text):
+                return SubAgentRunOutput(
+                    False, "专员在检索过程中陷入重复调用并被中止，未完成整理。请缩小范围或重试。",
+                    trace_path, steps_taken=step_count, needs_input=False,
+                    artifact_paths=progress.artifact_paths,
+                )
             verified_source = prechecked_sources or progress.has_source
-            if source_needed and not verified_source and (not missing_text or len(missing_text) > 120):
+            if missing is not None and missing_text:
+                return SubAgentRunOutput(
+                    False, missing_text[:400], trace_path,
+                    steps_taken=step_count, needs_input=True,
+                )
+            if source_needed and not verified_source and not missing_text:
                 missing_text = f"我没读到{source_needed}。请贴出相关内容，或告诉我文件路径。"
             if missing_text:
                 return SubAgentRunOutput(
-                    False, missing_text, trace_path,
+                    False, missing_text[:400], trace_path,
                     steps_taken=step_count, needs_input=True,
                 )
             if review_paths:
@@ -1038,6 +1119,16 @@ class LangGraphSubAgentRuntime:
                     )))
                 ) else None,
                 deliverable_text=sanitize_deliverable_text(result_text),
+            )
+        except _ToolLoopAbort as exc:
+            if not quiet:
+                trace_file.write_text(json.dumps({
+                    "task_id": task_id, "organ_id": organ_id, "model": model_name,
+                    "error": type(exc).__name__, "detail": str(exc), "tool_calls": tool_calls,
+                }, ensure_ascii=False), encoding="utf-8")
+            return SubAgentRunOutput(
+                False, str(exc), trace_path, steps_taken=tool_calls, needs_input=False,
+                artifact_paths=progress.artifact_paths,
             )
         except BudgetStop as exc:
             return SubAgentRunOutput(False,str(exc),trace_path,steps_taken=tool_calls,exit_code=-1,

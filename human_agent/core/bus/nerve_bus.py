@@ -100,7 +100,7 @@ class NerveBus:
                 tap_cb(event)
             except Exception:
                 # Observer errors must never propagate into the brain microkernel.
-                pass
+                logger.warning("NerveBus tap observer failed for %s", event.kind.value, exc_info=True)
 
     async def publish(self, event: NeuralEvent) -> None:
         self.emit_nowait(event)
