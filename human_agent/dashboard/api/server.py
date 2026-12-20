@@ -694,6 +694,21 @@ class DashboardServer:
                 await self._send_json(writer, 200, self.build_full_state())
                 return
 
+            if method == "GET" and path == "/api/approval-mode":
+                await self._send_json(writer, 200, {"mode": self._brain.approval_mode.value})
+                return
+
+            if method == "POST" and path == "/api/approval-mode":
+                raw_mode = data.get("mode") if isinstance(data, dict) else None
+                try:
+                    updated = self._brain.set_approval_mode(raw_mode)
+                except ValueError:
+                    await self._send_json(writer, 400, {"error": "无效的审批粒度，支持：untrusted、on-request、workspace-auto、never。"})
+                    return
+                self._broadcast("state", {"approval_mode": updated.value})
+                await self._send_json(writer, 200, {"ok": True, "mode": updated.value})
+                return
+
             if method == "GET" and path == "/api/shadow":
                 await self._send_json(writer, 200, self._brain.get_shadow_snapshot())
                 return

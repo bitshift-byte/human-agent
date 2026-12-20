@@ -34,6 +34,7 @@ from .conversation_models import (
 from .decision_models import (
     ActionType,
     ActiveTaskItem,
+    ApprovalMode,
     BrainDecision,
     BrainReviewAction,
     BrainReviewDecision,
@@ -148,6 +149,7 @@ __all__ = [
     "ActivatedNode",
     "ActivationTrace",
     "ActiveTaskItem",
+    "ApprovalMode",
     "AgentSkillDocument",
     "AgentSkillMetadata",
     "BiTemporalEdge",

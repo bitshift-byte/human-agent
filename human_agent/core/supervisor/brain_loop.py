@@ -20,6 +20,7 @@ from typing import Any
 from human_agent.contracts import (
     ActionType,
     ActiveTaskItem,
+    ApprovalMode,
     ActivatedNode,
     AppraisalDecision,
     AppraisalLevel,
@@ -178,6 +179,24 @@ class SupervisorBrain:
         self._activator = activator or SpreadingActivator()
         self._plasticity = plasticity or SynapticPlasticity()
         self._spinal = spinal_guard or SpinalGuard()
+        initial_mode: ApprovalMode = ApprovalMode.ON_REQUEST
+        persisted_mode = None
+        if proactive_store is not None and hasattr(proactive_store, "approval_mode"):
+            try:
+                persisted_mode = proactive_store.approval_mode()
+            except ValueError:
+                persisted_mode = None
+        if persisted_mode is not None:
+            initial_mode = ApprovalMode(persisted_mode)
+        else:
+            env_mode = os.getenv("HUMAN_AGENT_APPROVAL_MODE", "").strip().lower()
+            if env_mode:
+                try:
+                    initial_mode = ApprovalMode(env_mode)
+                except ValueError:
+                    pass
+        self._approval_mode: ApprovalMode = initial_mode
+        self._spinal.approval_mode = initial_mode
         self._conversations = conversations
         self._organ_records = organ_records
         self._memory_engine = memory_engine
@@ -713,6 +732,37 @@ class SupervisorBrain:
                 return node.core_summary
         return organ.core_summary
 
+    @property
+    def approval_mode(self) -> ApprovalMode:
+        return self._approval_mode
+
+    def set_approval_mode(self, mode: ApprovalMode | str) -> ApprovalMode:
+        resolved = ApprovalMode(mode)
+        self._approval_mode = resolved
+        self._spinal.approval_mode = resolved
+        if self._proactive is not None and hasattr(self._proactive, "set_approval_mode"):
+            self._proactive.set_approval_mode(resolved)
+        self._bus.emit_nowait(NeuralEvent(
+            EventKind.SYNAPSE_UPDATED, SignalLamp.GREEN, "spinal_guard",
+            {"reason": "approval_mode_changed", "approval_mode": resolved.value},
+        ))
+        return resolved
+
+    def _auto_approve_by_mode(self, ticket: OrganTicket, verdict: Any) -> bool:
+        if not self._spinal.should_auto_approve(verdict.matched_rule, self._approval_mode):
+            return False
+        self._spinal.pop_held_ticket(ticket.task_id)
+        self._bus.emit_nowait(NeuralEvent(
+            EventKind.SYNAPSE_UPDATED, SignalLamp.GREEN, "spinal_guard",
+            {
+                "reason": "approval_auto_skipped",
+                "approval_mode": self._approval_mode.value,
+                "matched_rule": verdict.matched_rule,
+                "task_id": ticket.task_id,
+            },
+        ))
+        return True
+
     def get_shadow_snapshot(self, *, limit: int = 50, min_samples: int = 3) -> dict[str, Any]:
         return self._shadow_observer.snapshot(limit=limit, min_samples=min_samples)
 
@@ -735,6 +785,7 @@ class SupervisorBrain:
             "llm_provider": self._llm.provider_name,
             "available_plan_organs": sorted(self._plan_organ.cerebellum.organ_ids) if self._plan_organ else [],
             "focus_dnd_mode": self._focus_dnd_mode,
+            "approval_mode": self._approval_mode.value,
             "active_tasks": [t.to_dict() for t in self._active_tasks.values()],
             "recent_tasks": [t.to_dict() for t in self._recent_tasks],
             "held_approvals": [
@@ -932,6 +983,8 @@ class SupervisorBrain:
             ticket.session_id = task.session_id
         verdict = self._spinal.check_or_hold(ticket, rule=rule)
         if verdict.allowed:
+            return True
+        if self._auto_approve_by_mode(ticket, verdict):
             return True
         if (
             verdict.matched_rule in SESSION_GRANTABLE_RULES
@@ -1788,24 +1841,26 @@ class SupervisorBrain:
                     instruction=f"创建试用专员「{proposal.display_name}」。\n{proposal.core_summary}",
                 )
                 verdict = self._spinal.check_or_hold(approval, rule="spawn_dynamic_organ")
-                self._spawn_approvals[approval.task_id] = SpawnApproval(proposal, ticket, fallback, existing)
-                if existing is not None:
-                    existing.status, existing.one_line_status = "held", "等待创建试用专员审批"
-                    self._set_attempt_row(existing, ticket, {
-                        "status": "held", "organ_name": proposal.display_name, "instruction": ticket.instruction[:800],
+                if not self._auto_approve_by_mode(approval, verdict):
+                    self._spawn_approvals[approval.task_id] = SpawnApproval(proposal, ticket, fallback, existing)
+                    if existing is not None:
+                        existing.status, existing.one_line_status = "held", "等待创建试用专员审批"
+                        self._set_attempt_row(existing, ticket, {
+                            "status": "held", "organ_name": proposal.display_name, "instruction": ticket.instruction[:800],
+                        })
+                        self._emit_task_progress(existing)
+                    message = f"需要你批准创建试用专员「{proposal.display_name}」。"
+                    self._bus.emit_nowait(NeuralEvent(EventKind.SPINAL_HOLD, SignalLamp.RED, "spinal_guard", build_spinal_hold_payload(
+                        task_id=approval.task_id, organ_id=ticket.organ_id, organ_name=proposal.display_name,
+                        user_request=ticket.user_request, instruction=approval.instruction,
+                        reason=verdict.reason, matched_rule=verdict.matched_rule,
+                        parent_task_id=existing.task_id if existing else None, scope=scope,
+                    )))
+                    self._emit_reply(message, SignalLamp.RED, extra={
+                        "held_task_id": approval.task_id, "reply_to": ticket.request_id, **scope,
                     })
-                    self._emit_task_progress(existing)
-                message = f"需要你批准创建试用专员「{proposal.display_name}」。"
-                self._bus.emit_nowait(NeuralEvent(EventKind.SPINAL_HOLD, SignalLamp.RED, "spinal_guard", build_spinal_hold_payload(
-                    task_id=approval.task_id, organ_id=ticket.organ_id, organ_name=proposal.display_name,
-                    user_request=ticket.user_request, instruction=approval.instruction,
-                    reason=verdict.reason, matched_rule=verdict.matched_rule,
-                    parent_task_id=existing.task_id if existing else None, scope=scope,
-                )))
-                self._emit_reply(message, SignalLamp.RED, extra={
-                    "held_task_id": approval.task_id, "reply_to": ticket.request_id, **scope,
-                })
-                return True
+                    return True
+                approved = True
             spec = manager.create_trial(
                 proposal, expected_result=ticket.expected_result, read_only=ticket.read_only, approved=approved,
             )
@@ -1838,7 +1893,7 @@ class SupervisorBrain:
             except (ValueError, OSError):
                 ticket = replace(ticket, routing={**ticket.routing, "skill_match": {"decision": "unavailable"}})
         verdict = self._spinal.check_or_hold(ticket)
-        if not verdict.allowed:
+        if not verdict.allowed and not self._auto_approve_by_mode(ticket, verdict):
             self._held_organs[ticket.task_id] = organ
             if existing is not None:
                 self._held_followups[ticket.task_id] = existing

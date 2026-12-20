@@ -11,7 +11,7 @@ from threading import RLock
 from typing import Any
 
 from human_agent.contracts import (
-    ActionType, AppraisalDecision, AppraisalLevel, AttentionThreshold, BudgetUsage, FeedbackVerdict,
+    ActionType, AppraisalDecision, AppraisalLevel, ApprovalMode, AttentionThreshold, BudgetUsage, FeedbackVerdict,
     ObservationAdmission, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode, ProspectiveIntention,
     SalienceVerdict, SalienceWeights, utc_now_iso,
 )
@@ -42,6 +42,29 @@ class SQLiteProactiveStore:
                    ON CONFLICT(source_kind, source_id) DO UPDATE
                    SET mode = excluded.mode, updated_at = excluded.updated_at""",
                 (ProactiveMode(mode).value, utc_now_iso()),
+            )
+
+    def approval_mode(self) -> ApprovalMode | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT mode FROM attention_thresholds WHERE source_kind = 'settings' AND source_id = 'approval_mode'"
+            ).fetchone()
+            if not row or not row["mode"]:
+                return None
+            try:
+                return ApprovalMode(row["mode"])
+            except ValueError:
+                return None
+
+    def set_approval_mode(self, mode: ApprovalMode) -> None:
+        resolved = ApprovalMode(mode)
+        with self._lock, self._conn:
+            self._conn.execute(
+                """INSERT INTO attention_thresholds(source_kind, source_id, mode, updated_at)
+                   VALUES('settings', 'approval_mode', ?, ?)
+                   ON CONFLICT(source_kind, source_id) DO UPDATE
+                   SET mode = excluded.mode, updated_at = excluded.updated_at""",
+                (resolved.value, utc_now_iso()),
             )
 
     def budget(self, now: float) -> BudgetUsage:

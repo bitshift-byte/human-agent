@@ -442,9 +442,12 @@ export interface RegisteredOrgan {
   availability_detail?: string;
 }
 
+export type ApprovalMode = "untrusted" | "on-request" | "workspace-auto" | "never";
+
 export interface StatusSnapshot {
   llm_provider: string;
   focus_dnd_mode: boolean;
+  approval_mode?: ApprovalMode;
   active_tasks: ActiveTaskItem[];
   recent_tasks: ActiveTaskItem[];
   held_approvals: HeldApproval[];

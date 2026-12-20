@@ -4,6 +4,7 @@ import { openEventStream, type AppEventStream } from "@/lib/eventStream";
 import type {
   ActivationTrace,
   ActiveTaskItem,
+  ApprovalMode,
   BoardUpdateEvent,
   ConversationTurn,
   DesktopSnapshot,
@@ -340,6 +341,7 @@ interface NeuralStoreState {
   llmProvider: string;
   environment: EnvironmentSummary | null;
   focusDndMode: boolean;
+  approvalMode: ApprovalMode;
   deferredYellow: string[];
   isSleeping: boolean;
   latestSleepReport: SleepReport | null;
@@ -408,6 +410,7 @@ interface NeuralStoreState {
   uploadAttachment: (file: File) => Promise<TurnAttachment | null>;
   searchWorkspaceFiles: (query: string) => Promise<WorkspaceFileItem[]>;
   toggleDnd: () => Promise<void>;
+  setApprovalMode: (mode: ApprovalMode) => Promise<void>;
   runSleepCycle: () => Promise<SleepReport | null>;
   dismissSleepReport: () => void;
   clearError: () => void;
@@ -784,6 +787,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     llmProvider: "连接中...",
     environment: null,
     focusDndMode: false,
+    approvalMode: "on-request",
     deferredYellow: [],
     isSleeping: false,
     latestSleepReport: null,
@@ -857,6 +861,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           llmProvider: snap.status.llm_provider,
           environment: snap.status.environment ?? prev.environment,
           focusDndMode: snap.status.focus_dnd_mode,
+          approvalMode: snap.status.approval_mode ?? prev.approvalMode,
           deferredYellow: snap.status.deferred_yellow ?? [],
           registeredOrgans: snap.status.registered_organs ?? [],
           tasksById: { ...tasksMap, ...prev.tasksById },
@@ -1003,6 +1008,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           llmProvider: snap.status.llm_provider,
           environment: snap.status.environment ?? prev.environment,
           focusDndMode: snap.status.focus_dnd_mode,
+          approvalMode: snap.status.approval_mode ?? prev.approvalMode,
           deferredYellow: snap.status.deferred_yellow ?? [],
           registeredOrgans: snap.status.registered_organs ?? [],
           tasksById: { ...tasksMap, ...prev.tasksById },
@@ -1433,6 +1439,24 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         set({
           focusDndMode: !nextEnabled,
           errorBanner: describeError(err, "切换免打扰失败"),
+        });
+      }
+    },
+
+    setApprovalMode: async (mode: ApprovalMode) => {
+      const previous = get().approvalMode;
+      set({ approvalMode: mode });
+      try {
+        const data = await fetchJson<{ ok: boolean; mode: ApprovalMode }>("/api/approval-mode", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ mode }),
+        });
+        set({ approvalMode: data.mode });
+      } catch (err) {
+        set({
+          approvalMode: previous,
+          errorBanner: describeError(err, "切换审批粒度失败"),
         });
       }
     },

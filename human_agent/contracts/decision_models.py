@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import asdict, dataclass, field
-from enum import Enum
+from enum import Enum, StrEnum
 from typing import Any, Literal
 
 from .dynamic_organ_models import OrganRuntimeConfig, SpecialistProposal
@@ -15,6 +15,15 @@ from .orchestration_models import (
 )
 from .peer_models import PEER_CAPABILITY_LABELS, PeerCandidate
 from .proactive_models import ProspectiveIntention
+
+
+class ApprovalMode(StrEnum):
+    """Codex-style user-controlled approval granularity."""
+
+    UNTRUSTED = "untrusted"
+    ON_REQUEST = "on-request"
+    WORKSPACE_AUTO = "workspace-auto"
+    NEVER = "never"
 
 
 class ActionType(str, Enum):

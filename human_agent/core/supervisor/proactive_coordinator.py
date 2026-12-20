@@ -291,6 +291,9 @@ class ProactiveCoordinator:
     def hold_proactive_ticket(self, ticket: OrganTicket) -> None:
         b = self._brain
         verdict = b._spinal.check_or_hold(ticket, rule="proactive_action")
+        if b._auto_approve_by_mode(ticket, verdict):
+            self.resolve_proactive_proposal(ticket, True, "")
+            return
         organ = b._organs.get(ticket.organ_id)
         b._bus.emit_nowait(NeuralEvent(
             EventKind.SPINAL_HOLD, SignalLamp.RED, "spinal_guard",

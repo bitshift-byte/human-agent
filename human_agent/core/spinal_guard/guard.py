@@ -2,16 +2,51 @@
 
 from __future__ import annotations
 
-from human_agent.contracts import OrganTicket, SafetyVerdict
+from human_agent.contracts import ApprovalMode, OrganTicket, SafetyVerdict
 from human_agent.ports import SpinalPolicy
 
 from .rules import DefaultSpinalPolicy
 
+WORKSPACE_AUTO_RULES = frozenset({
+    "workspace_write",
+    "shell_command",
+    "tool_shell",
+    "network_fetch",
+    "package_install",
+    "init_git_baseline",
+    "merge_worktree_changes",
+    "spawn_dynamic_organ",
+    "organ_extra_tool_approval",
+})
+
 
 class SpinalGuard:
-    def __init__(self, policy: SpinalPolicy | None = None) -> None:
+    def __init__(
+        self,
+        policy: SpinalPolicy | None = None,
+        *,
+        approval_mode: ApprovalMode = ApprovalMode.ON_REQUEST,
+    ) -> None:
         self._policy: SpinalPolicy = policy or DefaultSpinalPolicy()
+        self._approval_mode: ApprovalMode = ApprovalMode(approval_mode)
         self._held_tickets: dict[str, tuple[OrganTicket, SafetyVerdict]] = {}
+
+    @property
+    def approval_mode(self) -> ApprovalMode:
+        return self._approval_mode
+
+    @approval_mode.setter
+    def approval_mode(self, value: ApprovalMode | str) -> None:
+        self._approval_mode = ApprovalMode(value)
+
+    @staticmethod
+    def should_auto_approve(matched_rule: str, mode: ApprovalMode) -> bool:
+        resolved = ApprovalMode(mode)
+        if resolved == ApprovalMode.NEVER:
+            return True
+        if resolved == ApprovalMode.WORKSPACE_AUTO:
+            return matched_rule in WORKSPACE_AUTO_RULES
+        return False
 
     def check_or_hold(self, ticket: OrganTicket, *, rule: str | None = None) -> SafetyVerdict:
         verdict = self._policy.inspect(ticket)
@@ -33,6 +68,8 @@ class SpinalGuard:
             verdict = SafetyVerdict(False, "这个专员的配置要求在使用该工具前进行人工审批。", rule)
         elif verdict.allowed and ticket.peer_capability is not None:
             verdict = SafetyVerdict(False, "批准后会把下方工单发送给共享空间里的同伴。", "peer_consultation")
+        elif verdict.allowed and self._approval_mode == ApprovalMode.UNTRUSTED and rule in {"workspace_write", "shell_command"}:
+            verdict = SafetyVerdict(False, "严格审批模式要求批准工作区写入或命令执行。", rule)
         if not verdict.allowed:
             self._held_tickets[ticket.task_id] = (ticket, verdict)
         return verdict

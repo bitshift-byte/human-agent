@@ -11,7 +11,14 @@ import {
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { cn, formatModelLabel } from "@/lib/utils";
-import type { TurnAttachment, WorkspaceFileItem } from "@/types/neural";
+import type { ApprovalMode, TurnAttachment, WorkspaceFileItem } from "@/types/neural";
+
+const APPROVAL_MODE_OPTIONS: { value: ApprovalMode; label: string; hint: string }[] = [
+  { value: "untrusted", label: "严格审批", hint: "写入、命令、合并、外联和高危操作全部需要人工批准" },
+  { value: "on-request", label: "按风险审批", hint: "默认模式：常规隔离操作放行，合并、建专员、外联和高危操作挂起审批" },
+  { value: "workspace-auto", label: "开发免打扰", hint: "自动放行工作区开发动作与合并，仍拦截高危红线、外联 MCP 与同伴委派" },
+  { value: "never", label: "跳过审批", hint: "跳过所有人工审批挂起（仍保留审计记录，仅建议用于隔离沙箱目录）" },
+];
 
 interface SlashCommandItem {
   cmd: string;
@@ -60,6 +67,8 @@ export function Composer() {
   const startNewSession = useNeuralStore((s) => s.startNewSession);
   const runSleepCycle = useNeuralStore((s) => s.runSleepCycle);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
+  const approvalMode = useNeuralStore((s) => s.approvalMode);
+  const setApprovalMode = useNeuralStore((s) => s.setApprovalMode);
   const setActivePage = useNeuralStore((s) => s.setActivePage);
   const openSettingsTab = useNeuralStore((s) => s.openSettingsTab);
 
@@ -497,6 +506,28 @@ export function Composer() {
                 <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-primary-container)]" />
                 <span className="truncate">{modelInfo.short}</span>
               </span>
+
+              <select
+                aria-label="审批粒度"
+                data-testid="approval-mode-select"
+                value={approvalMode}
+                onChange={(e) => void setApprovalMode(e.target.value as ApprovalMode)}
+                title={APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.hint}
+                className={cn(
+                  "h-6 rounded-full border px-2 text-[11px] font-medium outline-offset-2 focus-visible:outline-[var(--accent-neural)] cursor-pointer transition-colors",
+                  approvalMode === "never"
+                    ? "border-[var(--status-danger)]/50 bg-[var(--status-danger-soft)] text-[var(--status-danger)]"
+                    : approvalMode === "workspace-auto"
+                    ? "border-[var(--status-warn)]/50 bg-[var(--bg-sidebar)] text-[var(--fg-primary)]"
+                    : "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                )}
+              >
+                {APPROVAL_MODE_OPTIONS.map((opt) => (
+                  <option key={opt.value} value={opt.value}>
+                    {opt.label}
+                  </option>
+                ))}
+              </select>
 
               {sessionTokens > 0 && (
                 <span

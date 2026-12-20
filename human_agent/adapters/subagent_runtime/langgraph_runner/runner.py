@@ -592,9 +592,14 @@ class LangGraphSubAgentRuntime:
                 verb = "删除" if name == "apply_patch" and args.get("operation") == "delete" else "写入"
                 action = f"{verb}文件 {args['rel_path']}"
             forced_rule = "organ_extra_tool_approval" if name in extra_approval else None
+            if forced_rule is None:
+                if name == "run_workspace_command":
+                    forced_rule = "shell_command"
+                elif name in {"write_workspace_file", "apply_patch"}:
+                    forced_rule = "workspace_write"
             if forced_rule and action is None:
                 action = f"{TOOL_LABELS.get(name, name)}：{str(args)[:240]}"
-            if action is not None and (approve is not None or forced_rule):
+            if action is not None and (approve is not None or forced_rule == "organ_extra_tool_approval"):
                 if not await authorize_action(action, forced_rule):
                     reason = "这项操作未获批准。"
                     artifact = command_refusal(action, reason)[1] if name == "run_workspace_command" else None
