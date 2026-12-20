@@ -198,3 +198,42 @@ def compile_requirements(instruction: str, artifact: str, contains: str, accepta
         required.append("review")
     spec["repairable"] = (spec["kind"] == "card" or bool(spec.get("metric"))) and "review" not in required
     return spec
+
+
+def compile_contract_from_text(instruction: str, artifact: str, acceptance: str = ""):
+    """Deterministically compile explicit JSON/CSV/Python-AST requirements into a VerificationContract."""
+    from hashlib import sha256
+    from human_agent.contracts import AssertionRule, VerificationContract
+
+    text = f"{instruction}\n{acceptance}"
+    lower = artifact.lower()
+    rules: list[AssertionRule] = []
+    if lower.endswith(".json"):
+        m = re.search(r"(?:包含|必须有|必填)(?:键|字段)[：:\s]*([^\n。；;]+)", text)
+        if m:
+            keys = [k.strip(" `\"'「」“”") for k in re.split(r"[,，、/\s]+", m.group(1)) if k.strip(" `\"'「」“”")]
+            keys = [k for k in keys if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", k)]
+            if keys:
+                rules.append(AssertionRule(key="json_keys", kind="json_keys", expected=list(dict.fromkeys(keys))))
+    elif lower.endswith(".csv"):
+        m = re.search(r"(?:包含|必须有|表头)(?:列|表头|字段)[：:\s]*([^\n。；;]+)", text)
+        if m:
+            cols = [c.strip(" `\"'「」“”") for c in re.split(r"[,，、/\s]+", m.group(1)) if c.strip(" `\"'「」“”")]
+            cols = [c for c in cols if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.-]{0,63}", c)]
+            if cols:
+                rules.append(
+                    AssertionRule(key="csv_schema", kind="csv_schema", expected={"columns": list(dict.fromkeys(cols))})
+                )
+    elif lower.endswith(".py"):
+        m = re.search(r"(?:定义|包含)(?:函数|类|符号|函数或类)[：:\s]*([^\n。；;]+)", text)
+        if m:
+            syms = [s.strip(" `\"'「」“”()") for s in re.split(r"[,，、/\s]+", m.group(1)) if s.strip(" `\"'「」“”()")]
+            syms = [s for s in syms if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,63}", s)]
+            if syms:
+                rules.append(
+                    AssertionRule(key="python_ast_symbols", kind="python_ast_symbols", expected=list(dict.fromkeys(syms)))
+                )
+    if not rules:
+        return None
+    cid = "vc_" + sha256(f"{artifact}\n{text}".encode("utf-8")).hexdigest()[:12]
+    return VerificationContract(contract_id=cid, version=1, artifact=artifact, rules=tuple(rules))

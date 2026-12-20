@@ -149,6 +149,7 @@ class SalienceVerdict:
     drop_reason: str = ""
     matched_intentions: list[str] = field(default_factory=list)
     lit_neuron_ids: list[str] = field(default_factory=list)
+    features: dict[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True, slots=True)
@@ -206,6 +207,32 @@ class ProactiveBudgetPolicy:
 class BudgetUsage:
     hourly: int = 0
     daily: int = 0
+
+
+@dataclass(frozen=True, slots=True)
+class SalienceWeights:
+    """Bounded, normalized feature weights for adaptive salience gating."""
+
+    prior: float = 0.45
+    intention: float = 0.30
+    energy: float = 0.25
+
+    @classmethod
+    def normalized(cls, prior: float, intention: float, energy: float) -> SalienceWeights:
+        low, high = 0.15, 0.70
+        vals = [min(high, max(low, float(v) if math.isfinite(v) else 0.33)) for v in (prior, intention, energy)]
+        # Iteratively clamp & renormalize so every component stays within [0.15, 0.70] and sums to 1.0.
+        for _ in range(4):
+            total = sum(vals)
+            vals = [v / total for v in vals]
+            clamped = [min(high, max(low, v)) for v in vals]
+            if clamped == vals:
+                break
+            vals = clamped
+        p = round(vals[0], 4)
+        i = round(vals[1], 4)
+        e = round(1.0 - p - i, 4)
+        return cls(prior=p, intention=i, energy=e)
 
 
 @dataclass(frozen=True, slots=True)

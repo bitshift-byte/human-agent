@@ -96,10 +96,16 @@ class TelemetryLogger:
             directory_cnt = len(p.get("other_topics", []))
             notes_cnt = len(p.get("recalled_notes", []))
             recall = f" | 回查={p['recall_outcome']}" if p.get("recall_outcome") else ""
+            funnel_str = ""
+            if funnel := p.get("memory_funnel"):
+                funnel_str = (
+                    f" | 漏斗=cand:{funnel.get('candidate_pool', 0)}->sel:{funnel.get('selected_episodes', 0)}"
+                    f",graph:+{funnel.get('graph_added', 0)},hub_damp:{funnel.get('hub_edges_dampened', 0)}"
+                )
             return (
                 "DEBUG",
                 f"[DESKTOP] 后台任务={tasks_cnt} | 点亮便签={lit_cnt} | 近期对话={turns_cnt}"
-                f" | 话题目录={directory_cnt} | 挂载笔记={notes_cnt}{recall}",
+                f" | 话题目录={directory_cnt} | 挂载笔记={notes_cnt}{recall}{funnel_str}",
             )
 
         if kind == EventKind.LLM_TRACE:
@@ -113,10 +119,17 @@ class TelemetryLogger:
                     "ERROR",
                     f"[LLM_ERR] {lat}ms | model={model} | err={p.get('error')} | raw={p.get('raw_reply', '')!r}",
                 )
+            budget_str = ""
+            if (cb := p.get("context_budget")) and (cb.get("dropped") or cb.get("truncated")):
+                budget_str = (
+                    f" | budget={cb.get('used_tokens')}/{cb.get('max_tokens')}"
+                    f",drop={cb.get('dropped')},trunc={cb.get('truncated')}"
+                )
             raw_preview = str(p.get("raw_reply", "")).replace("\n", " ")[:180]
             return (
                 "INFO",
-                f"[LLM_OK] {lat}ms | status={status} | model={model} | decision={act}(organ={organ}) | tools={p.get('tool_calls', [])} | attempts={p.get('attempts')} | raw={raw_preview}",
+                f"[LLM_OK] {lat}ms | status={status} | model={model} | decision={act}(organ={organ})"
+                f" | tools={p.get('tool_calls', [])} | attempts={p.get('attempts')}{budget_str} | raw={raw_preview}",
             )
 
         if kind == EventKind.ORGAN_DISPATCH:

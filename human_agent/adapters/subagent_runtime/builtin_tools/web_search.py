@@ -121,6 +121,37 @@ def _search_via_ddgs(query: str, limit: int) -> list[WebSearchResult]:
     return out
 
 
+
+def _search_via_searx(query: str, limit: int, timeout: float) -> list[WebSearchResult]:
+    """Query a SearXNG instance's JSON API (default: searxng.world) for networks where DuckDuckGo is unreachable."""
+    base = (os.getenv("HUMAN_AGENT_SEARX_URL", "") or "https://searxng.world").strip().rstrip("/")
+    headers = {
+        "User-Agent": (
+            "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+            "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+        ),
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    try:
+        with httpx.Client(trust_env=False, timeout=max(timeout, 15.0), headers=headers, follow_redirects=True) as client:
+            resp = client.get(f"{base}/search", params={"q": query, "format": "json", "language": "en"})
+            resp.raise_for_status()
+            rows = resp.json().get("results") or []
+    except (httpx.HTTPError, ValueError):
+        return []
+    out: list[WebSearchResult] = []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        out.append(WebSearchResult(
+            title=str(row.get("title") or ""),
+            url=str(row.get("url") or ""),
+            snippet=str(row.get("content") or ""),
+        ))
+    return out
+
+
 def search_public_web(query: str, *, max_results: int = 5, timeout: float = 10.0) -> list[WebSearchResult]:
     clean_query = query.strip()
     if not clean_query or "\0" in clean_query or len(clean_query) > 400:
@@ -129,6 +160,18 @@ def search_public_web(query: str, *, max_results: int = 5, timeout: float = 10.0
     tavily_key = os.getenv("TAVILY_API_KEY", "").strip()
     brave_key = os.getenv("BRAVE_API_KEY", "").strip()
     status_error: httpx.HTTPStatusError | None = None
+
+    provider = os.getenv("HUMAN_AGENT_WEB_SEARCH_PROVIDER", "auto").strip().lower()
+    if provider in {"searx", "ddgs"}:
+        # Explicit backend selection for networks where DuckDuckGo HTML drops or blocks requests.
+        if provider == "searx":
+            raw_selected = _search_via_searx(clean_query, limit, timeout) + _search_via_ddgs(clean_query, limit)
+        else:
+            raw_selected = _search_via_ddgs(clean_query, limit)
+        filtered_selected = _filter_valid_results(raw_selected, limit)
+        if not filtered_selected:
+            raise ToolException("未检索到可用的公开网页结果，请更换关键词重试。")
+        return filtered_selected
 
     try:
         with httpx.Client(

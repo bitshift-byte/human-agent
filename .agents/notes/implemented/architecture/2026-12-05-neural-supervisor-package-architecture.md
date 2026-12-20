@@ -730,3 +730,92 @@ scripts/eval78.py 处理两阶段预登记、签名复验、前置阶段回算�
 ### 证据边界
 
 回归计分用 scripts/eval_global.py，口径、执行记录见 docs/qa/global-eval.md 和 docs/qa/全局认知机制整合实测.md。验证覆盖旧库副本、合成回执、真实工作区副本中的模型与浏览器、真实容器和正式服务只读刷新。短期工程回归不能证明 7 日、30 日学习收益。独立分组、盲评、跨平台和未执行分支保留在放行清单。
+
+## 2026-12-20 大脑机制六项优化（图谱召回、可扩展规则、上下文仲裁与主脑瘦身）
+
+### 设计目标
+
+对照《Human Agent 类脑设计图解 2.0》第 1–5 页：总管仅携高相关轻背景并保持决策清晰（第 1–3 页），客观证据与用户纠正作为学习依据（第 4 页），高危动作由程序拦截、低风险常规汇报保持节制（第 5 页）。本次优化聚焦消除进程非确定性边 ID、缓解图谱截断与 Hub 垄断、扩展事实槽位与习惯校验规则、为多通道上下文增加统一 Token 预算仲裁、引入模型分级与单次 JSON 修复及可选快通道，并拆分 `brain_loop.py` 降低维护成本。
+
+### 入口与责任边界
+
+- **图谱稳健性与漏斗埋点**（[memory_models.py](../../../../human_agent/contracts/memory_models.py)、[engine.py](../../../../human_agent/core/memory/engine.py)）：`mention_` 边 ID 由进程随机 `hash()` 改为确定性 `sha256` 截断（12 位 hex）；`_run_ppr` 对 `mentions` 度数大于 4 的实体端点按 `1 / sqrt(deg / 4)` 阻尼权重，并在可选 `stats` 字典记录 `hub_edges_dampened`；`_graph_recall` 在第 0 跳同时从 FTS/向量命中的最多 4 个 `ep:` 节点扩展局部邻接；`MemoryContextBundle` 新增 `funnel` 字典记录 9 项召回漏斗指标（`fts_hits`、`recent_hits`、`semantic_hits`、`graph_added`、`candidate_pool`、`scored_pass`、`selected_episodes`、`active_facts_selected`、`hub_edges_dampened`）。
+- **可扩展事实槽位注册表**（[fact_slots.py](../../../../human_agent/core/memory/fact_slots.py)、[memory/\_\_init\_\_.py](../../../../human_agent/core/memory/__init__.py)）：保留原 `sandbox`、`database`、`frontend` 三槽位语义与双时态失效规则，新增 `package_manager`、`test_runner`、`backend_framework`、`doc_format` 四个默认槽位，并经 `HippocampalMemoryEngine.register_fact_slot` 支持实例级扩展而不污染全局默认表。
+- **可插拔习惯规则校验器**（[verifiers.py](../../../../human_agent/core/plasticity/verifiers.py)、[scorer.py](../../../../human_agent/core/plasticity/scorer.py)、[toolset.py](../../../../human_agent/adapters/subagent_runtime/builtin_tools/toolset.py)）：保留原 `line-1:v1` / `line-2:v1` / `heading:v1` 校验逻辑（`_LINE_RULE_SCOPE` 保持原有前瞻断言以免吞没末尾含“简讯”等字样的规则），新增 `section:v1`（必含章节）、`forbid:v1`（禁止字面量）和 `json:v1`（合法 JSON 格式）校验器，并暴露 `SynapticPlasticity.register_verifier`；`build_workspace_tools` 的 `VerifiedFile.lines` 读回上限由 2 行放宽到 2000 行（仍受 1 MiB 字节上限约束）。
+- **统一上下文预算仲裁**（[context_budget.py](../../../../human_agent/core/supervisor/context_budget.py)、[supervisor/\_\_init\_\_.py](../../../../human_agent/core/supervisor/__init__.py)、[prompt_codec.py](../../../../human_agent/adapters/llm/openai_compat/prompt_codec.py)）：`ContextBudgetArbiter` 按 `required` 与优先级裁决多通道历史块（默认 `history_budget_tokens=4800`），剩余预算足够时按行截断高优先级列表块，否则丢弃低优先级目录块，并按原始展示顺序输出。
+- **模型分级、Review JSON 修复与可选快通道**（[client.py](../../../../human_agent/adapters/llm/openai_compat/client.py)、[organ_review.py](../../../../human_agent/core/supervisor/organ_review.py)、[app.py](../../../../human_agent/bootstrap/app.py)）：支持可选环境变量 `OPENAI_FAST_MODEL`、`OPENAI_ROUTER_MODEL`、`OPENAI_REVIEW_MODEL`（省略时依次回退到 `OPENAI_FAST_MODEL` 或主模型 `OPENAI_MODEL`）；`review_organ_result` 在 JSON 解析或 Schema 校验失败时执行 1 次带校验错误摘要的修复重试并累加 Token 计数；`can_fast_deliver` 仅在非目标步骤、客观成功、无 `deliverable_text` 且具备 `command_summary`（命令/测试类）或已确认合并且 `verification_passed=True` 时允许跳过总管 LLM 复核，由 `HUMAN_AGENT_FAST_REVIEW` 开关控制（默认关闭）。
+- **主脑拆分瘦身**（[proactive_coordinator.py](../../../../human_agent/core/supervisor/proactive_coordinator.py)、[specialist_helpers.py](../../../../human_agent/core/supervisor/specialist_helpers.py)、[brain_loop.py](../../../../human_agent/core/supervisor/brain_loop.py)）：抽离主动感知 L0–L3 流程至 `ProactiveCoordinator`（内部互调仍经 `SupervisorBrain` 委托以保持单测 monkeypatch 兼容）与动态专员结果结算逻辑至 `specialist_helpers.py`；`brain_loop.py` 从 3025 行降至 2721 行（减少 304 行），公开入口与事件语义保持不变。
+
+### 失败行为与旧库兼容
+
+- **零表结构迁移**：不修改 `brain.db` 与 `memory.db` 的 SQLite Schema。旧版 `mention_` 边 ID 与旧习惯记录保持可读；新增漏斗统计仅在运行时随 `MemoryContextBundle` 返回。
+- **默认向后兼容**：`HUMAN_AGENT_FAST_REVIEW` 默认关闭；`OPENAI_FAST_MODEL` / `OPENAI_REVIEW_MODEL` 未配置时回退主模型；`history_budget_tokens=4800` 下常规轮次完整保留所有历史区块。
+
+### 实测证据
+
+- 新增确定性单测 [test_brain_optimizations.py](../../../../tests/test_brain_optimizations.py) 覆盖 13 项场景（确定性边 ID、Hub 阻尼、局部 `ep:` 扩展与漏斗字段、新增槽位双时态失效与实例隔离、多行章节/禁用词/JSON/自定义习惯校验、上下文预算仲裁、模型分级与 1 次 JSON 修复、`can_fast_deliver` 护栏与免复核快通道），全部通过。
+- 修复 `ProactiveCoordinator` 内部调用路径后，`tests.test_proactive_workflow.ProactiveWorkflowTests` 与 `test_architecture_guardrails.py`（AST 零耦合与包公开入口门禁）全部通过。
+- 执行全量测试 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`（允许本机 loopback 与 macOS 原生沙箱）：**969 项运行，956 项通过，13 项按平台/Docker 开关跳过，0 失败，0 错误（114.655s）**。
+- 证据边界：以上均为自动化单元与集成回归结果；模型分级、快通道与新增槽位在真实多日工作流下的成本、延迟及准确率变化尚待后续独立实测采集。
+
+### 补充：可观测透出、跨层撤销一致性与真实模型复验
+
+- **可观测透出**：
+  - [prompt_codec.py](../../../../human_agent/adapters/llm/openai_compat/prompt_codec.py) 新增 `build_messages_with_budget`，[client.py](../../../../human_agent/adapters/llm/openai_compat/client.py) 新增 `model_tiers` 属性并在 `LLM_TRACE` 中携带 `context_budget`（`used_tokens`、`max_tokens`、`included`、`dropped`、`truncated`）。
+  - [brain_loop.py](../../../../human_agent/core/supervisor/brain_loop.py) 在 `DESKTOP_ASSEMBLED` 事件透出 `memory_funnel`，在 `get_status_snapshot()`（`GET /api/state`）透出 `fast_review_skip`、`latest_memory_funnel` 与 `model_tiers`；[logger.py](../../../../human_agent/adapters/telemetry/file_logger/logger.py) 的 `TelemetryLogger._format_human_line` 追加漏斗与预算裁剪摘要。
+- **跨层撤销一致性**：
+  - [engine.py](../../../../human_agent/core/memory/engine.py) 新增 `invalidate_workspace_summaries`，在事实槽位更新（`ingest_episode`）、`revise_goal`、`exclude_episode`、`update_working_state` 时软失效预编译的 `workspace_rules` / `workspace_digest` 边。
+  - [desktop_builder.py](../../../../human_agent/core/supervisor/desktop_builder.py) 新增 `purge_recalled_matching`；[brain_loop.py](../../../../human_agent/core/supervisor/brain_loop.py) 新增 `propagate_invalidation`，在 `forget_habit`、同名习惯替换（`expired_syns` 非空）及 [server.py](../../../../human_agent/dashboard/api/server.py) 的 `MEMORY.md` 更新路径同步作废预编译摘要并清理各会话桌面中的残留挂载笔记。
+  - 修复了首次全量回归暴露的 `discard_session` 中误插入 `propagate_invalidation` 导致 `_latest_memory_meta.pop(...)` 不可达的问题。
+- **中文过渡词前缀修复**：
+  - 真实模型复验首轮暴露“另外我们决定本项目包管理器改用 uv”因缺少句首“另外”未命中 `FactSlotRegistry._selection_re`。[fact_slots.py](../../../../human_agent/core/memory/fact_slots.py) 已补充 `另外|此外|同时|顺便|还有` 前缀。
+- **实测证据**：
+  - 隔离临时工作区真实模型复验（`.env` 当前网关 `cpa/deepseek-v4-flash`，开启 `HUMAN_AGENT_FAST_REVIEW=1`，未打印密钥）：第 1 轮（4790.5ms，4358 prompt / 436 completion tokens，`tools=["remember_habit"]`）将预编译 `workspace_rules` 由 `1` 立即失效为 `0`，并写入 `uses_package_manager -> choice:uv`；第 2 轮新会话（1602.1ms，4365 prompt / 35 completion tokens）的 `memory_funnel` 记录 `fts_hits=1, recent_hits=1, candidate_pool=1, selected_episodes=1, active_facts_selected=1`，`context_budget` 记录 `used_tokens=328/4800, included=["lit_neurons","working_state","active_facts","recent_episodes"]`，正确回答使用 `uv`。
+  - 全量测试 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`（允许本机 loopback 与 macOS 原生沙箱）：**973 项运行，960 项通过，13 项按平台/Docker 开关跳过，0 失败，0 错误（112.721s）**。
+  - 证据边界：本次真实模型验证覆盖 2 轮单次临时工作区场景；长期多日成本收益与独立分组盲评仍需后续采集。
+
+
+## 2026-12-20 大脑机制缺陷清单与 D0–D5 逐项优化
+
+### PDF 设计目标
+
+对照《Human Agent 类脑设计图解 2.0》第 1–7 页与《第四阶段图解》第 1–12 页：总管应保持轻巧清醒，统一基于轻量化经验图谱调度（第 1–3 页）；每条关键要求应有独立可核对证据，明确错误按最小范围修订并防止退化，把核验结果反哺下一次决策以提升首轮通过率（第四阶段第 1–6、10 页）；低风险观察静默积攒元数据，高危操作硬拦截挂起审批（第 4–5 页）。
+
+### 代码已具备行为（入口、责任边界、失败行为与零表结构迁移）
+
+- **D0 定时巡检修复**（[proactive_coordinator.py](../../../../human_agent/core/supervisor/proactive_coordinator.py)）：在 `ProactiveCoordinator.on_cron_tick` 补齐 `b = self._brain` 绑定，避免定时巡检触发 `NameError`。
+- **D1 可编程验收与非退化局部补丁**（[acceptance.py](../../../../human_agent/contracts/acceptance.py)、[ports/acceptance.py](../../../../human_agent/ports/acceptance.py)、[packs.py](../../../../human_agent/core/acceptance/packs.py)、[checks.py](../../../../human_agent/core/acceptance/checks.py)、[verifier.py](../../../../human_agent/adapters/acceptance/verifier.py)）：新增 `AssertionRule`、`VerificationContract`、`TargetedReplacement` 契约与 `DomainVerifierPack` 协议；纯标准库零 `eval`/`exec` 实现 `evaluate_contract`（支持 `file_nonempty`、`line_count`、`regex_match`、`regex_forbid`、`json_keys`、`csv_schema`、`python_ast_symbols`、`numeric_tolerance`、`source_contains`、`command_exit_zero`）、`VerifierPackRegistry` 插件注册、`apply_targeted_patch`（唯一命中校验）与 `verify_non_regression_patch`（拦截任意从 `passed` 退化为 `failed`/`unknown` 的修订）。未传 `contract` 或 `packs` 时完全沿用原验收链路。
+- **D2 统一知识索引与主脑瘦身**（[cognition.py](../../../../human_agent/contracts/cognition.py)、[knowledge_index.py](../../../../human_agent/core/cognition/knowledge_index.py)、[review_coordinator.py](../../../../human_agent/core/supervisor/review_coordinator.py)、[brain_loop.py](../../../../human_agent/core/supervisor/brain_loop.py)）：新增 `UnifiedKnowledgeIndex`，只读聚合习惯、技能、方法、教训四类程序性知识（作用域过滤、去重、相关性排序与用户显式指令覆盖过滤）及 `BiTemporalEdge`（读取 `valid_until`）与 `cognition` 事实的双层冲突视图；抽离 `ReviewCoordinator` 后 `brain_loop.py` 从 2,758 行降至 2,472 行（净减 286 行），保留原有公开与私有方法委托兼容。
+- **D3 事前直觉内化与三组消融评测**（[intuition.py](../../../../human_agent/core/cognition/intuition.py)、[ablation.py](../../../../human_agent/core/evaluation/ablation.py)、[eval_ablation.py](../../../../scripts/eval_ablation.py)）：新增 `IntuitionPack` 与 `PreDispatchIntuitionCompiler`，在 `SupervisorBrain._start_task` 中受 `HUMAN_AGENT_PRE_DISPATCH_INTUITION` 控制（默认开启，`0` 关闭）；无经验时返回空串零额外 Token；直觉提示块写入 `ticket.routing["intuition_prompt"]`（与 `intuition_item_ids`、`intuition_chars` 同放），**保持 `ticket.instruction` 不可变**以兼容脊髓挂起与历史契约。`get_status_snapshot()` 暴露 `pre_dispatch_intuition_enabled`。
+- **D4 四层信任策略与影子飞轮**（[trust_tiers.py](../../../../human_agent/core/cognition/trust_tiers.py)、[shadow.py](../../../../human_agent/core/cognition/shadow.py)）：新增 `TrustTier` 与 `TrustPolicyEngine`（未知操作 fail-closed 归为 `TIER_3_IRREVERSIBLE`，`TIER_3` 永远要求显式逐步审批）；新增零副作用 `ShadowDeliveryObserver`（受 `HUMAN_AGENT_SHADOW_OBSERVER` 控制，仅记录脱敏元数据，按 `root_task_id` 去重，不改写产物、不自动晋升规则，支持 `summarize_gaps` 与 `purge`）。`get_status_snapshot()` 暴露 `shadow_observer_enabled` 与 `shadow_observation_count`。
+- **D5 自适应显著性权重与开放结构化事实槽位**（[proactive_models.py](../../../../human_agent/contracts/proactive_models.py)、[salience_gate.py](../../../../human_agent/core/proactive/salience_gate.py)、[calibrator.py](../../../../human_agent/core/proactive/calibrator.py)、[fact_slots.py](../../../../human_agent/core/memory/fact_slots.py)、[engine.py](../../../../human_agent/core/memory/engine.py)）：新增 `SalienceWeights`（`[0.15, 0.70]` 有界归一化）与 `ThresholdCalibrator.calibrate_weights()`；`SalienceGate.evaluate` 接受可选 `weights`（默认 `0.45/0.30/0.25` 保持兼容）。新增 `StructuredFactProposal`、`FactSlotRegistry.validate_proposal()` / `normalize_open_slot()` 与 `HippocampalMemoryEngine.apply_structured_fact()`：允许合法命名空间开放槽位 `pref:<slot_key>`，由程序拦截非用户发言、疑问/假设/引用、否定语境及低置信度提议；无真实 `source_episode_id` 时传 `None` 走项目作用域双时间旧边失效并联动 `invalidate_workspace_summaries()`。
+- **失败行为与旧库兼容**：**零 SQLite Schema 变更**；所有新能力均向后兼容现有 `brain.db` 与 `memory.db`。
+
+### 实测证据与边界
+
+- 新增 [test_brain_defect_optimizations.py](../../../../tests/test_brain_defect_optimizations.py) 10 项测试全部通过，覆盖 D0–D5 各项契约、门禁与联动行为。
+- AST 架构门禁 `tests/test_architecture_guardrails.py` 2/2 通过；`tests/test_neural_flow.py`（含脊髓挂起指令不可变检查）通过。
+- 全量单元测试 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`（允许本机 loopback 与 macOS 原生沙箱）：**983 项运行，970 项通过，13 项按平台/Docker 开关跳过，0 失败，0 错误（115.162s）**。
+- 合成三组消融脚本 `scripts/eval_ablation.py --output /tmp/human-agent-ablation.json`：`bare_baseline`（first `0/4`, final `0/4`），`post_hoc_only`（first `0/4`, final `4/4`, repairs `4`, reg_blocked `3`），`intuition_full`（first `4/4`, final `4/4`, repairs `0`, reg_blocked `3`, avg_tokens `34.75`）。
+- **证据边界**：以上为自动化回归与合成消融基准，用于验证机制正确性与回归防护；真实 30 天纵向随访、等预算独立盲评及跨平台原生沙箱实测仍未完成，暂不构成解除 `HOLD` 结论的依据。
+
+
+## 2026-12-20 Phase B1 + B2 运行时全链路接通与真实模型复验
+
+### 目标与架构边界
+
+将上一轮落地的 D1、D3、D4、D5 核心机制真正接入专员执行器、SQLite 持久化、实时修订流、主动感知反馈回路与工作台 API。严格维持 **zero schema change on `brain.db` / `memory.db`**（由 `test_existing_database_gains_only_three_tables_and_keeps_data` 门禁保证），影子观测使用独立轻量 `shadow.db`。
+
+### 已落地接线
+
+- **D3 事前直觉透传**：`TaskContextPack` 新增可选字段 `intuition_prompt: str = ""` 并在 `render()` 输出（上限 600 字符）；`SupervisorBrain._start_task` 同步挂载 `ticket.context_pack` 与 `ticket.routing["intuition_prompt"]`，使 LangGraph 与 CLI 专员执行器无需改写 `ticket.instruction` 即可在首轮推理看到事前防错包。
+- **D4 影子观测独立持久化与接口**：新增 `ShadowObservationStore` 端口与 `SQLiteShadowStore`（`shadow.db`，随 `AssembledSystem` 生命周期创建与关闭），`ShadowDeliveryObserver` 支持启动加载、实时落盘、按会话/根任务/全量清理与 `snapshot()`；新增 `GET /api/shadow` 与 `POST /api/shadow/purge`。
+- **D1 非退化门禁与合约编译器**：在 `DeliveryReview`（`core/goals/evidence.py`）和 `CerebellumOrchestrator._audit_bundle`（`core/orchestration/cerebellum.py`）接入修订前后对比，拦截原有 `passed` 项在修订版中退化；新增 `compile_contract_from_text`（`core/acceptance/requirements.py`）按显式要求确定性编译 JSON/CSV/Python AST `VerificationContract`，保持原有 `compile_requirements` 输出兼容。
+- **D5 自适应显著性权重持久化与开放槽位自动提取**：`SalienceVerdict` 新增可选 `features`；`SQLiteProactiveStore` 在 `attention_thresholds` 复用 `source_kind='salience_weights'` 存储 JSON 权重（并在 `attention_overrides` 过滤排除），`apply_feedback` 根据触发特征微调并落盘，`ProactiveCoordinator` 筛选时读回传给 `SalienceGate.evaluate(..., weights=...)`；`fact_slots.py` 新增 `extract_open_fact_proposals`（惰性中文键名正则，经 `validate_proposal` 门禁过滤疑问/假设/否定/非用户发言），接入 `HippocampalMemoryEngine.ingest_episode`。
+
+### 实测证据与边界
+
+- 新增 [test_brain_phase_b_wiring.py](../../../../tests/test_brain_phase_b_wiring.py)（5/5 通过）。
+- 全量单元测试 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`（允许本机 loopback 与 macOS 原生沙箱）：**988 项运行，975 项通过，13 项按平台/Docker 开关跳过，0 失败，0 错误（113.320s）**。
+- 隔离临时工作区真实模型复验（进程级环境变量指定 `http://127.0.0.1:3425/v1` 与 `auto/deepseek-v4-flash`，未修改 `.env`，未打印密钥）：第 1 轮调用 `2547.4ms`；开放事实槽位 `trunk_based` → `gitflow` 双时间失效通过；`compile_contract_from_text` 生成合约并对真实模型输出 `json_keys` 首轮 `passed`（`1717.4ms`）；重启后 `shadow.db` 保留 `count=1` 且一键 `purge` 归 `0`；`SalienceWeights.prior` 经 `HELPFUL` 反馈从 `0.45` 调至 `0.466` 并跨重启精确读回。
+- 证据边界：尚未完成 30 天真实日常工作流随访与等预算独立盲评，当前仍维持 `HOLD` 判断。

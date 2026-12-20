@@ -18,6 +18,8 @@ from human_agent.contracts import (
     missing_history_prefix,
 )
 
+from human_agent.core.supervisor import ContextBudgetArbiter, ContextBudgetResult, ContextSection
+
 from .observation_codec import IntentionArgs
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
@@ -432,7 +434,11 @@ _HISTORY_REFERENCE = re.compile(
 )
 
 
-def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
+def build_messages_with_budget(
+    desktop: DesktopSnapshot,
+    *,
+    history_budget_tokens: int = 4800,
+) -> tuple[list[dict[str, str]], ContextBudgetResult]:
     greeting = _GREETING.fullmatch(desktop.current_input.strip())
     board_lines = "\n".join(
         f"- [{task.task_id}] {task.organ_name}: {task.one_line_status}" for task in (() if greeting else desktop.task_board)
@@ -505,11 +511,11 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
             "\n用户要求创建、列出、暂停、恢复或删除 Cron 定时任务与周期巡检时，单独调用 manage_schedule。"
         )
 
-    history_sections = []
+    section_items: list[ContextSection] = []
     if board_lines and not greeting:
-        history_sections.append(f"【正在进行的任务】\n{board_lines}")
+        section_items.append(ContextSection("task_board", 100, f"【正在进行的任务】\n{board_lines}", required=True))
     if neuron_lines:
-        history_sections.append(f"【相关资料和偏好】\n{neuron_lines}")
+        section_items.append(ContextSection("lit_neurons", 90, f"【相关资料和偏好】\n{neuron_lines}"))
     if desktop.recall_notice:
         notice_block = f"【本轮回查结果】\n{desktop.recall_notice}"
         if not desktop.recall_available:
@@ -517,7 +523,7 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
                 "\n请根据已有信息处理本轮请求。用户明确要求去工作区找线索时可以派检索专员做只读检查。"
                 "仍缺少关键材料时，请用户指出具体话题或关键词。"
             )
-        history_sections.append(notice_block)
+        section_items.append(ContextSection("recall_notice", 95, notice_block, required=True))
     if desktop.memory_context and not greeting:
         mc = desktop.memory_context
         ws = mc.get("working_state") or {}
@@ -541,7 +547,9 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
             if ms_text:
                 ws_lines.append(f"- 早期阶段压缩摘要：{ms_text}")
         if ws_lines:
-            history_sections.append("【当前任务记忆卡（持久约束与已定决策）】\n" + "\n".join(ws_lines))
+            section_items.append(ContextSection(
+                "working_state", 85, "【当前任务记忆卡（持久约束与已定决策）】\n" + "\n".join(ws_lines),
+            ))
 
         recent_eps = mc.get("recent_episodes") or []
         if recent_eps:
@@ -553,13 +561,17 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
                     f"- [{age_label} · {ep.get('reason', '近期相关')} · mem://ep/{ep.get('episode_id', '')}] "
                     f"{ep.get('summary', '')}"
                 )
-            history_sections.append("【自动关联的相关背景】\n" + "\n".join(ep_lines))
+            section_items.append(ContextSection(
+                "recent_episodes", 60, "【自动关联的相关背景】\n" + "\n".join(ep_lines),
+            ))
 
         active_facts = mc.get("active_facts") or []
         if active_facts:
             fact_lines = [f"- {f.get('fact_text', '')}" for f in active_facts[:8] if f.get("fact_text")]
             if fact_lines:
-                history_sections.append("【当前生效的双时态事实】\n" + "\n".join(fact_lines))
+                section_items.append(ContextSection(
+                    "active_facts", 80, "【当前生效的双时态事实】\n" + "\n".join(fact_lines),
+                ))
 
         historical = [
             f"- [已失效，{fact.get('valid_from') or '起始时间未知'} 至 {fact['valid_until']}] {fact['fact_text']}"
@@ -567,18 +579,24 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
             if fact.get("valid_until") and fact.get("fact_text")
         ]
         if historical:
-            history_sections.append("【历史事实，仅供回顾，不能作为当前约束】\n" + "\n".join(historical))
+            section_items.append(ContextSection(
+                "historical_facts", 45, "【历史事实，仅供回顾，不能作为当前约束】\n" + "\n".join(historical),
+            ))
 
     if desktop.recalled_notes and not greeting:
         notes = [
             {"标题": item.label, "摘要": item.summary, **({"关联文件": item.artifact_paths} if item.artifact_paths else {})}
             for item in desktop.recalled_notes
         ]
-        history_sections.append("【已回查挂载的背景上下文】\n" + json.dumps(notes, ensure_ascii=False))
+        section_items.append(ContextSection(
+            "recalled_notes", 75, "【已回查挂载的背景上下文】\n" + json.dumps(notes, ensure_ascii=False),
+        ))
     show_directory = not greeting and (desktop.recall_notice or _HISTORY_REFERENCE.search(desktop.current_input))
     if desktop.other_topics and show_directory:
         directory = "\n".join(f"{item.topic_id} | {item.topic} | {item.last_assistant}" for item in desktop.other_topics)
-        history_sections.append("【本会话其他近期话题目录（如需细节请调用 recall_conversation）】\n" + directory)
+        section_items.append(ContextSection(
+            "other_topics", 30, "【本会话其他近期话题目录（如需细节请调用 recall_conversation）】\n" + directory,
+        ))
     if desktop.recent_sessions and show_directory:
         sessions = desktop.recent_sessions[:3]
         preview_budget = 147 // len(sessions)
@@ -587,7 +605,13 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
             f"{item.last_summary[:min(48, preview_budget - len(item.title[:24]))]}"
             for item in sessions
         )
-        history_sections.append("【工作区近期其他会话目录】\n仅在追问历史时用来定位，独立新问题请忽略。\n" + directory)
+        section_items.append(ContextSection(
+            "recent_sessions",
+            20,
+            "【工作区近期其他会话目录】\n仅在追问历史时用来定位，独立新问题请忽略。\n" + directory,
+        ))
+    arbitrated = ContextBudgetArbiter(max_tokens=history_budget_tokens).arbitrate(section_items)
+    history_sections = [sec.content for sec in arbitrated.sections]
     user_payload: dict[str, Any] = {
         "recent_turns": [] if greeting else desktop.recent_turns,
         "current_input": desktop.current_input,
@@ -604,7 +628,15 @@ def build_messages(desktop: DesktopSnapshot) -> list[dict[str, str]]:
         {"role": "system", "content": system},
         *([{"role": "user", "content": "\n\n".join(history_sections)}] if history_sections else []),
         {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-    ]
+    ], arbitrated
+
+
+def build_messages(
+    desktop: DesktopSnapshot,
+    *,
+    history_budget_tokens: int = 4800,
+) -> list[dict[str, str]]:
+    return build_messages_with_budget(desktop, history_budget_tokens=history_budget_tokens)[0]
 
 
 _ACTION_REQUEST = re.compile(

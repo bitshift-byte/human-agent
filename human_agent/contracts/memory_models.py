@@ -160,6 +160,7 @@ class MemoryContextBundle:
     hot_turns: list[dict[str, str]] = field(default_factory=list)
     budget: ContextTokenBudget = field(default_factory=ContextTokenBudget)
     assembly_ms: float = 0.0
+    funnel: dict[str, int] = field(default_factory=dict)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -172,4 +173,5 @@ class MemoryContextBundle:
             "hot_turns": list(self.hot_turns),
             "budget": self.budget.to_dict(),
             "assembly_ms": round(self.assembly_ms, 2),
+            "funnel": dict(self.funnel),
         }

@@ -29,6 +29,8 @@ from human_agent.contracts import (
 )
 from human_agent.ports import EmbeddingProvider, MemoryEngineStore
 
+from .fact_slots import FactSlotRegistry, FactSlotSpec, StructuredFactProposal, extract_open_fact_proposals
+
 _LOG = logging.getLogger(__name__)
 
 _CONSTRAINT_RE = re.compile(
@@ -61,26 +63,6 @@ _PATH_OR_SYMBOL_RE = re.compile(
     r"`([A-Za-z0-9_.:/-]{2,64})`|_[A-Z0-9_]{3,})"
 )
 
-# Domain slots for deterministic bi-temporal contradiction detection (Invalidate-Not-Delete)
-_TECH_SLOT_PATTERNS: list[tuple[str, str, list[tuple[str, tuple[str, ...]]]]] = [
-    ("pref:sandbox", "uses_sandbox", [
-        ("native", ("原生", "seatbelt", "native")),
-        ("docker", ("docker", "容器")),
-        ("microvm", ("microvm", "微沙箱")),
-    ]),
-    ("pref:database", "uses_database", [
-        ("sqlite", ("sqlite", "sqlite3")),
-        ("postgres", ("postgres", "postgresql")),
-        ("mongodb", ("mongodb", "mongo")),
-        ("neo4j", ("neo4j",)),
-    ]),
-    ("pref:frontend", "uses_frontend", [
-        ("react", ("react",)),
-        ("vue", ("vue",)),
-        ("svelte", ("svelte",)),
-    ]),
-]
-
 _HISTORY_QUERY = re.compile(r"以前|之前|曾经|历史|原先|原来|上次|过去|变更记录|\b(?:history|previously|formerly)\b", re.I)
 _WORKSPACE_INTENT = {
     "workspace_map": re.compile(r"项目结构|工作区|目录结构|入口文件|模块|测试命令|运行测试|怎么测试|project structure", re.I),
@@ -88,11 +70,8 @@ _WORKSPACE_INTENT = {
     "workspace_rules": re.compile(r"(?:项目|工作区|开发|仓库)(?:的)?(?:规范|规则|约束|决策|规定|要求)|硬性约束"),
 }
 
-_SLOT_SUBJECTS = {
-    "uses_database": ("数据库", "数据存储方案", "database"),
-    "uses_sandbox": ("沙箱", "隔离方案", "sandbox"),
-    "uses_frontend": ("前端", "frontend"),
-}
+_DEFAULT_SLOTS = FactSlotRegistry()
+_SLOT_SUBJECTS = _DEFAULT_SLOTS.slot_relations()
 
 
 def _assertions(text: str) -> list[str]:
@@ -110,54 +89,25 @@ def _decisions(clauses: list[str]) -> list[str]:
             for m in _DECISION_RE.finditer(clause)]
 
 
-def _cue_pattern(cue: str) -> str:
-    return rf"(?<![a-z0-9_]){re.escape(cue)}(?![a-z0-9_])" if cue.isascii() else re.escape(cue)
-
-
-_TECH_CUES = [
-    (src, relation, value, re.compile("|".join(map(_cue_pattern, cues)), re.I))
-    for src, relation, candidates in _TECH_SLOT_PATTERNS for value, cues in candidates
-]
-
-
 def _choice_sets(clauses: list[str]) -> dict[tuple[str, str], set[str]]:
-    choices: dict[tuple[str, str], set[str]] = defaultdict(set)
-    for clause in clauses:
-        choice = _SELECTION.match(clause)
-        if not choice or _NEGATED.search(clause):
-            continue
-        target = clause[choice.end():]
-        for src, relation, value, pattern in _TECH_CUES:
-            if pattern.match(target):
-                # An explicit revision supersedes earlier values. Two simultaneous requirements
-                # must be clarified before either one displaces the last confirmed decision.
-                if re.search(r"改用|换成|改为|换为|迁移到|切换到|最终|switch to", clause[:choice.end()], re.I):
-                    choices[src, relation].clear()
-                choices[src, relation].add(value)
-                break
-    return choices
+    return _DEFAULT_SLOTS.choice_sets(clauses)
 
 
 def _technology_choices(clauses: list[str]) -> dict[tuple[str, str], str]:
-    return {key: next(iter(values)) for key, values in _choice_sets(clauses).items() if len(values) == 1}
+    return _DEFAULT_SLOTS.technology_choices(clauses)
 
 
 def stated_choices(text: str) -> dict[str, list[str]]:
     """Same-turn explicit decisions only. Superseded facts and hypothetical examples are excluded."""
-    return {_SLOT_SUBJECTS[relation][0]: sorted(values)
-            for (_, relation), values in _choice_sets(_assertions(text)).items()}
+    return _DEFAULT_SLOTS.stated_choices(_assertions(text))
 
 
 def _related_technology(query: str) -> set[str]:
-    return {
-        relation for relation, subjects in _SLOT_SUBJECTS.items()
-        if any(re.search(_cue_pattern(word), query, re.I) for word in subjects)
-    } | {relation for _, relation, _, pattern in _TECH_CUES if pattern.search(query)}
+    return _DEFAULT_SLOTS.related_relations(query)
 
 
 def _conflicts_with_choice(text: str, current: dict[str, BiTemporalEdge]) -> bool:
-    return any(relation in current and pattern.search(text) and current[relation].dst_id != f"choice:{value}"
-               for _, relation, value, pattern in _TECH_CUES)
+    return _DEFAULT_SLOTS.conflicts_with_choice(text, current)
 
 
 def _parse_iso(ts: str | None) -> datetime | None:
@@ -212,6 +162,7 @@ class HippocampalMemoryEngine:
         project_key: str = "default",
         zone_e_budget: int = 6000,
         semantic_embedder: EmbeddingProvider | None = None,
+        fact_slots: FactSlotRegistry | None = None,
     ) -> None:
         self._store = store
         self._embedder = embedder
@@ -219,6 +170,11 @@ class HippocampalMemoryEngine:
         self._semantic_cache: dict[bytes, bytes] = {}
         self._project_key = project_key or "default"
         self._zone_e_budget = max(400, zone_e_budget)
+        self._fact_slots = fact_slots.copy() if fact_slots is not None else _DEFAULT_SLOTS.copy()
+
+    def register_fact_slot(self, spec: FactSlotSpec) -> None:
+        """Register an additional bi-temporal fact slot on this engine instance."""
+        self._fact_slots.register(spec)
 
     def _embed(self, text: str) -> bytes | None:
         if self._embedder is None or not text.strip():
@@ -278,18 +234,38 @@ class HippocampalMemoryEngine:
         *,
         alpha: float = 0.5,
         iterations: int = 10,
+        hub_threshold: int = 4,
+        stats: dict[str, int] | None = None,
     ) -> dict[str, float]:
-        """HippoRAG 2 Personalized PageRank over active bi-temporal graph edges."""
+        """HippoRAG 2 Personalized PageRank over active bi-temporal graph edges with hub dampening."""
         if not seed_weights or not active_edges:
             return dict(seed_weights)
+        ent_degrees: dict[str, int] = defaultdict(int)
+        for edge in active_edges:
+            if edge.relation == "mentions":
+                if edge.src_id.startswith("ent:"):
+                    ent_degrees[edge.src_id] += 1
+                if edge.dst_id.startswith("ent:"):
+                    ent_degrees[edge.dst_id] += 1
+        dampened_count = 0
         adj: dict[str, list[tuple[str, float]]] = defaultdict(list)
         nodes: set[str] = set(seed_weights.keys())
         for edge in active_edges:
             w = max(0.1, float(edge.weight) * float(edge.confidence))
+            if edge.relation == "mentions":
+                max_deg = max(
+                    ent_degrees.get(edge.src_id, 0) if edge.src_id.startswith("ent:") else 0,
+                    ent_degrees.get(edge.dst_id, 0) if edge.dst_id.startswith("ent:") else 0,
+                )
+                if max_deg > hub_threshold:
+                    w = max(0.05, w / math.sqrt(max_deg / float(hub_threshold)))
+                    dampened_count += 1
             adj[edge.src_id].append((edge.dst_id, w))
             adj[edge.dst_id].append((edge.src_id, w * 0.85))
             nodes.add(edge.src_id)
             nodes.add(edge.dst_id)
+        if stats is not None:
+            stats["hub_edges_dampened"] = dampened_count
 
         total_seed = sum(max(0.0, v) for v in seed_weights.values())
         if total_seed <= 0:
@@ -315,6 +291,8 @@ class HippocampalMemoryEngine:
     def _graph_recall(
         self, query: str, project: str, namespace: str, active_edges: list[BiTemporalEdge],
         fts_rank: dict[str, int], vec_rank: dict[str, int],
+        *,
+        stats: dict[str, int] | None = None,
     ) -> dict[str, float]:
         nodes = self._store.list_nodes(project_key=project, limit=200, namespace=namespace)
         node_blobs = self._store.list_node_embeddings(limit=300, namespace=namespace)
@@ -336,15 +314,19 @@ class HippocampalMemoryEngine:
         # Literal probes preserve mixed identifiers such as "iframe白屏".
         literals = [f"ent:{word}" for word in re.findall(r"[\w./-]{2,64}", query.casefold())]
         matched = [key for key in sorted(seeds, key=seeds.get, reverse=True) if key.startswith("ent:")]
+        ep_frontier = list(dict.fromkeys(
+            [f"ep:{eid}" for eid in list(fts_rank)[:2] + list(vec_rank)[:2]]
+        ))
         frontier = list(dict.fromkeys(matched + literals))[:8]
         visited: set[str] = set()
         graph = {edge.edge_id: edge for edge in active_edges}
         for hop in range(2):
-            if not frontier:
+            probe = list(dict.fromkeys(frontier + (ep_frontier if hop == 0 else [])))
+            if not probe:
                 break
-            visited.update(frontier)
+            visited.update(probe)
             neighbors = self._store.list_adjacent_edges(
-                frontier, project_key=project, namespace=namespace, per_direction=8,
+                probe, project_key=project, namespace=namespace, per_direction=8,
             )
             following = {}
             for edge in neighbors:
@@ -355,7 +337,7 @@ class HippocampalMemoryEngine:
                     if nid.startswith("ent:") and nid not in visited:
                         following[nid] = max(following.get(nid, 0.0), edge.weight)
             frontier = sorted(following, key=following.get, reverse=True)[:8]
-        return self._run_ppr(list(graph.values()), seeds)
+        return self._run_ppr(list(graph.values()), seeds, stats=stats)
 
     def revise_goal(self, topic_id: str, goal: str, *, project_key: str, namespace: str = "global") -> None:
         """Keep historical episodes addressable, but stop replaying the previous assignment."""
@@ -390,6 +372,7 @@ class HippocampalMemoryEngine:
         state.compacted_milestones.clear()
         state.decisions = [item for item in state.decisions if not item.get("episode_id")]
         self._store.save_topic_state(state, namespace=namespace)
+        self.invalidate_workspace_summaries(project_key=project_key, reason="goal_revised", namespace=namespace)
 
     def _visible_facts(
         self, edges: list[BiTemporalEdge], project: str, namespace: str, excluded: set[str],
@@ -403,8 +386,8 @@ class HippocampalMemoryEngine:
                 source = sources.get(edge.source_episode_id)
                 if not source:
                     continue
-                if edge.relation in _SLOT_SUBJECTS:
-                    selected = _technology_choices(_assertions(source.user_text))
+                if edge.relation in self._fact_slots.slot_relations():
+                    selected = self._fact_slots.technology_choices(_assertions(source.user_text))
                     value = selected.get((edge.src_id, edge.relation))
                     if not value or edge.dst_id != f"choice:{value}":
                         continue
@@ -499,9 +482,12 @@ class HippocampalMemoryEngine:
         # System 2: HippoRAG 2 PPR over active bi-temporal edges (valid_until IS NULL)
         query_terms = _jaccard_tokens(query)
         active_edges: list[BiTemporalEdge] = []
+        ppr_stats: dict[str, int] = {}
         try:
             active_edges = self._store.list_active_edges(limit=400, namespace=namespace, project_key=proj)
-            ppr_scores = self._graph_recall(query, proj, namespace, active_edges, fts_rank, vec_rank)
+            ppr_scores = self._graph_recall(
+                query, proj, namespace, active_edges, fts_rank, vec_rank, stats=ppr_stats,
+            )
         except Exception as exc:
             _LOG.warning("Graph recall unavailable (%s), using lexical and recent candidates", type(exc).__name__)
             ppr_scores = {}
@@ -509,23 +495,25 @@ class HippocampalMemoryEngine:
             ((score, key[3:]) for key, score in ppr_scores.items() if key.startswith("ep:") and score > 0
              and key[3:] not in excluded and key[3:] not in candidate_ids), reverse=True,
         )
-        candidate_ids.update(eid for _, eid in ranked_graph[:8])
+        graph_added_ids = [eid for _, eid in ranked_graph[:8]]
+        candidate_ids.update(graph_added_ids)
         # Re-resolve every pointer through the same source, project and goal checks.
         all_candidates = self._store.get_recall_episodes(candidate_ids, project_key=proj, namespace=namespace)
 
-        related_technology = _related_technology(query)
+        slot_relations = self._fact_slots.slot_relations()
+        related_technology = self._fact_slots.related_relations(query)
         history_requested = bool(related_technology and _HISTORY_QUERY.search(query))
         available = self._visible_facts(
             [edge for edge in active_edges if edge.relation != "mentions"], proj, namespace,
             set(working_state.excluded_episode_ids),
         )
-        current_choices = {edge.relation: edge for edge in available if edge.relation in _SLOT_SUBJECTS}
+        current_choices = {edge.relation: edge for edge in available if edge.relation in slot_relations}
 
         # Four-factor scoring for Zone C, including older graph-only matches.
         scored_episodes: list[tuple[float, float, str, MemoryEpisode]] = []
         for eid, ep in all_candidates.items():
             if not history_requested and related_technology:
-                slots = _related_technology(ep.user_text) & related_technology
+                slots = self._fact_slots.related_relations(ep.user_text) & related_technology
                 if any(slot in current_choices and current_choices[slot].source_episode_id != eid
                        and _DECISION_RE.search(ep.user_text) for slot in slots):
                     continue
@@ -609,14 +597,14 @@ class HippocampalMemoryEngine:
         scored_facts: list[tuple[float, BiTemporalEdge]] = []
         # A working-state summary is a cache too. A newer topic can replace an earlier decision.
         working_state.constraints = [
-            text for text in working_state.constraints if not _conflicts_with_choice(text, current_choices)
+            text for text in working_state.constraints if not self._fact_slots.conflicts_with_choice(text, current_choices)
         ]
         working_state.decisions = [
             item for item in working_state.decisions
             if not item.get("episode_id") or (
                 item["episode_id"] not in working_state.excluded_episode_ids
                 and all(slot in current_choices and item["episode_id"] == current_choices[slot].source_episode_id
-                        for slot in _related_technology(str(item.get("text", ""))))
+                        for slot in self._fact_slots.related_relations(str(item.get("text", ""))))
             )
         ]
         for edge in available:
@@ -632,7 +620,7 @@ class HippocampalMemoryEngine:
                                              active_decisions=decisions)
                     if edge.fact_text != current.rules_fact_text():
                         continue
-            elif edge.relation in _SLOT_SUBJECTS:
+            elif edge.relation in slot_relations:
                 if edge.relation not in related_technology:
                     continue
             elif not (query_terms & _jaccard_tokens(edge.fact_text) or ppr_scores.get(edge.src_id, 0) > 0.01):
@@ -683,6 +671,17 @@ class HippocampalMemoryEngine:
             used_total=zone_a_tokens + zone_b_tokens + used_c_tokens + used_d_tokens + used_e_tokens,
         )
         elapsed_ms = (time.perf_counter() - started) * 1000.0
+        funnel = {
+            "fts_hits": len(fts_rank),
+            "recent_hits": len(recent_hits),
+            "semantic_hits": len(semantic_hits),
+            "graph_added": len(graph_added_ids),
+            "candidate_pool": len(all_candidates),
+            "scored_pass": len(scored_episodes),
+            "selected_episodes": len(recent_episodes),
+            "active_facts_selected": len(active_facts),
+            "hub_edges_dampened": ppr_stats.get("hub_edges_dampened", 0),
+        }
         return MemoryContextBundle(
             topic_id=topic_id,
             project_key=proj,
@@ -693,6 +692,7 @@ class HippocampalMemoryEngine:
             hot_turns=hot_turns,
             budget=budget,
             assembly_ms=elapsed_ms,
+            funnel=funnel,
         )
 
     def ingest_episode(
@@ -803,8 +803,9 @@ class HippocampalMemoryEngine:
                 ),
                 embedding=self._embed(ent),
             )
+            ent_hash = hashlib.sha256(ent_id.encode("utf-8")).hexdigest()[:12]
             self._store.insert_edge(BiTemporalEdge(
-                edge_id=f"mention_{eid}_{abs(hash(ent_id)) % 100000}",
+                edge_id=f"mention_{eid}_{ent_hash}",
                 src_id=ent_id,
                 relation="mentions",
                 dst_id=ep_node_id,
@@ -818,11 +819,28 @@ class HippocampalMemoryEngine:
             ))
 
         # Deterministic bi-temporal tech-slot contradiction detection (Invalidate-Not-Delete)
-        for (src_id, relation), value in _technology_choices(clauses).items():
+        tech_choices = self._fact_slots.technology_choices(clauses)
+        for (src_id, relation), value in tech_choices.items():
             self.record_fact(
                 src_id=src_id, relation=relation, dst_id=f"choice:{value}",
                 fact_text=f"当前配置 {src_id.split(':', 1)[-1]} 采用 {value}",
                 source_episode_id=eid, project_key=proj, valid_from=ts, namespace=namespace,
+            )
+        open_proposals = extract_open_fact_proposals(
+            user_text,
+            excluded_relations=self._fact_slots.slot_relations().keys(),
+        )
+        for proposal in open_proposals:
+            self.apply_structured_fact(
+                proposal,
+                source_episode_id=eid,
+                recorded_at=ts,
+                project_key=proj,
+                namespace=namespace,
+            )
+        if tech_choices:
+            self.invalidate_workspace_summaries(
+                project_key=proj, reason="fact_slot_updated", now_iso=ts, namespace=namespace,
             )
 
         # Update working state card & run pointer-preserving compaction if Zone E overflows
@@ -1013,6 +1031,10 @@ class HippocampalMemoryEngine:
         if key_artifacts is not None:
             state.key_artifacts = [str(a).strip() for a in key_artifacts if str(a).strip()][:30]
         self._store.save_topic_state(state, namespace=namespace)
+        if any(value is not None for value in (constraints, decisions, rejected_options)):
+            self.invalidate_workspace_summaries(
+                project_key=state.project_key, reason="working_state_updated", namespace=namespace,
+            )
         return state
 
     def exclude_episode(self, topic_id: str, episode_id: str, *, namespace: str = "global") -> WorkingStateCard | None:
@@ -1037,6 +1059,9 @@ class HippocampalMemoryEngine:
                     state.title = "当前任务"
                 if state.goal == _one_line(source.user_text, 120):
                     state.goal = ""
+            self.invalidate_workspace_summaries(
+                project_key=state.project_key, reason="episode_excluded", namespace=namespace,
+            )
         self._store.save_topic_state(state, namespace=namespace)
         return state
 
@@ -1144,12 +1169,12 @@ class HippocampalMemoryEngine:
         constraints: list[str] = []
         decisions: list[str] = []
         current = {}
-        for relation in _SLOT_SUBJECTS:
+        for relation in self._fact_slots.slot_relations():
             for edge in self._store.list_active_edges(relation=relation, project_key=proj, namespace=namespace):
                 source = sources.get(edge.source_episode_id)
                 if not source:
                     continue
-                choices = _technology_choices(_assertions(source.user_text))
+                choices = self._fact_slots.technology_choices(_assertions(source.user_text))
                 if edge.dst_id == f"choice:{choices.get((edge.src_id, relation))}":
                     decisions.append(edge.fact_text)
                     current[relation] = edge
@@ -1160,12 +1185,70 @@ class HippocampalMemoryEngine:
             for clause in clauses:
                 for match in _CONSTRAINT_RE.finditer(clause):
                     item = match.group().strip()
-                    if item and item not in constraints and not _conflicts_with_choice(item, current):
+                    if item and item not in constraints and not self._fact_slots.conflicts_with_choice(item, current):
                         constraints.append(item)
             for item in _decisions(clauses):
-                if not _related_technology(item) and item not in decisions:
+                if not self._fact_slots.related_relations(item) and item not in decisions:
                     decisions.append(item)
         return constraints[:8], decisions[:8]
+
+    def apply_structured_fact(
+        self,
+        proposal: StructuredFactProposal,
+        *,
+        session_id: str = "",
+        source_episode_id: str | None = None,
+        recorded_at: str | None = None,
+        project_key: str | None = None,
+        namespace: str = "global",
+    ) -> tuple[bool, str]:
+        """Validate and persist an open structured fact slot with bi-temporal invalidation."""
+        del session_id
+        ok, reason = self._fact_slots.validate_proposal(proposal)
+        if not ok:
+            return False, reason
+        normalized = self._fact_slots.normalize_open_slot(proposal)
+        assert normalized is not None
+        src_id, relation, value = normalized
+        proj = project_key or self._project_key
+        ts = recorded_at or utc_now_iso()
+        self.record_fact(
+            src_id=src_id,
+            relation=relation,
+            dst_id=f"choice:{value}",
+            fact_text=f"当前配置 {src_id.split(':', 1)[-1]} 采用 {value}",
+            source_episode_id=source_episode_id,
+            project_key=proj,
+            valid_from=ts,
+            namespace=namespace,
+        )
+        self.invalidate_workspace_summaries(
+            project_key=proj,
+            reason="open_fact_slot_updated",
+            now_iso=ts,
+            namespace=namespace,
+        )
+        return True, "ok"
+
+    def invalidate_workspace_summaries(
+        self,
+        *,
+        project_key: str | None = None,
+        reason: str = "",
+        now_iso: str | None = None,
+        namespace: str = "global",
+    ) -> int:
+        """Soft-invalidate precompiled workspace rule/digest edges after upstream edits or revocations."""
+        proj = project_key or self._project_key
+        src_id = f"workspace:{proj}"
+        ts = now_iso or utc_now_iso()
+        tag = f"invalidated:{reason}" if reason else "invalidated"
+        count = 0
+        for relation in ("workspace_rules", "workspace_digest"):
+            for edge in self._store.list_active_edges(src_id=src_id, relation=relation, namespace=namespace):
+                self._store.invalidate_edge(edge.edge_id, valid_until=ts, superseded_by=tag, namespace=namespace)
+                count += 1
+        return count
 
     def store_workspace_brief(
         self,

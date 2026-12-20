@@ -99,6 +99,25 @@ class DesktopBuilder:
                 if note.source_session_id == session_id:
                     notes.remove(note)
 
+    def purge_recalled_matching(self, text: str) -> int:
+        """Remove pinned recalled notes matching a revoked or replaced rule/fact."""
+        needle = " ".join(text.split()).strip().casefold()
+        if len(needle) < 4:
+            return 0
+        removed = 0
+        for notes in self._recalled_notes.values():
+            for note in tuple(notes):
+                summary = " ".join(note.summary.split()).strip().casefold()
+                label = " ".join(note.label.split()).strip().casefold()
+                if (
+                    needle in summary
+                    or needle in label
+                    or (len(summary) >= 6 and summary in needle)
+                ):
+                    notes.remove(note)
+                    removed += 1
+        return removed
+
     def export_state(self) -> dict[str, Any]:
         return {
             "topic": self._topic,

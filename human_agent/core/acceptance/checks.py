@@ -6,10 +6,11 @@ from datetime import date
 from hashlib import sha256
 import re
 
-from human_agent.contracts import OrganResult, SheetEvidence
+from human_agent.contracts import OrganResult, SheetEvidence, VerificationContract
 
 from .metrics import metric_checks
 from .documents import document_checks
+from .packs import VerifierPackRegistry, evaluate_contract
 from .records import CITATION
 from .regression import regression_checks
 from .sheets import check_sheet
@@ -134,7 +135,7 @@ def _code_checks(spec: dict, result: OrganResult | None) -> dict:
 
 def evaluate(spec: dict, *, path: tuple[bool | None, str] = _UNKNOWN, text: str | None = None,
              sources: dict[str, str] | None = None, sheet: SheetEvidence | None = None,
-             result: OrganResult | None = None) -> list[dict]:
+             result: OrganResult | None = None, packs: VerifierPackRegistry | None = None) -> list[dict]:
     checks = {"path": path}
     regression = []
     if spec["kind"] == "code":
@@ -172,7 +173,18 @@ def evaluate(spec: dict, *, path: tuple[bool | None, str] = _UNKNOWN, text: str 
         passed, detail, *metadata = checks.get(key, _UNKNOWN)
         status = "unknown" if passed is None else "passed" if passed else "failed"
         output.append(dict(key=key, status=status, detail=detail, **(metadata[0] if metadata else {})))
-    return output + regression
+    extra: list[dict] = []
+    if spec.get("contract"):
+        contract_data = spec["contract"]
+        contract = (
+            contract_data
+            if isinstance(contract_data, VerificationContract)
+            else VerificationContract.from_dict(contract_data)
+        )
+        extra.extend(evaluate_contract(contract, text=text, sources=sources, result=result))
+    if packs is not None:
+        extra.extend(packs.evaluate_packs(spec, text=text, sources=sources, result=result))
+    return output + regression + extra
 
 
 def _patches(spec: dict, text: str, checks: list[dict]) -> list[dict]:

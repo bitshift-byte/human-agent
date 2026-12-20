@@ -7,7 +7,7 @@ import re
 from dataclasses import replace
 
 from human_agent.contracts import (
-    BrainReviewAction, HandoffPacket, OrganReportPacket, OrganResult, OrganTicket, TaskContextPack,
+    BrainReviewAction, BrainReviewDecision, HandoffPacket, OrganReportPacket, OrganResult, OrganTicket, TaskContextPack,
     compact_task_feedback, has_internal_collaboration_path, sanitize_deliverable_text, visible_task_text,
 )
 
@@ -179,6 +179,30 @@ def _covers_report(reply: str, report: str) -> bool:
             if not any(len(candidate & expected_advice) * 3 >= len(expected_advice) for candidate in advice_terms):
                 return False
     return True
+
+
+def can_fast_deliver(ticket: OrganTicket, result: OrganResult, packet: OrganReportPacket) -> bool:
+    """Return True only when deterministic program receipts already suffice for direct delivery."""
+    if (
+        ticket.goal_step
+        or not result.success
+        or result.needs_input
+        or result.spinal_violation
+        or approval_rejected(result)
+        or result.verification_passed is False
+        or packet.deliverable_text
+    ):
+        return False
+    if ticket.expected_result in {"command", "tests"} and bool(result.command_summary):
+        return True
+    if packet.merge_completed and result.verification_passed is True:
+        return True
+    return False
+
+
+def fast_delivery_decision(packet: OrganReportPacket) -> BrainReviewDecision:
+    reply = (packet.structured_findings or packet.one_line_summary).strip()
+    return BrainReviewDecision(BrainReviewAction.DELIVER, user_reply=reply, review_tokens=0)
 
 
 def continuation_ticket(

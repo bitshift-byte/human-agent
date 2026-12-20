@@ -34,6 +34,7 @@ from human_agent.adapters.sleep import (
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
 from human_agent.adapters.storage.sqlite import (
     SQLiteGraphStore,
+    SQLiteShadowStore,
     seed_starter_brain,
     wire_default_organ_synapses,
 )
@@ -89,6 +90,7 @@ class AssembledSystem:
     user_schedules: UserSchedulePort | None = None
     memory_markdown: MemoryMarkdownPort | None = None
     im_gateway: IMGatewayPort | None = None
+    shadow_store: SQLiteShadowStore | None = None
 
 
 def assemble_system(
@@ -181,9 +183,13 @@ def assemble_system(
     # Desktop workspaces can share one database and have the same basename.
     learning_scope = hashlib.sha256(os.fsencode(workspace)).hexdigest()
     proactive_store = store.open_proactive(project_key=learning_scope)
+    shadow_db_path = ":memory:" if str(resolved_db) == ":memory:" else Path(resolved_db).with_name("shadow.db")
+    shadow_store = SQLiteShadowStore(shadow_db_path)
     brain = SupervisorBrain(
         bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records,
         memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store, learning_scope=learning_scope,
+        fast_review_skip=os.getenv("HUMAN_AGENT_FAST_REVIEW", "").strip().lower() in {"1", "true", "yes", "on"},
+        shadow_store=shadow_store,
     )
     app_root = Path(__file__).resolve().parents[2]
     contains_app = workspace.is_relative_to(app_root) or app_root.is_relative_to(workspace)
@@ -488,6 +494,7 @@ def assemble_system(
         user_schedules=user_schedules,
         memory_markdown=memory_markdown,
         im_gateway=im_gateway,
+        shadow_store=shadow_store,
     )
 
 
@@ -631,4 +638,6 @@ async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | 
                 sys_bundle.store.checkpoint_wal()
         finally:
             sys_bundle.telemetry.close()
+            if sys_bundle.shadow_store is not None:
+                sys_bundle.shadow_store.close()
             sys_bundle.store.close()

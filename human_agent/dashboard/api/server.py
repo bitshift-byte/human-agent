@@ -694,6 +694,30 @@ class DashboardServer:
                 await self._send_json(writer, 200, self.build_full_state())
                 return
 
+            if method == "GET" and path == "/api/shadow":
+                await self._send_json(writer, 200, self._brain.get_shadow_snapshot())
+                return
+
+            if method == "POST" and path == "/api/shadow/purge":
+                session_id = data.get("session_id") if isinstance(data, dict) else None
+                root_task_id = data.get("root_task_id") if isinstance(data, dict) else None
+                if session_id is not None and not isinstance(session_id, str):
+                    await self._send_json(writer, 400, {"error": "session_id 须为字符串。"})
+                    return
+                if root_task_id is not None and not isinstance(root_task_id, str):
+                    await self._send_json(writer, 400, {"error": "root_task_id 须为字符串。"})
+                    return
+                removed = self._brain.purge_shadow_observations(
+                    session_id=session_id or None,
+                    root_task_id=root_task_id or None,
+                )
+                await self._send_json(
+                    writer,
+                    200,
+                    {"ok": True, "removed": removed, "remaining": self._brain.get_shadow_snapshot()["count"]},
+                )
+                return
+
             if path == "/api/organs" or path.startswith("/api/organs/"):
                 await self._organ_request(writer, method, path, data)
                 return
@@ -1372,6 +1396,8 @@ class DashboardServer:
                     await self._send_json(writer, 400, {"error": "请提供 content 字符串。"})
                     return
                 res = bridge.write_and_sync(kind_raw, content)  # type: ignore[arg-type]
+                if kind_raw == "memory":
+                    self._brain.propagate_invalidation(reason="memory_markdown_updated")
                 doc = bridge.read_document(kind_raw)  # type: ignore[arg-type]
                 await self._send_json(writer, 200, {"result": res.to_dict(), "document": doc.to_dict()})
                 return

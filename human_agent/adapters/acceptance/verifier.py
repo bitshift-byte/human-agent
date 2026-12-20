@@ -8,7 +8,7 @@ from pathlib import Path
 
 from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceBoundaryError, WorkspaceFiles
 from human_agent.contracts import OrganResult, VerifiedFile
-from human_agent.core.acceptance import compile_requirements, evaluate, suggest_repair
+from human_agent.core.acceptance import VerifierPackRegistry, compile_requirements, evaluate, suggest_repair
 
 from .spreadsheets import read_sheet
 from .diagrams import render_diagrams
@@ -25,11 +25,13 @@ def _text(data: bytes | None) -> str | None:
 
 
 class AcceptanceVerifier:
-    def __init__(self, workspace: Path, protected_paths: Collection[Path] = (), *, enhanced: bool = False, artifacts_dir: Path | None = None):
+    def __init__(self, workspace: Path, protected_paths: Collection[Path] = (), *, enhanced: bool = False,
+                 artifacts_dir: Path | None = None, packs: VerifierPackRegistry | None = None):
         self.artifacts = WorkspaceFiles(artifacts_dir, (), write_roots=[]) if artifacts_dir else None
         self._rendered = {}
         self._render_lock = Lock()
         self.enhanced = enhanced
+        self.packs = packs
         self.files = WorkspaceFiles(workspace, protected_paths, write_roots=[])
 
     def _read(self, path: str) -> bytes | None:
@@ -115,24 +117,24 @@ class AcceptanceVerifier:
 
     def verify(self, spec: dict, file: VerifiedFile | None, result: OrganResult | None = None) -> list[dict]:
         if not spec["artifact"] or not file or not file.digest:
-            return evaluate(spec, result=result)
+            return evaluate(spec, result=result, packs=self.packs)
         if file.path != spec["artifact"]:
-            return evaluate(spec, path=(False, "写入回执的路径与指定产物不一致。"))
+            return evaluate(spec, path=(False, "写入回执的路径与指定产物不一致。"), packs=self.packs)
         path = (True, "指定产物与写入回执一致。")
         if len(file.digest) != 64 and set(spec["required"]) <= {"path", "contains", "review"}:
             # Legacy receipt providers expose an opaque id and only the verified prefix.
-            return evaluate(spec, path=path, text="\n".join(file.lines))
+            return evaluate(spec, path=path, text="\n".join(file.lines), packs=self.packs)
         data = self._read(file.path)
         if data is None or sha256(data).hexdigest() != file.digest:
-            return evaluate(spec, path=(None, "无法回读同一版本的产物，请核对文件。"))
+            return evaluate(spec, path=(None, "无法回读同一版本的产物，请核对文件。"), packs=self.packs)
         return self._verify_bytes(spec, data, path, self._sources(spec), result)
 
     def _verify_bytes(self, spec, data, path, sources, result=None):
         if len(data) > 1_048_576:
-            return evaluate(spec, path=(None, "文件超过可验收大小。"))
+            return evaluate(spec, path=(None, "文件超过可验收大小。"), packs=self.packs)
         sheet = read_sheet(data, spec) if spec["kind"] == "spreadsheet" else None
         text = None if spec["artifact"].lower().endswith(".xlsx") else _text(data)
-        return evaluate(spec, path=path, text=text, sheet=sheet, sources=sources, result=result)
+        return evaluate(spec, path=path, text=text, sheet=sheet, sources=sources, result=result, packs=self.packs)
 
     def verify_text(self, spec: dict, text: str) -> list[dict]:
         return self._verify_bytes(spec, text.encode(), (True, "临时副本使用指定产物路径。"), self._sources(spec))

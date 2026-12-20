@@ -13,7 +13,7 @@ from typing import Any
 from human_agent.contracts import (
     ActionType, AppraisalDecision, AppraisalLevel, AttentionThreshold, BudgetUsage, FeedbackVerdict,
     ObservationAdmission, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode, ProspectiveIntention,
-    SalienceVerdict, utc_now_iso,
+    SalienceVerdict, SalienceWeights, utc_now_iso,
 )
 from human_agent.core.proactive import (
     ProactiveBudgetTracker, ProspectiveTracker, ReflectionEngine, SalienceGate, ThresholdCalibrator,
@@ -119,6 +119,8 @@ class SQLiteProactiveStore:
             reserve = verdict.passed and state.mode == ProactiveMode.ACTIVE
             stage = "appraising" if reserve else "observed" if verdict.passed else "filtered_system1"
             gate = {"matched_intentions": verdict.matched_intentions, "lit_neuron_ids": verdict.lit_neuron_ids}
+            if verdict.features:
+                gate["features"] = verdict.features
             if observation.source_kind == ObservationSourceKind.REFLECTION:
                 if not reserve:
                     previous = self._conn.execute(
@@ -354,12 +356,25 @@ class SQLiteProactiveStore:
         with self._lock:
             return self._threshold(self._attention_row(source_kind, source_id))
 
+    def salience_weights(self, source_kind: ObservationSourceKind, source_id: str) -> SalienceWeights:
+        """Read adaptive salience weights stored in attention_thresholds with zero schema change."""
+        key = f"{source_kind}:{source_id}"
+        with self._lock:
+            row = self._attention_row("salience_weights", key)
+        if row is None or not row["mode"]:
+            return SalienceWeights()
+        try:
+            raw = json.loads(row["mode"])
+            return SalienceWeights.normalized(raw["prior"], raw["intention"], raw["energy"])
+        except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+            return SalienceWeights()
+
     def apply_feedback(self, observation_id: str, verdict: FeedbackVerdict, now: float) -> AttentionThreshold:
         verdict = FeedbackVerdict(verdict)
         with self._lock, self._conn:
             self._conn.execute("BEGIN IMMEDIATE")
             row = self._conn.execute(
-                """SELECT source_kind, source_id, feedback FROM observation_journal
+                """SELECT source_kind, source_id, feedback, gate_json FROM observation_journal
                    WHERE observation_id = ? AND notice_delivered = 1""",
                 (observation_id,),
             ).fetchone()
@@ -371,7 +386,8 @@ class SQLiteProactiveStore:
                 if row["feedback"] != verdict:
                     raise ValueError("这条提醒已经收到反馈。")
                 return current
-            updated = ThresholdCalibrator().apply(current, verdict)
+            calibrator = ThresholdCalibrator()
+            updated = calibrator.apply(current, verdict)
             self._conn.execute(
                 """UPDATE attention_thresholds SET threshold = ?, cooldown_sec = ?, muted = ?,
                        helpful_count = ?, dismissed_count = ?, updated_at = ?,
@@ -380,6 +396,45 @@ class SQLiteProactiveStore:
                    WHERE source_kind = ? AND source_id = ?""",
                 (updated.threshold, updated.cooldown_sec, int(updated.muted), updated.helpful_count,
                  updated.dismissed_count, utc_now_iso(), verdict == FeedbackVerdict.DISMISSED, now, *key),
+            )
+            features = {"prior": 0.33, "intention": 0.33, "energy": 0.33}
+            if row["gate_json"]:
+                try:
+                    parsed_gate = json.loads(row["gate_json"])
+                    if isinstance(parsed_gate, dict) and isinstance(parsed_gate.get("features"), dict):
+                        f = parsed_gate["features"]
+                        features = {
+                            "prior": float(f.get("prior", 0.33)),
+                            "intention": float(f.get("intention", 0.33)),
+                            "energy": float(f.get("energy", 0.33)),
+                        }
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    pass
+            w_key = f"{key[0]}:{key[1]}"
+            w_row = self._attention_row("salience_weights", w_key)
+            current_w = SalienceWeights()
+            if w_row is not None and w_row["mode"]:
+                try:
+                    raw_w = json.loads(w_row["mode"])
+                    current_w = SalienceWeights.normalized(raw_w["prior"], raw_w["intention"], raw_w["energy"])
+                except (TypeError, ValueError, KeyError, json.JSONDecodeError):
+                    current_w = SalienceWeights()
+            new_w = calibrator.calibrate_weights(
+                current_w,
+                verdict,
+                prior=features["prior"],
+                intention=features["intention"],
+                energy=features["energy"],
+            )
+            self._conn.execute(
+                """INSERT INTO attention_thresholds(source_kind, source_id, mode, updated_at)
+                   VALUES ('salience_weights', ?, ?, ?)
+                   ON CONFLICT(source_kind, source_id) DO UPDATE SET mode = excluded.mode, updated_at = excluded.updated_at""",
+                (
+                    w_key,
+                    json.dumps({"prior": new_w.prior, "intention": new_w.intention, "energy": new_w.energy}),
+                    utc_now_iso(),
+                ),
             )
             self._conn.execute(
                 "UPDATE observation_journal SET feedback = ? WHERE observation_id = ?", (verdict, observation_id),
@@ -403,7 +458,7 @@ class SQLiteProactiveStore:
         with self._lock:
             rows = self._conn.execute(
                 """SELECT source_kind, source_id, threshold, cooldown_sec, muted, helpful_count, dismissed_count
-                   FROM attention_thresholds WHERE source_kind != 'settings'
+                   FROM attention_thresholds WHERE source_kind NOT IN ('settings', 'salience_weights')
                    AND (source_kind != 'reflection' OR (source_id LIKE ? AND source_id LIKE ?))
                    AND (muted = 1 OR threshold != 0.55 OR cooldown_sec != 1800)
                    ORDER BY muted DESC, updated_at DESC LIMIT 200""",

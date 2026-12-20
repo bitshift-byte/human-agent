@@ -25,7 +25,7 @@ from human_agent.contracts import (
 
 from .observation_codec import observation_messages, offline_appraisal, parse_observation_response
 from .prompt_codec import (
-    build_messages, build_review_messages, build_router_messages, build_tools, parse_response,
+    build_messages_with_budget, build_review_messages, build_router_messages, build_tools, parse_response,
     parse_review_response, parse_route_response,
 )
 
@@ -165,6 +165,8 @@ class OpenAICompatClient:
         base_url: str | None = None,
         model: str | None = None,
         router_model: str | None = None,
+        review_model: str | None = None,
+        fast_model: str | None = None,
         timeout_sec: float = 30.0,
         on_trace: TraceCallback | None = None,
         on_delta: DeltaCallback | None = None,
@@ -174,8 +176,14 @@ class OpenAICompatClient:
             base_url if base_url is not None else os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1")
         ).rstrip("/")
         self._model = (model if model is not None else os.getenv("OPENAI_MODEL", "gpt-4o-mini")).strip()
+        self._fast_model = (
+            fast_model if fast_model is not None else os.getenv("OPENAI_FAST_MODEL", "")
+        ).strip() or self._model
         self._router_model = (
             router_model if router_model is not None else os.getenv("OPENAI_ROUTER_MODEL", "")
+        ).strip() or self._fast_model
+        self._review_model = (
+            review_model if review_model is not None else os.getenv("OPENAI_REVIEW_MODEL", "")
         ).strip() or self._model
         self._timeout = timeout_sec
         self._on_trace = on_trace
@@ -204,6 +212,17 @@ class OpenAICompatClient:
         return f"openai-sdk ({self._model} @ {self._base_url})"
 
     @property
+    def model_tiers(self) -> dict[str, str]:
+        if not self._api_key:
+            return {k: "local-heuristic" for k in ("main", "fast", "router", "review")}
+        return {
+            "main": self._model,
+            "fast": self._fast_model,
+            "router": self._router_model,
+            "review": self._review_model,
+        }
+
+    @property
     def review_enabled(self) -> bool:
         return self._client is not None
 
@@ -221,7 +240,9 @@ class OpenAICompatClient:
             self._base_url = base_url.strip().rstrip("/")
         if model is not None and model.strip():
             self._model = model.strip()
-            self._router_model = os.getenv("OPENAI_ROUTER_MODEL", "").strip() or self._model
+            self._fast_model = os.getenv("OPENAI_FAST_MODEL", "").strip() or self._model
+            self._router_model = os.getenv("OPENAI_ROUTER_MODEL", "").strip() or self._fast_model
+            self._review_model = os.getenv("OPENAI_REVIEW_MODEL", "").strip() or self._model
         self._client = (
             AsyncOpenAI(
                 api_key=self._api_key,
@@ -233,10 +254,11 @@ class OpenAICompatClient:
             else None
         )
 
-    async def _tracked(self, role, messages, timeout, **kwargs):
-        return await model_call(role, self._model, lambda: self._client.with_options(
+    async def _tracked(self, role, messages, timeout, *, model: str | None = None, **kwargs):
+        target = (model or self._model).strip() or self._model
+        return await model_call(role, target, lambda: self._client.with_options(
             max_retries=0, timeout=timeout).chat.completions.create(
-                model=self._model, messages=messages, temperature=0.1, **kwargs), _extract_usage)
+                model=target, messages=messages, temperature=0.1, **kwargs), _extract_usage)
 
     @property
     def consultation_model(self):
@@ -279,10 +301,29 @@ class OpenAICompatClient:
     ) -> BrainReviewDecision:
         if self._client is None:
             raise RuntimeError("Specialist review requires the configured brain model")
-        response = await self._tracked("review", build_review_messages(packet, allowed_actions, available_organs),
-                                       max(self._timeout, 110.0))
-        decision = parse_review_response(_first_choice(response).message.content or "")
-        decision.review_tokens = (_extract_usage(response) or {}).get("total_tokens")
+        messages = build_review_messages(packet, allowed_actions, available_organs)
+        timeout = max(self._timeout, 110.0)
+        response = await self._tracked("review", messages, timeout, model=self._review_model)
+        raw = _first_choice(response).message.content or ""
+        total_tokens = (_extract_usage(response) or {}).get("total_tokens")
+        try:
+            decision = parse_review_response(raw)
+        except (ValidationError, ValueError, json.JSONDecodeError) as exc:
+            detail = str(exc).splitlines()[0][:240]
+            repair_messages = [
+                *messages,
+                {"role": "assistant", "content": raw[:4000]},
+                {
+                    "role": "user",
+                    "content": f"上一次 JSON 校验失败：{detail}。请严格只输出符合要求的单个 JSON 对象。",
+                },
+            ]
+            repaired = await self._tracked("review", repair_messages, timeout, model=self._review_model)
+            repaired_tokens = (_extract_usage(repaired) or {}).get("total_tokens")
+            if repaired_tokens is not None:
+                total_tokens = (total_tokens or 0) + repaired_tokens
+            decision = parse_review_response(_first_choice(repaired).message.content or "")
+        decision.review_tokens = total_tokens
         return decision
 
     async def appraise_observation(
@@ -297,7 +338,7 @@ class OpenAICompatClient:
         )
         try:
             response = await self._client.with_options(max_retries=0).chat.completions.create(
-                model=self._model, messages=messages, temperature=0.1, max_tokens=1800,
+                model=self._fast_model, messages=messages, temperature=0.1, max_tokens=1800,
             )
             return parse_observation_response(_first_choice(response).message.content or "")
         except (APIError, ValueError, RuntimeError) as exc:
@@ -425,7 +466,14 @@ class OpenAICompatClient:
             )
             return decision
 
-        messages = build_messages(desktop)
+        messages, budget_res = build_messages_with_budget(desktop)
+        context_budget = {
+            "used_tokens": budget_res.used_tokens,
+            "max_tokens": budget_res.max_tokens,
+            "included": budget_res.included_names,
+            "dropped": budget_res.dropped_names,
+            "truncated": budget_res.truncated_names,
+        }
         tools = build_tools(desktop)
         prefix_text = messages[0]["content"] if messages else ""
         prefix_hash = hashlib.sha256(prefix_text.encode("utf-8")).hexdigest()[:12]
@@ -499,6 +547,7 @@ class OpenAICompatClient:
             prefix_chars=prefix_chars,
             usage=usage_stats,
             scope=scope,
+            context_budget=context_budget,
         )
         return decision
 
@@ -517,6 +566,7 @@ class OpenAICompatClient:
         prefix_chars: int = 0,
         usage: dict[str, Any] | None = None,
         scope: dict[str, str] | None = None,
+        context_budget: dict[str, Any] | None = None,
     ) -> None:
         if self._on_trace is None:
             return
@@ -536,6 +586,7 @@ class OpenAICompatClient:
                 "repair_reason": repair_reason,
                 **({"prefix_hash": prefix_hash, "prefix_chars": prefix_chars} if prefix_hash else {}),
                 **({"usage": usage} if usage is not None else {}),
+                **({"context_budget": context_budget} if context_budget is not None else {}),
                 **(scope or {}),
             }
         )

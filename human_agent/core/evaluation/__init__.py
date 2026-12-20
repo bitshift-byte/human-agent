@@ -10,8 +10,10 @@ from .phase78 import evaluate78
 from .phase78_records import Audit78, Prior78, Study78, gates78, registration78, variant78
 from .protocol67 import ReplayMaterial, ReplayPlan, replay_slots, review_pilot, sign67, verify67
 from .paired import GROUPS, fingerprint, import_pair
+from .ablation import AblationArmResult, AblationComparison, AblationTaskCase, run_intuition_ablation
 
 __all__ = [
+    "AblationArmResult", "AblationComparison", "AblationTaskCase", "run_intuition_ablation",
     "Enrollment", "Receipt", "Registration", "register_review", "blind_packet", "disputes", "score_reviews", "sign_review",
     "Audit67", "Study67", "evaluate67", "registration67",
     "Audit78", "Prior78", "Study78", "gates78", "evaluate78", "registration78", "variant78",

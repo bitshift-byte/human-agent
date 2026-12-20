@@ -112,7 +112,7 @@ def bind_file_readback(
                 content = stream.read(1_048_577)
             if len(content) > 1_048_576 or hashlib.sha256(content).digest() != digest:
                 return None
-            lines = content.decode("utf-8-sig").split("\n", 2)[:2]
+            lines = content.decode("utf-8-sig").split("\n", 2000)[:2000]
             return VerifiedFile(display, digest.hex(), tuple(line.removesuffix("\r") for line in lines))
         except (OSError, UnicodeError, WorkspaceBoundaryError):
             return None

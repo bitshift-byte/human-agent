@@ -74,6 +74,7 @@ class TaskContextPack:
     applied_habits: list[HabitContextItem] = field(default_factory=list)
     recent_artifacts: list[str] = field(default_factory=list)
     recent_context: str = ""
+    intuition_prompt: str = ""
 
     @classmethod
     def from_dict(cls, raw: dict[str, object] | None) -> TaskContextPack | None:
@@ -96,6 +97,7 @@ class TaskContextPack:
             applied_habits=habits,
             recent_artifacts=artifacts,
             recent_context=str(raw.get("recent_context", "")),
+            intuition_prompt=str(raw.get("intuition_prompt", "")),
         )
         return None if pack.is_empty() else pack
 
@@ -106,6 +108,7 @@ class TaskContextPack:
             or self.applied_habits
             or self.recent_artifacts
             or self.recent_context.strip()
+            or self.intuition_prompt.strip()
         )
 
     def render(self, instruction: str = "") -> str:
@@ -123,6 +126,9 @@ class TaskContextPack:
                 doc = f"（参考文件：{h.doc_path}）" if h.doc_path else ""
                 habit_lines.append(f"- {h.title}：{h.summary}{doc}")
             parts.append("适用偏好与规范：\n" + "\n".join(habit_lines))
+        intuition = self.intuition_prompt.strip()
+        if intuition:
+            parts.append(intuition[:600])
         if self.recent_artifacts:
             parts.append("本话题近期关联文件：" + "、".join(self.recent_artifacts[:5]))
         ctx = self.recent_context.strip()

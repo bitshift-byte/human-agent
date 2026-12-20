@@ -1,6 +1,6 @@
 """Journal boundaries. One generation covers one lifetime of a conversation."""
 
-from typing import ContextManager, Protocol
+from typing import Any, ContextManager, Protocol
 
 
 class CognitionJournal(Protocol):
@@ -22,3 +22,13 @@ class CognitionJournal(Protocol):
 
 class ObservationReader(Protocol):
     def snapshot(self, path: str, first: int, last: int) -> tuple[str, list[str]]: ...
+
+
+class ShadowObservationStore(Protocol):
+    """Lightweight durable store for sanitized metadata-only shadow observations."""
+
+    def save(self, record: dict[str, Any]) -> None: ...
+    def list_recent(self, *, limit: int = 500) -> list[dict[str, Any]]: ...
+    def purge(self, *, session_id: str | None = None, root_task_id: str | None = None) -> int: ...
+    def count(self) -> int: ...
+    def close(self) -> None: ...

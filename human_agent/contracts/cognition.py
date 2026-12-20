@@ -93,3 +93,82 @@ class ReviewAction(StrictModel):
     produces: Literal["rows", "versions", "pair", "normalized", "finding"]
     effect: Literal["read_only"] = "read_only"
     max_rows: Literal[100] = 100
+
+
+from dataclasses import dataclass
+from enum import StrEnum
+
+
+class TrustTier(StrEnum):
+    """Progressive trust tiers separating silent observation from irreversible actions."""
+
+    TIER_0_OBSERVE = "tier_0_observe"
+    TIER_1_ADVISORY = "tier_1_advisory"
+    TIER_2_REVERSIBLE_WRITE = "tier_2_reversible_write"
+    TIER_3_IRREVERSIBLE = "tier_3_irreversible"
+
+
+@dataclass(frozen=True, slots=True)
+class TrustDecision:
+    tier: TrustTier
+    action: str
+    allowed: bool
+    require_approval: bool
+    shadow_only: bool
+    reason: str
+
+
+@dataclass(frozen=True, slots=True)
+class ProceduralKnowledgeItem:
+    """Unified read-only projection over habits, skills, methods, and lessons."""
+
+    item_id: str
+    source_kind: Literal["habit", "skill", "method", "lesson"]
+    scope: str
+    trigger_tags: tuple[str, ...]
+    guidance: str
+    confidence: float
+    verified_count: int
+    status: str
+    version: str = "1"
+    conflicts_with: tuple[str, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class UnifiedFactSummary:
+    """Unified read-only view across memory bi-temporal edges and cognition facts."""
+
+    fact_key: str
+    subject: str
+    relation: str
+    value: str
+    unit: str
+    source_layer: Literal["memory_bitemporal", "cognition_fact"]
+    state: str
+    valid_from: str = ""
+    known_at: str = ""
+    invalidated_at: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class IntuitionPack:
+    """Bounded System-2 -> System-1 pre-dispatch intuition bundle."""
+
+    check_before_submit: tuple[str, ...] = ()
+    pitfall_guards: tuple[str, ...] = ()
+    preferred_methods: tuple[str, ...] = ()
+    applied_item_ids: tuple[str, ...] = ()
+    char_count: int = 0
+
+    def render_prompt_block(self) -> str:
+        lines: list[str] = []
+        if self.pitfall_guards:
+            lines.append("【提交前避坑提醒】")
+            lines.extend(f"- {item}" for item in self.pitfall_guards)
+        if self.preferred_methods:
+            lines.append("【优先复用已验证方法】")
+            lines.extend(f"- {item}" for item in self.preferred_methods)
+        if self.check_before_submit:
+            lines.append("【提交前自查清单】")
+            lines.extend(f"- {item}" for item in self.check_before_submit)
+        return "\n".join(lines)

@@ -24,3 +24,20 @@ class AcceptancePort(Protocol):
 
     def repair(self, spec: dict, file: VerifiedFile, checks: list[dict], *,
                staged_text: str | None = None) -> str | None: ...
+
+
+class DomainVerifierPack(Protocol):
+    """Pluggable domain-specific verifier kept outside core checks."""
+
+    pack_id: str
+
+    def supports(self, spec: dict) -> bool: ...
+
+    def evaluate(
+        self,
+        spec: dict,
+        *,
+        text: str | None = None,
+        sources: dict[str, str] | None = None,
+        result: OrganResult | None = None,
+    ) -> dict[str, tuple[bool | None, str]]: ...

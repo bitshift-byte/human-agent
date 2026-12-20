@@ -354,6 +354,30 @@ class CerebellumOrchestrator:
                     if row["status"]=="failed":
                         targets.append(file.path.replace("app-artifacts/", "data/artifacts/", 1))
         rows.extend(order_checks(tables))
+        if run.revisions:
+            from human_agent.contracts import VerifiedFile
+            for old_path, new_path in run.revisions.items():
+                if not (old_path.endswith(".md") and new_path.endswith(".md")):
+                    continue
+                old_digest = self._verifier.digest(old_path)
+                new_digest = self._verifier.digest(new_path)
+                old_ev = (
+                    self._verifier.evidence_text({"artifact": old_path, "sources": []}, VerifiedFile(old_path, old_digest, ()))
+                    if old_digest else None
+                )
+                new_ev = (
+                    self._verifier.evidence_text({"artifact": new_path, "sources": []}, VerifiedFile(new_path, new_digest, ()))
+                    if new_digest else None
+                )
+                if not old_ev or not new_ev:
+                    continue
+                before_map = {c["key"]: c["status"] for c in diagram_checks(old_ev[0])}
+                after_map = {c["key"]: c["status"] for c in diagram_checks(new_ev[0])}
+                regressed = [k for k, st in before_map.items() if st == "passed" and after_map.get(k) != "passed"]
+                if regressed:
+                    rows.append(
+                        check("non_regression", "failed", f"修订版导致原有通过项退化：{', '.join(regressed)}")
+                    )
         outcome.bundle_checks = rows
         invalid = [x for x in rows if x["status"]!="passed"]
         if invalid:

@@ -1,6 +1,6 @@
 """Public abstract port sockets."""
 
-from .acceptance import AcceptancePort
+from .acceptance import AcceptancePort, DomainVerifierPack
 from .publication import PublicationPort
 from .assistant import IMGatewayPort, MemoryMarkdownPort, UserSchedulePort
 from .command_sandbox import CommandSandboxPort, CommandWorkspace
@@ -30,7 +30,7 @@ from .subagent_runtime import CliTicketRuntime, SubAgentRuntime, TicketRuntime
 from .worktree import WorktreeError, WorktreeManagerPort
 
 __all__ = [
-    "AcceptancePort", "PublicationPort",
+    "AcceptancePort", "DomainVerifierPack", "PublicationPort",
     "CommandSandboxPort",
     "CommandWorkspace",
     "CredentialStore",
@@ -75,7 +75,7 @@ __all__ = [
     "WorktreeError",
     "WorktreeManagerPort",
 ]
-from .cognition import CognitionJournal, ObservationReader
+from .cognition import CognitionJournal, ObservationReader, ShadowObservationStore
 from .trials import TrialRunner
 
-__all__ += ["TrialRunner"]
+__all__ += ["TrialRunner", "ShadowObservationStore"]

@@ -8,3 +8,16 @@ __all__ = ["bind_skill", "valid_skill", "settle_skill", "Decisions", "DecisionEr
 
 from .delivery import GlobalDelivery, as_document
 __all__ += ["GlobalDelivery", "as_document"]
+
+from .intuition import PreDispatchIntuitionCompiler
+from .knowledge_index import UnifiedKnowledgeIndex
+from .shadow import ShadowDeliveryObserver, ShadowDeliveryRecord
+from .trust_tiers import TrustPolicyEngine
+
+__all__ += [
+    "PreDispatchIntuitionCompiler",
+    "ShadowDeliveryObserver",
+    "ShadowDeliveryRecord",
+    "TrustPolicyEngine",
+    "UnifiedKnowledgeIndex",
+]

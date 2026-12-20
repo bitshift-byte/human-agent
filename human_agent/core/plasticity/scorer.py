@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import uuid
+from collections.abc import Iterable
 from dataclasses import asdict, replace
 from typing import Literal
 
@@ -26,50 +27,29 @@ from human_agent.contracts import (
 )
 from human_agent.ports import GraphStore
 
-
-_LINE_RULE = re.compile(
-    r"(首行|第一行|第二行|标题)\s*(?:(?:必须|务必)?固定|必须|务必)?(?:写成|写为|写|是|为|用|[：:])\s*"
-    r"(?:「([^「」\n]+)」|“([^“”\n]+)”|《([^《》\n]+)》|"
-    r"([^，。；、！？,;!?\n「」“”《》]{1,120}))。?"
+from .verifiers import (
+    HabitRuleVerifier,
+    default_habit_verifiers,
+    is_rule_overridden,
+    parse_line_literal_rule,
 )
-_RULE_SCOPE = re.compile(
-    r"^(?:(?:这个)?(?:长期)?偏好[：:]\s*)?(?:以后|今后|每次)?"
-    r"(?:[\w -]{0,28}(?:备忘录|简报|周报|报告|纪要|简讯|日报|文件))的?[，,]?\s*(?=首行|第一行|第二行|标题)"
-)
-_PLAIN_SUFFIX = re.compile(r"(?<=[」”》])[,，]\s*(?:不要加|不加|不用)\s*Markdown\s*(?:符号|标记|格式)。?$", re.I)
-_ONE_OFF = re.compile(r"(?:这次|此次|本次|临时|仅这份)([^，。！？；,\n]{0,48})")
 
 
-def _overridden(request: str, position: int) -> bool:
-    for clause in _ONE_OFF.findall(request):
-        if not re.search(r"改|换|不用|不要|例外|忽略|不按|取消|改为|写|用|设为", clause):
-            continue
-        header = bool(re.search(r"第一行|首行|标题", clause))
-        date = bool(re.search(r"第二行|日期", clause))
-        if not (header or date) or (date if position else header):
-            return True
-    return False
+_DEFAULT_VERIFIERS: tuple[HabitRuleVerifier, ...] = default_habit_verifiers()
 
 
-def _assess_item(ticket: OrganTicket, item: HabitContextItem, file: VerifiedFile | None) -> HabitFeedback:
-    summary = item.summary.strip()
-    scoped = _RULE_SCOPE.sub("", summary)
-    if scoped.startswith(("首行", "第一行", "第二行")):
-        # An exact literal line also verifies that no Markdown prefix was added.
-        scoped = _PLAIN_SUFFIX.sub("", scoped)
-    match = _LINE_RULE.fullmatch(scoped)
-    position = 1 if match and match[1] == "第二行" else 0
+def _assess_item(
+    ticket: OrganTicket,
+    item: HabitContextItem,
+    file: VerifiedFile | None,
+    verifiers: Iterable[HabitRuleVerifier] = _DEFAULT_VERIFIERS,
+) -> HabitFeedback:
     verdict, kind = "unknown", "unverified"
-    if match and (ticket.expected_result != "file" or _overridden(ticket.user_request, position)):
-        verdict, kind = "not_applicable", "scope"
-    elif match and file:
-        expected = next(part for part in match.groups()[1:] if part is not None).strip()
-        actual = file.lines[position] if position < len(file.lines) else None
-        if match[1] == "标题" and actual is not None:
-            actual = re.sub(r"^#\s+", "", actual)
-        if expected and (not match[5] or not re.search(r"并且|同时|以及|然后|还要|不得|必须", expected)):
-            verdict = "met" if actual == expected else "violated"
-            kind = "heading:v1" if match[1] == "标题" else f"line-{position + 1}:v1"
+    for verifier in verifiers:
+        outcome = verifier(ticket, item, file)
+        if outcome is not None:
+            verdict, kind = outcome
+            break
     return HabitFeedback(
         ticket.root_task_id or ticket.task_id, ticket.task_id, item.habit_id, verdict, kind,
         file.digest if file else "", utc_now_iso(),
@@ -83,6 +63,15 @@ class SynapticPlasticity:
     PENALTY_DELTA = 0.25
     PROMOTE_STREAK = 2
     PRUNE_THRESHOLD = 0.16
+
+    def __init__(self, verifiers: Iterable[HabitRuleVerifier] | None = None) -> None:
+        self._verifiers: list[HabitRuleVerifier] = list(
+            verifiers if verifiers is not None else default_habit_verifiers()
+        )
+
+    def register_verifier(self, verifier: HabitRuleVerifier) -> None:
+        """Append a custom deterministic verifier to this plasticity instance."""
+        self._verifiers.append(verifier)
 
     def _reward(self, syn: Synapse, now: str) -> None:
         syn.weight = round(min(1.0, syn.weight + self.REWARD_DELTA), 4)
@@ -101,17 +90,18 @@ class SynapticPlasticity:
     def requested_header(ticket: OrganTicket) -> str:
         """Resolve only a requested, unambiguous literal from the current task's applied policy."""
         if (not ticket.context_pack or not re.search(r"(?:按|沿用|遵循).{0,22}(?:偏好|记住的)", ticket.user_request)
-                or _overridden(ticket.user_request, 0)):
+                or is_rule_overridden(ticket.user_request, position=0)):
             return ""
         headers = set()
         for item in ticket.context_pack.applied_habits:
             if not item.habit_id:
                 continue
-            rule = _PLAIN_SUFFIX.sub("", _RULE_SCOPE.sub("", item.summary.strip()))
-            match = _LINE_RULE.fullmatch(rule)
-            if not match or match[1] not in ("首行", "第一行"):
+            parsed = parse_line_literal_rule(item.summary)
+            if parsed is None:
                 continue
-            literal = next(v for v in match.groups()[1:] if v is not None).strip()
+            label, _, literal, _ = parsed
+            if label not in ("首行", "第一行"):
+                continue
             if _assess_item(ticket, item, VerifiedFile("", "", (literal,))).verdict == "met":
                 headers.add(literal)
         return headers.pop() if len(headers) == 1 else ""
@@ -158,7 +148,7 @@ class SynapticPlasticity:
         updated = []
         for item in ticket.context_pack.applied_habits:
             if item.habit_id:
-                evidence = _assess_item(ticket, item, file)
+                evidence = _assess_item(ticket, item, file, self._verifiers)
                 evidence = replace(evidence, project_key=project_key,
                                    verification="unknown" if evidence.verdict == "not_applicable" else verification)
                 updated.extend(store.settle_habit_feedback(evidence, item.summary, edge_ids, self._apply_evidence))

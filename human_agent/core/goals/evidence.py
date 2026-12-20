@@ -8,12 +8,12 @@ import logging
 import re
 import time
 
-from human_agent.contracts import LongTermGoal, OrganResult, OrganTicket, TaskContextPack
+from human_agent.contracts import LongTermGoal, OrganResult, OrganTicket, TaskContextPack, VerificationContract
 from .advisory import advisory
 from .methods import ReportMethods, CHECKLISTS, checklist_for
 from human_agent.core.acceptance import (
     authorized_sources, citation_gap, citation_pattern, citation_reviews, compile_requirements, relocate_citation,
-    repair_field, repair_preview,
+    repair_field, repair_preview, verify_non_regression_patch,
 )
 from human_agent.core.cognition import bind_skill, settle_skill, valid_skill
 from human_agent.core.dynamic_organs import assignment_type
@@ -410,6 +410,40 @@ class DeliveryReview:
             checks = self.verifier.verify_text(spec, candidate)
             if citation and any(c["key"] == "citation" and c["status"] == "failed" for c in checks):
                 report["skill"]["failed"] = True
+            prior_passed = {
+                c["key"] for c in (report.get("first_checks") or ())
+                if isinstance(c, dict) and c.get("status") == "passed" and c.get("key")
+            }
+            regressed_keys = [
+                c["key"] for c in checks
+                if c.get("key") in prior_passed and c.get("status") != "passed"
+            ]
+            if spec.get("contract"):
+                contract_raw = spec["contract"]
+                contract = (
+                    contract_raw
+                    if isinstance(contract_raw, VerificationContract)
+                    else VerificationContract.from_dict(contract_raw)
+                )
+                sources_map = self.verifier._sources(spec) if hasattr(self.verifier, "_sources") else None
+                ok_contract, _, contract_regressed = verify_non_regression_patch(
+                    contract, initial, candidate, sources=sources_map,
+                )
+                if not ok_contract:
+                    for key in contract_regressed:
+                        if key not in regressed_keys:
+                            regressed_keys.append(key)
+            if regressed_keys:
+                report["regression_blocked"] = regressed_keys
+                report["checks"] = [
+                    *checks,
+                    {
+                        "key": "non_regression",
+                        "status": "failed",
+                        "detail": f"修订稿导致原有通过项退化：{', '.join(regressed_keys)}",
+                    },
+                ]
+                return
             if verdict(checks) == "passed":
                 before, after = initial.splitlines(), candidate.splitlines()
                 changed = [i for i, pair in enumerate(zip(before, after), 1) if pair[0] != pair[1]]

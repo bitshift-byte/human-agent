@@ -1,6 +1,18 @@
 """Public contract exports — the single shared vocabulary across all packages."""
 
-from .acceptance import SheetEvidence
+from .acceptance import (
+    AssertionRule,
+    SheetEvidence,
+    TargetedReplacement,
+    VerificationContract,
+)
+from .cognition import (
+    IntuitionPack,
+    ProceduralKnowledgeItem,
+    TrustDecision,
+    TrustTier,
+    UnifiedFactSummary,
+)
 from .goal_models import GoalPlan, GoalStep, LongTermGoal, ProposedStep
 from .assistant_models import (
     SECRET_MASK,
@@ -51,7 +63,7 @@ from .event_models import EventKind, NeuralEvent, SignalLamp
 from .proactive_models import (
     AppraisalDecision, AppraisalLevel, AttentionFeedback, AttentionThreshold, BudgetUsage, FeedbackVerdict,
     ObservationAdmission, ReflectionEvidence, ReflectionKind, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode,
-    ProspectiveIntention, SalienceVerdict, observation_text, unit_score,
+    ProspectiveIntention, SalienceVerdict, SalienceWeights, observation_text, unit_score,
 )
 from .graph_models import (
     ActivatedNode,
@@ -99,7 +111,15 @@ from .task_display import (
 )
 
 __all__ = [
+    "AssertionRule",
+    "IntuitionPack",
+    "ProceduralKnowledgeItem",
     "SheetEvidence",
+    "TargetedReplacement",
+    "TrustDecision",
+    "TrustTier",
+    "UnifiedFactSummary",
+    "VerificationContract",
     "GoalPlan", "GoalStep", "LongTermGoal", "ProposedStep",
     "AppraisalDecision",
     "AppraisalLevel",
@@ -116,6 +136,7 @@ __all__ = [
     "ProactiveMode",
     "ProspectiveIntention",
     "SalienceVerdict",
+    "SalienceWeights",
     "observation_text",
     "unit_score",
     "CommandArtifact",
