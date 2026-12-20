@@ -451,6 +451,12 @@ export interface StatusSnapshot {
   deferred_yellow: string[];
   registered_organs: RegisteredOrgan[];
   environment?: EnvironmentSummary;
+  pre_dispatch_intuition_enabled?: boolean;
+  shadow_observer_enabled?: boolean;
+  shadow_observation_count?: number;
+  fast_review_skip?: boolean;
+  latest_memory_funnel?: Record<string, number>;
+  model_tiers?: Record<string, string>;
 }
 
 export interface NeuralEvent {

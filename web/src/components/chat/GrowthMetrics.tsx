@@ -1,6 +1,7 @@
 import { useEffect, useState } from "react";
 import { Button } from "@/components/ui/primitives";
 import { fetchJson } from "@/store/useNeuralStore";
+import type { StatusSnapshot } from "@/types/neural";
 
 const labels = {
   manual_rework: "人工返工次数",
@@ -17,6 +18,15 @@ const costLabels = {
   user_wait_ms: "等待用户", end_to_end_ms: "端到端用时",
   planning_tokens: "规划 Token", review_tokens: "复核 Token", specialist_tokens: "专员 Token",
 };
+const checkNames: Record<string, string> = {
+  citation: "引用", date: "日期", number: "数字", mom: "环比", yoy: "同比",
+  messages: "时序消息", diagram: "图表结构", orders: "逐单对账", structure: "结构",
+  scope: "变更范围", tests: "测试结果", json_keys: "JSON 键契约", csv_schema: "CSV 结构契约",
+  python_ast_symbols: "Python AST 符号", non_regression: "非退化门禁",
+};
+type ShadowGap = { check_key: string; failures: number; samples: number; rate: number };
+type ShadowRecord = { root_task_id: string; session_id: string; first_pass: boolean; duration_ms: number };
+type ShadowSnapshot = { enabled: boolean; count: number; gaps: ShadowGap[]; recent: ShadowRecord[] };
 const roles: Record<string, string> = {
   planning: "规划", decision: "总管", specialist: "专员", review: "复核", semantic: "语义复核", other: "其他",
 };
@@ -55,7 +65,11 @@ function valueOf(key: MetricKey | CostKey, value: number | null) {
 
 export function GrowthMetrics({ sessionId }: { sessionId: string }) {
   const [result, setResult] = useState<{ session: string; data?: Metrics; error?: boolean }>();
+  const [shadow, setShadow] = useState<ShadowSnapshot | null>(null);
+  const [shadowNotice, setShadowNotice] = useState("");
+  const [purging, setPurging] = useState(false);
   const [revision, refresh] = useState(0);
+  const [brainStatus, setBrainStatus] = useState<StatusSnapshot | null>(null);
   useEffect(() => {
     const controller = new AbortController();
     const { signal } = controller;
@@ -63,8 +77,32 @@ export function GrowthMetrics({ sessionId }: { sessionId: string }) {
     void fetchJson<Metrics>(url, { signal })
       .then((data) => { if (!signal.aborted) setResult({ session: sessionId, data }); })
       .catch(() => { if (!signal.aborted) setResult({ session: sessionId, error: true }); });
+    void fetchJson<ShadowSnapshot>("/api/shadow", { signal })
+      .then((snap) => { if (!signal.aborted) setShadow(snap); })
+      .catch(() => { if (!signal.aborted) setShadow(null); });
+    void fetchJson<{ status: StatusSnapshot }>("/api/state", { signal })
+      .then((snap) => { if (!signal.aborted) setBrainStatus(snap.status); })
+      .catch(() => { if (!signal.aborted) setBrainStatus(null); });
     return () => controller.abort();
   }, [sessionId, revision]);
+
+  async function purgeShadow(scope: "session" | "all") {
+    setPurging(true);
+    setShadowNotice("");
+    try {
+      const res = await fetchJson<{ ok: boolean; removed: number; remaining: number }>("/api/shadow/purge", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(scope === "session" ? { session_id: sessionId } : {}),
+      });
+      setShadowNotice(`已清空 ${res.removed} 条影子记录，剩余 ${res.remaining} 条。`);
+      refresh((n) => n + 1);
+    } catch {
+      setShadowNotice("清空影子记录失败，请稍后重试。");
+    } finally {
+      setPurging(false);
+    }
+  }
   const current = result?.session === sessionId ? result : undefined;
   const data = current?.data;
   const features = data?.features;
@@ -77,6 +115,59 @@ export function GrowthMetrics({ sessionId }: { sessionId: string }) {
       </div>
       {current?.error && <p role="alert">暂时无法读取记录，请刷新重试。</p>}
       {!current && <p role="status">正在读取本地记录…</p>}
+      <div className="space-y-1.5 rounded-lg bg-[var(--bg-hover)] p-3 tabular-nums" data-testid="shadow-flywheel-card">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <h4 className="font-medium text-[var(--fg-primary)]">
+            影子观察飞轮 · {shadow ? (shadow.enabled ? "已开启" : "已关闭") : "读取中"}
+          </h4>
+          <span className="text-[11px]">累计样本 {shadow?.count ?? 0} 条</span>
+        </div>
+        {shadow && shadow.recent.length > 0 && (
+          <p>
+            近期首轮通过 {shadow.recent.filter((r) => r.first_pass).length}/{shadow.recent.length} 条（仅脱敏元数据，不修改产物）。
+          </p>
+        )}
+        {shadow && shadow.gaps.length > 0 ? (
+          <ul className="space-y-0.5 text-[11px]">
+            {shadow.gaps.slice(0, 5).map((gap) => (
+              <li key={gap.check_key}>
+                高频薄弱项 · {checkNames[gap.check_key] ?? gap.check_key}：{gap.failures}/{gap.samples} 次（{(gap.rate * 100).toFixed(0)}%）
+              </li>
+            ))}
+          </ul>
+        ) : (
+          <p>样本不足或暂无高频薄弱项。</p>
+        )}
+        <div className="flex flex-wrap gap-2 pt-1">
+          <Button type="button" size="xs" variant="ghost" disabled={purging || !shadow?.count} onClick={() => void purgeShadow("session")}>
+            清空本会话记录
+          </Button>
+          <Button type="button" size="xs" variant="ghost" disabled={purging || !shadow?.count} onClick={() => void purgeShadow("all")}>
+            清空全部影子记录
+          </Button>
+        </div>
+        {shadowNotice && <p role="status">{shadowNotice}</p>}
+      </div>
+      {brainStatus && (
+        <div className="space-y-1 rounded-lg bg-[var(--bg-hover)] p-3 tabular-nums" data-testid="brain-runtime-card">
+          <h4 className="font-medium text-[var(--fg-primary)]">大脑运行态</h4>
+          <p>
+            事前直觉：{brainStatus.pre_dispatch_intuition_enabled === false ? "已关闭" : "已开启"}
+            {" · "}
+            快通道：{brainStatus.fast_review_skip ? "已开启" : "已关闭"}
+          </p>
+          {brainStatus.model_tiers && Object.keys(brainStatus.model_tiers).length > 0 && (
+            <p>
+              模型分级：{Object.entries(brainStatus.model_tiers).map(([k, v]) => `${k}=${v}`).join("，")}
+            </p>
+          )}
+          {brainStatus.latest_memory_funnel && Object.keys(brainStatus.latest_memory_funnel).length > 0 && (
+            <p>
+              记忆漏斗：{Object.entries(brainStatus.latest_memory_funnel).map(([k, v]) => `${k}=${v}`).join(" · ")}
+            </p>
+          )}
+        </div>
+      )}
       {data && features && (
         <>
           <p>当前会话最近 {data.turns} 轮，已评估 {data.assessed_tasks} 项任务，另有 {data.unassessed_tasks} 项缺少可用回执。</p>

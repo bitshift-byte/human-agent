@@ -35,7 +35,10 @@ interface Snapshot {
   report?: { generation:string; rules:Rule[]; suggestion:string; error:string };
   acceptance?: Audit;
   skill_match?: Match;
-  routing: { risk_profile?: Risk[]; reason?: string; organ_id?: string; candidates?: Candidate[] };
+  routing: {
+    risk_profile?: Risk[]; reason?: string; organ_id?: string; candidates?: Candidate[];
+    intuition_item_ids?: string[]; intuition_chars?: number;
+  };
   habits: Habit[];
 }
 
@@ -141,6 +144,15 @@ export function TaskLearning({ session, request, root, completed }: {
         {notice && <p role="status">{notice}</p>}
       </details>}
       <DecisionEvidence risks={route?.risk_profile} match={snapshot?.skill_match} />
+      {!!route?.intuition_item_ids?.length && (
+        <details>
+          <summary className="cursor-pointer font-medium text-[var(--fg-primary)] tabular-nums">
+            事前直觉 · 命中 {route.intuition_item_ids.length} 条经验
+            {route.intuition_chars != null && `（${route.intuition_chars} 字符）`}
+          </summary>
+          <p className="mt-1.5 break-all text-[11px]">{route.intuition_item_ids.join("、")}</p>
+        </details>
+      )}
       {route?.reason && (
         <details>
           <summary className="cursor-pointer font-medium text-[var(--fg-primary)]">派单依据 · {reasons[route.reason] ?? "按任务要求派单"}</summary>

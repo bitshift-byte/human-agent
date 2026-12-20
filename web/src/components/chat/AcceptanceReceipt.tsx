@@ -11,6 +11,7 @@ export type Audit = {
   patch?: { lines: number[]; before: string; after: string; fields?:{field:string;line:number;old:string;value:string;source:string}[] };
   outcome?: Status; checks?: Check[]; first_checks?: Check[];
   corrected?: boolean; repair_count?: number; published?: boolean;
+  regression_blocked?: string[];
 };
 export type Requirements = {
   repairable?: boolean; kind?: string; required?: string[]; sources?: { path: string }[];
@@ -27,6 +28,10 @@ const names: Record<string, string> = {
   citation: "引用", phrase: "指定短语", contains: "指定短语", version: "代码版本", tests: "测试结果",
   scope: "变更范围", review: "人工复核", publication: "交付", sheet: "工作表", rows: "数据行数",
   key: "主键", primary_key: "主键", formula: "公式", total: "汇总值", headers: "列名",
+  non_regression: "非退化门禁", json_keys: "JSON 键契约", csv_schema: "CSV 结构契约",
+  python_ast_symbols: "Python AST 符号", regex_match: "模式匹配", regex_forbid: "禁用模式",
+  numeric_tolerance: "数值容差", file_nonempty: "文件非空", line_count: "行数范围",
+  source_contains: "来源核对", command_exit_zero: "命令退出码",
 };
 const states = { passed: "通过", failed: "不通过", unknown: "待核对" };
 const choices: Record<string, string> = {
@@ -54,6 +59,11 @@ export function AcceptanceReceipt({ audit }: { audit?: Audit }) {
     </summary>
     {audit.rule && <p>已应用月报偏好 · 金额用{audit.rule.unit}</p>}
     {audit.method && <p>跨任务方法 · {audit.method.checklist || "环比"} · {audit.method.loaded ? "已加载并复验" : "本次未使用"}</p>}
+    {!!audit.regression_blocked?.length && (
+      <p className="mt-1.5 font-medium text-[var(--status-warn)]">
+        非退化门禁已拦截：{audit.regression_blocked.map(key => names[key] ?? key).join("、")}
+      </p>
+    )}
     {audit.first_checks?.filter(c => c.status !== "passed").map((c, i) =>
       <p key={i} className="mt-1.5">首次核对 · {names[c.key] ?? c.key} · {c.detail}</p>)}
     {audit.corrected && <p className="my-1.5">已修订 {audit.repair_count} 次，交付后重新读取了文件。</p>}
