@@ -92,15 +92,21 @@ export function ActivityPane({ visible }: { visible: boolean }) {
   const { upcoming, failed } = useSchedules(visible);
 
   const tasks = useMemo(() => getSessionTasks(turns, tasksById), [turns, tasksById]);
-  const active = tasks.filter(({ task }) => ACTIVE_STATUSES.has(task.status));
+  const running = tasks.filter(({ task }) => task.status === "running");
+  const waiting = tasks.filter(({ task }) => ACTIVE_STATUSES.has(task.status) && task.status !== "running");
   const recent = tasks.filter(({ task }) => !ACTIVE_STATUSES.has(task.status));
   const shownRecent = showAll ? recent : recent.slice(0, RECENT_LIMIT);
 
   return (
     <div className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-2 pb-3">
-      {active.length > 0 && (
-        <PanelSection title="正在进行" count={active.length}>
-          {active.map((item) => <TaskRow key={item.task.task_id} {...item} />)}
+      {waiting.length > 0 && (
+        <PanelSection title="等你处理" count={waiting.length}>
+          {waiting.map((item) => <TaskRow key={item.task.task_id} {...item} />)}
+        </PanelSection>
+      )}
+      {running.length > 0 && (
+        <PanelSection title="正在进行" count={running.length}>
+          {running.map((item) => <TaskRow key={item.task.task_id} {...item} />)}
         </PanelSection>
       )}
 
