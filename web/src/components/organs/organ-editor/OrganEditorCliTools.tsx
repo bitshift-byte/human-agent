@@ -36,7 +36,7 @@ export function OrganEditorCliTools({ backend, policy, update }: {
   const needsVerifyApproval = policy.extra_approval_tools.includes("run_workspace_command");
 
   return (
-    <section aria-label="CLI 工具" className="space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 sm:p-4">
+    <section aria-label="CLI 工具" className="space-y-3 rounded-xl bg-[var(--bg-sidebar)] p-3.5 sm:p-4">
       <h3 className="text-sm font-semibold text-[var(--fg-primary)]">CLI 工具</h3>
       <p className="text-xs leading-relaxed text-[var(--fg-secondary)]">CLI 委派使用其执行器的工具设置。</p>
       {options.length ? (
