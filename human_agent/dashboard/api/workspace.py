@@ -162,6 +162,7 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
             turn.replies.append(ChatReply(
                 event.event_id, payload["text"], event.created_at, event.lamp.name.lower(),
                 task_id=payload.get("task_id"), approval_id=payload.get("held_task_id"),
+                dispatched_task_id=payload.get("dispatched_task_id"),
             ))
             if turn.status == "pending" and payload.get("reply_to") == turn.request_id:
                 if payload.get("interrupted"):

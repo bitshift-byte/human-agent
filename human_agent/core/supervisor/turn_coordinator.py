@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 
 from human_agent.contracts import (
     ActionType,
+    BrainDecision,
     CLI_ORGAN_LABELS,
     DesktopSnapshot,
     EventKind,
@@ -35,7 +36,7 @@ from human_agent.contracts import (
 )
 from human_agent.core.dynamic_organs import explicit_specialist_creation, has_specialist_gap
 from human_agent.core.goals import BudgetStop
-from human_agent.ports import TopicRouter
+from human_agent.ports import OrganPlugin, TopicRouter
 
 from .recall_helpers import build_context_pack
 from .reflection_state import ReflectionState
@@ -297,6 +298,12 @@ class TurnCoordinator:
         b._emit_desktop(desktop, scope)
         return trace, desktop, vertical_ids
 
+    def _dispatch_line(self, decision: BrainDecision, organ: OrganPlugin) -> str:
+        """Keep the model's line unless it names a specialist that routing has replaced."""
+        proposed = self._brain._organs.get(decision.target_organ or "")
+        renamed = proposed is not None and proposed is not organ and proposed.display_name in decision.dispatch_note
+        return decision.reply_text if decision.dispatch_note and not renamed else f"交给{organ.display_name}处理。"
+
     def _handle_fast_turn_intercepts(
         self, *, text: str, session_id: str | None, reply_to: str, scope: dict[str, str],
         context: _ConversationContext, desktop: DesktopSnapshot, goal_step: bool, wake_message: str,
@@ -497,7 +504,7 @@ class TurnCoordinator:
                     b._note_spawn_rejected("现有专员可覆盖，或提议未通过校验。", scope)
                     decision.spawn_specialist = None
                 if organ:
-                    reply_text = f"交给{organ.display_name}处理。"
+                    reply_text = self._dispatch_line(decision, organ)
             if (
                 b._organ_records is not None and decision.spawn_specialist is None and not decision.spawn_rejected
                 and decision.expected_result in {"file", "code_change"} and not named
@@ -507,7 +514,7 @@ class TurnCoordinator:
                     if preferred and b._organ_availability(preferred)["available"]:
                         organ = preferred
                         locked = True
-                        reply_text = f"交给{organ.display_name}处理。"
+                        reply_text = self._dispatch_line(decision, organ)
                         break
             if organ is None or not b._organ_availability(organ)["available"]:
                 reply_text = "这位专员目前不可用。"
@@ -562,7 +569,7 @@ class TurnCoordinator:
                 if route.organ_id != ticket.organ_id and route.organ_id in available:
                     organ = b._organs[route.organ_id]
                     ticket = replace(ticket, organ_id=organ.organ_id, skill_doc_path=organ.skill_doc_path)
-                    reply_text = f"交给{organ.display_name}处理。"
+                    reply_text = self._dispatch_line(decision, organ)
             b._schedule_memory_ingest(
                 session_id=session_id,
                 topic_id=desktop.topic_id,

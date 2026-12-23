@@ -32,6 +32,7 @@ _SESSION_SELECT = """
 _ARTIFACT_PATH = re.compile(
     r'''(?<![A-Za-z0-9_./])(?:data/(?:logs|artifacts)|artifacts)/[^\s`"'*<>|\\()\[\]（），。；：！？、】]+''',
 )
+# Turns saved before replies carried dispatched_task_id can only be recognized by wording.
 _TASK_ACK = re.compile(
     r"^(?:(?:好的|收到)[，,。！!\s]*)?(?:我(?:先|这就)?去(?:查|找|看看|检查)(?:一下)?|已接单|等待审批|任务已取消|"
     r"(?:我先|已|已经)?(?:交给|交由|派给|安排)[^。！？!?\n]{0,48})[。！？!?]*$",
@@ -47,7 +48,7 @@ def _recall_record(turn: ChatTurn) -> dict[str, Any]:
     reported_tasks = set()
     for reply in turn.replies:
         text = reply.text.strip()
-        if reply.approval_id or ((turn.tasks or turn.approvals) and not reply.task_id and _TASK_ACK.fullmatch(text)):
+        if reply.approval_id or reply.dispatched_task_id or ((turn.tasks or turn.approvals) and not reply.task_id and _TASK_ACK.fullmatch(text)):
             continue
         if is_substantive_exchange(turn.user_text, text):
             answers.append(text)

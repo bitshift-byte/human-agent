@@ -249,6 +249,8 @@ class BrainDecision:
     memory_uri: str | None = None
     schedule_action: ScheduleActionRequest | None = None
     prospective_intention: ProspectiveIntention | None = None
+    # The model's own line for a dispatch. Empty when reply_text uses the fixed wording.
+    dispatch_note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -269,6 +271,7 @@ class BrainDecision:
             "applied_habit_ids": list(self.applied_habit_ids),
             "spawn_specialist": self.spawn_specialist is not None,
             "create_specialist": self.create_specialist is not None,
+            **({"dispatch_note": self.dispatch_note} if self.dispatch_note else {}),
             **({"memory_uri": self.memory_uri} if self.memory_uri is not None else {}),
             **({"schedule_action": asdict(self.schedule_action)} if self.schedule_action is not None else {}),
         }

@@ -129,6 +129,34 @@ class BrainDecisionFormatTests(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(decision.learned_habit)
         self.create.assert_awaited_once()
 
+    async def test_dispatch_shows_the_models_own_line(self):
+        for line in ("我先看下 calc.py，再补上 multiply。", "先检查改好后的脚本能不能跑，改好了再告诉你。", "让双手跑一下统计脚本。"):
+            with self.subTest(line=line):
+                self.create.return_value = completion(call("dispatch_organ", {**DISPATCH, "user_message": f" {line}\n"}))
+                decision = await self.brain.decide(self.desktop)
+                self.assertEqual((decision.reply_text, decision.dispatch_note), (line, line))
+        schema = self.create.await_args.kwargs["tools"][0]["function"]["parameters"]
+        self.assertIn("user_message", schema["required"])
+
+    async def test_dispatch_line_falls_back_when_missing_or_not_supported_by_evidence(self):
+        self.desktop.available_organs.append(
+            {"organ_id": "organ_search_eyes", "display_name": "检索专员", "core_summary": "查资料"})
+        for line in (None, "  ", "脚本已经运行，共 123 行。", "已为你修复这个问题。", "改好了，测试通过了。", "All tests fixed.",
+                     "让检索专员去查。", "交给 organ_code_hands。", "先看看。" * 40):
+            with self.subTest(line=line):
+                self.create.reset_mock()
+                self.create.return_value = completion(call("dispatch_organ", {**DISPATCH, "user_message": line}))
+                decision = await self.brain.decide(self.desktop)
+                self.assertEqual((decision.reply_text, decision.dispatch_note), ("交给双手处理。", ""))
+                self.create.assert_awaited_once()
+
+    async def test_saved_preference_is_still_confirmed_beside_the_models_line(self):
+        self.desktop.current_input = "记住：汇总表第一列写负责人。再运行统计脚本。"
+        self.create.return_value = completion(
+            call("remember_habit", HABIT), call("dispatch_organ", {**DISPATCH, "user_message": "我去跑一下统计脚本。"}))
+        decision = await self.brain.decide(self.desktop)
+        self.assertEqual(decision.reply_text, f"记住了。{decision.learned_habit.core_summary}\n我去跑一下统计脚本。")
+
     async def test_native_memory_returns_spec_with_optional_organ(self):
         self.desktop.current_input = "记住：汇总表第一列写负责人。"
         for linked_id in (None, DISPATCH["target_organ"]):
@@ -228,6 +256,20 @@ class BrainDecisionFormatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(accepted.plan_steps[0].source_needed, "orders.csv")
         self.assertIn("inspect", self.create.await_args.kwargs["messages"][-1]["content"])
         self.assertEqual(self.create.await_count, 4)
+
+    async def test_plan_line_may_mention_specialists_but_only_the_assigned_ones(self):
+        self.desktop.plan_organ_ids = ["organ_code_hands"]
+        self.desktop.current_input = "派两个专员核对订单"
+        self.desktop.available_organs.append(
+            {"organ_id": "organ_search_eyes", "display_name": "检索专员", "core_summary": "查资料"})
+        step = dict(step_id="check", organ_id="organ_code_hands", instruction="核对订单", source_needed="orders.csv",
+                    expected_result="inspect")
+        fixed = "已安排专员按步骤协作，完成后会汇报结果。"
+        for line, shown in (("我派两个专员分头核对订单。", "我派两个专员分头核对订单。"), ("让检索专员先看订单。", fixed), (None, fixed)):
+            with self.subTest(line=line):
+                self.create.return_value = completion(call("dispatch_plan", {"steps": [step], "user_message": line}))
+                decision = await self.brain.decide(self.desktop)
+                self.assertEqual((decision.action, decision.reply_text), (ActionType.DISPATCH_PLAN, shown))
 
     async def test_repeated_invalid_batch_cannot_dispatch_or_persist_valid_sibling(self):
         self.desktop.current_input = "记住这个格式，并运行统计脚本"
