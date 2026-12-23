@@ -103,7 +103,8 @@ function syncRouteUrl(
   sessionId: string | null,
   page: ActivePage,
   node: string | null,
-  settingsTab?: SettingsTab
+  settingsTab?: SettingsTab,
+  push = false
 ) {
   if (typeof window === "undefined") return;
   const query = new URLSearchParams();
@@ -116,7 +117,8 @@ function syncRouteUrl(
   const qs = query.toString();
   const nextUrl = window.location.pathname + (qs ? `?${qs}` : "");
   if (nextUrl !== window.location.pathname + window.location.search) {
-    window.history.replaceState(null, "", nextUrl);
+    if (push) window.history.pushState(null, "", nextUrl);
+    else window.history.replaceState(null, "", nextUrl);
   }
 }
 
@@ -252,7 +254,7 @@ function projectWorkspaceTurn(
     replyTaskId: firstReply?.task_id,
     streamingText: isPending ? existing?.streamingText : undefined,
     streamingThinking: isPending ? existing?.streamingThinking : undefined,
-    thinkingText: existing?.thinkingText ?? existing?.streamingThinking,
+    thinkingText: turn.thinking_text || existing?.thinkingText || existing?.streamingThinking,
     replyLamp: firstReply?.lamp,
     replyCreatedAt: firstReply?.created_at,
     extraReplies: extraReplies.length > 0 ? extraReplies : undefined,
@@ -1650,11 +1652,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     clearError: () => set({ errorBanner: null }),
 
     setActivePage: (page) => {
+      const prevPage = get().activePage;
       syncRouteUrl(
         get().activeSessionId,
         page,
         page === "neurons" ? get().selectedNeuronId : null,
-        page === "settings" ? get().settingsTab : undefined
+        page === "settings" ? get().settingsTab : undefined,
+        page !== prevPage
       );
       const closeMobileDrawer =
         typeof window !== "undefined" && window.innerWidth < 1024;
@@ -1672,7 +1676,8 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     },
 
     openSettingsTab: (tab) => {
-      syncRouteUrl(get().activeSessionId, "settings", null, tab);
+      const prevPage = get().activePage;
+      syncRouteUrl(get().activeSessionId, "settings", null, tab, prevPage !== "settings");
       const closeMobileDrawer =
         typeof window !== "undefined" && window.innerWidth < 1024;
       set((state) => ({
@@ -1685,7 +1690,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     selectNeuron: (neuronId, jumpToAtlas = false) =>
       set((state) => {
         const nextPage = jumpToAtlas ? "neurons" : state.activePage;
-        syncRouteUrl(state.activeSessionId, nextPage, nextPage === "neurons" ? neuronId : null);
+        syncRouteUrl(
+          state.activeSessionId,
+          nextPage,
+          nextPage === "neurons" ? neuronId : null,
+          undefined,
+          jumpToAtlas && state.activePage !== "neurons"
+        );
         return { selectedNeuronId: neuronId, activePage: nextPage };
       }),
 

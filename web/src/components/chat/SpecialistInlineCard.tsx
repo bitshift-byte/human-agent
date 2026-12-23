@@ -133,6 +133,18 @@ export function SpecialistInlineCard({
   const draftText = resultText ? "" : drafts?.[currentStep?.step_id ?? ""] ?? "";
   const displayedAnswer = resultText || draftText;
   const isAnswerStreaming = Boolean(!resultText && draftText && running);
+  const replyAlreadyShownBelow = Boolean(
+    !running &&
+      !currentStep &&
+      task.status !== "failed" &&
+      displayedAnswer.trim() &&
+      turn.extraReplies?.some(
+        (reply) =>
+          reply.task_id === task.task_id &&
+          !reply.approval_id &&
+          (reply.preview_text ?? reply.text).trim() === displayedAnswer.trim()
+      )
+  );
 
   const thinkingText = currentStep
     ? liveThinking?.[currentStep.step_id] || task.step_thinking?.[currentStep.step_id] || ""
@@ -504,7 +516,7 @@ export function SpecialistInlineCard({
               )}
 
               {/* Model Live Streaming / Final Output */}
-              {displayedAnswer && (
+              {displayedAnswer && !replyAlreadyShownBelow && (
                 <section
                   aria-label="模型回答"
                   className="overflow-hidden rounded-2xl bg-[var(--bg-surface)]"

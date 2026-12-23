@@ -51,7 +51,10 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
               variant="ghost"
               size="icon"
               className="size-9"
-              onClick={() => setLeftSidebarOpen((v) => !v)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setLeftSidebarOpen((v) => !v);
+              }}
               aria-label="切换左侧栏"
             >
               <PanelLeft className="size-[18px]" strokeWidth={1.75} />
@@ -127,7 +130,10 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
               aria-label="工作台面板"
               aria-expanded={rightInspectorOpen}
               data-right-inspector-trigger
-              onClick={() => setRightInspectorOpen((v) => !v)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setRightInspectorOpen((v) => !v);
+              }}
               className={cn("relative size-9", rightInspectorOpen && "bg-[var(--bg-elevated)] text-[var(--fg-primary)]")}
             >
               <PanelRight className="size-[18px]" strokeWidth={1.75} />
