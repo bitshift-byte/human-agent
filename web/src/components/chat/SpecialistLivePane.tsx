@@ -23,39 +23,22 @@ import {
   TIMELINE_STATUS,
   getAutomaticStep,
   getLegacyTimeline,
+  getSessionTasks,
   getTaskResult,
+  type TaskSelection,
   type TimelineEntry,
 } from "@/components/chat/specialistHelpers";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { Badge, Button } from "@/components/ui/primitives";
 import { cn, formatShortTime } from "@/lib/utils";
 import { useNeuralStore } from "@/store/useNeuralStore";
-import type { ActiveTaskItem, ConversationTurn, TaskFeedItem, TaskStep } from "@/types/neural";
+import type { TaskFeedItem, TaskStep } from "@/types/neural";
 
 const NO_STEPS: TaskStep[] = [];
 const NO_FEED: TaskFeedItem[] = [];
 const NO_ARTIFACTS: string[] = [];
 const TASK_OVERVIEW = "";
 const SELECT_STYLE = "min-h-8 w-full min-w-0 appearance-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-7 text-xs text-[var(--fg-primary)] outline-offset-2 focus-visible:outline-[var(--accent-neural)]";
-
-interface TaskSelection {
-  task: ActiveTaskItem;
-  turn: ConversationTurn;
-}
-
-function getSessionTasks(turns: ConversationTurn[], tasksById: Record<string, ActiveTaskItem>) {
-  const selections = new Map<string, TaskSelection>();
-  for (const turn of turns) {
-    for (const stored of turn.tasks ?? []) {
-      selections.set(stored.task_id, { task: tasksById[stored.task_id] ?? stored, turn });
-    }
-    const dispatched = turn.dispatchedTaskId ? tasksById[turn.dispatchedTaskId] : undefined;
-    if (dispatched && !selections.has(dispatched.task_id)) {
-      selections.set(dispatched.task_id, { task: dispatched, turn });
-    }
-  }
-  return Array.from(selections.values()).reverse();
-}
 
 function WorkTicket({ request, step }: { request: string; step?: TaskStep }) {
   const paths = step?.scope_paths ?? [];
@@ -387,7 +370,7 @@ function TaskLiveView({
         </div>
 
         {/* Execution Summary Metrics Strip */}
-        <div className="grid grid-cols-4 gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/80 px-3 py-2 text-[11px]">
+        <div className="grid grid-cols-4 gap-2 rounded-2xl bg-[var(--bg-sidebar)] px-3.5 py-2.5 text-[11px]">
           <div className="flex flex-col">
             <span className="text-[var(--fg-muted)]">当前状态</span>
             <span className="font-medium text-[var(--fg-primary)]">{status.label}</span>
@@ -481,7 +464,7 @@ function TaskLiveView({
               </section>
             )}
             {thinking && (
-              <section aria-label="思考过程" className="rounded-xl border border-[var(--border-subtle)] border-l-2 border-l-[var(--accent-primary)]/60 bg-[var(--bg-recessed)]/75 px-3 py-2.5 space-y-1.5">
+              <section aria-label="思考过程" className="rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-3 space-y-1.5">
                 <div className="flex items-center justify-between text-[11px]">
                   <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
                     <Brain className="size-3.5 text-[var(--accent-primary)]" aria-hidden="true" />

@@ -42,7 +42,7 @@ type ActivePage = "chat" | "neurons" | "settings";
 export type SettingsTab = "api" | "agents" | "skills" | "mcp" | "schedules" | "memory" | "peers" | "im";
 const SETTINGS_TABS: readonly SettingsTab[] = ["api", "agents", "skills", "mcp", "schedules", "memory", "peers", "im"];
 type ThemeMode = "light" | "dark";
-export type RightPanelTab = "specialist" | "board" | "memory" | "proactive" | "growth";
+export type RightPanelTab = "activity" | "approvals" | "specialist" | "board" | "memory" | "proactive" | "growth";
 export type ToastTone = "ok" | "warn" | "danger" | "neutral";
 export interface ToastItem {
   id: string;
@@ -135,6 +135,29 @@ function applyThemeClass(theme: ThemeMode) {
   window.localStorage.setItem("ha-theme", theme);
 }
 
+const MAIN_SESSION_KEY = "ha-main-session";
+
+/**
+ * The main chat is a per-device preference over existing sessions. Without a valid
+ * preference, the session the workspace would have opened anyway becomes the main one.
+ */
+function resolveMainSessionId(sessions: WorkspaceSession[], preferred: string | null): string | null {
+  if (preferred && sessions.some((session) => session.session_id === preferred)) return preferred;
+  return sessions[0]?.session_id ?? null;
+}
+
+function readMainSessionId(): string | null {
+  if (typeof window === "undefined") return null;
+  const saved = window.localStorage.getItem(MAIN_SESSION_KEY);
+  return saved && VALID_SESSION_ID.test(saved) ? saved : null;
+}
+
+function persistMainSessionId(sessionId: string | null) {
+  if (typeof window === "undefined") return;
+  if (sessionId) window.localStorage.setItem(MAIN_SESSION_KEY, sessionId);
+  else window.localStorage.removeItem(MAIN_SESSION_KEY);
+}
+
 function getInitialLeftSidebarOpen(): boolean {
   if (typeof window === "undefined") return true;
   return window.innerWidth >= 1024;
@@ -142,6 +165,8 @@ function getInitialLeftSidebarOpen(): boolean {
 
 function getInitialRightInspectorOpen(): boolean {
   if (typeof window === "undefined") return false;
+  // Below the desktop breakpoint the inspector is a modal drawer, so it never opens on load.
+  if (window.innerWidth < 1024) return false;
   const saved = window.localStorage.getItem("ha-right-inspector");
   if (saved === "1") return true;
   if (saved === "0") return false;
@@ -323,15 +348,11 @@ function retainRunningDrafts(drafts: TaskDrafts, tasks: ActiveTaskItem[]): TaskD
 }
 
 function resetTaskFocus(state: NeuralStoreState): Partial<NeuralStoreState> {
-  const keepOpenTab =
-    state.rightPanelTab === "memory" ||
-    state.rightPanelTab === "proactive" ||
-    state.rightPanelTab === "growth";
+  const taskBound = state.rightPanelTab === "specialist" || state.rightPanelTab === "board";
   return {
     focusedTaskId: null,
     focusedArtifactIndex: null,
-    rightInspectorOpen: keepOpenTab && state.rightInspectorOpen,
-    rightPanelTab: keepOpenTab ? state.rightPanelTab : "memory",
+    rightPanelTab: taskBound ? "activity" : state.rightPanelTab,
     tasksById: {},
     taskDrafts: {},
     taskThinking: {},
@@ -402,6 +423,7 @@ interface NeuralStoreState {
   sessions: WorkspaceSession[];
   activeSession: WorkspaceSession | null;
   activeSessionId: string | null;
+  mainSessionId: string | null;
   historyBefore: number | null;
   loadingHistory: boolean;
   creatingSession: boolean;
@@ -453,6 +475,7 @@ interface NeuralStoreState {
   // Session & History Actions
   startNewSession: () => Promise<void>;
   selectSession: (sessionId: string) => void;
+  setMainSession: (sessionId: string) => void;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   togglePinSession: (sessionId: string, pinned: boolean) => Promise<void>;
   deleteSession: (sessionId: string) => Promise<void>;
@@ -490,6 +513,12 @@ interface NeuralStoreState {
   dismissToast: (id: string) => void;
 }
 
+function adoptMainSession(sessions: WorkspaceSession[], preferred: string | null): string | null {
+  const mainSessionId = resolveMainSessionId(sessions, preferred);
+  if (mainSessionId !== preferred) persistMainSessionId(mainSessionId);
+  return mainSessionId;
+}
+
 const initialRoute = readInitialRoute();
 const initialTheme = getInitialTheme();
 applyThemeClass(initialTheme);
@@ -523,6 +552,9 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       set((state) => ({ proactiveRevision: state.proactiveRevision + 1 }));
       try {
         const snap = JSON.parse((msg as MessageEvent).data) as WorkspaceSnapshot;
+        const mainSessionId = snap.storage_error
+          ? get().mainSessionId
+          : adoptMainSession(snap.sessions, get().mainSessionId);
         if (
           !autoSelectedFirstSession &&
           !sessionId &&
@@ -530,13 +562,14 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           snap.sessions.length > 0
         ) {
           autoSelectedFirstSession = true;
-          const firstId = snap.sessions[0].session_id;
+          const firstId = mainSessionId ?? snap.sessions[0].session_id;
           syncRouteUrl(firstId, get().activePage, get().selectedNeuronId);
           set({
             sessions: snap.sessions,
             neurons: snap.neurons.length ? snap.neurons : get().neurons,
             synapses: snap.synapses.length ? snap.synapses : get().synapses,
             activeSessionId: firstId,
+            mainSessionId,
           });
           connectWorkspaceStream(firstId);
           return;
@@ -570,6 +603,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             storageError: snap.storage_error,
             activeSession: snap.session,
             sessions: snap.sessions,
+            mainSessionId,
             turns: [...projectedTurns, ...optimistic],
             historyBefore: snap.before,
             neurons: snap.neurons.length ? snap.neurons : prev.neurons,
@@ -590,13 +624,17 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       if (!isCurrent()) return;
       try {
         const incoming = JSON.parse((msg as MessageEvent).data) as WorkspaceSession;
-        set((prev) => ({
-          activeSession:
-            incoming.session_id === prev.activeSessionId
-              ? incoming
-              : prev.activeSession,
-          sessions: upsertWorkspaceSession(prev.sessions, incoming),
-        }));
+        set((prev) => {
+          const sessions = upsertWorkspaceSession(prev.sessions, incoming);
+          return {
+            activeSession:
+              incoming.session_id === prev.activeSessionId
+                ? incoming
+                : prev.activeSession,
+            sessions,
+            mainSessionId: adoptMainSession(sessions, prev.mainSessionId),
+          };
+        });
       } catch {
         // Ignore malformed event
       }
@@ -811,8 +849,10 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     const sessions = prev.sessions.filter((s) => s.session_id !== sessionId);
     const wasActive = prev.activeSessionId === sessionId;
     if (!wasActive && sessions.length === prev.sessions.length) return;
+    const mainSessionId = adoptMainSession(sessions, prev.mainSessionId);
     const cleared = {
       sessions,
+      mainSessionId,
       memoryRevision: prev.memoryRevision + 1,
       latestDesktop: null,
       memoryContext: null,
@@ -821,7 +861,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       set(cleared);
       return;
     }
-    const activeSession = sessions[0] ?? null;
+    const activeSession = sessions.find((s) => s.session_id === mainSessionId) ?? null;
     const activeSessionId = activeSession?.session_id ?? null;
     syncRouteUrl(activeSessionId, prev.activePage, prev.selectedNeuronId);
     set({
@@ -879,6 +919,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     sessions: [],
     activeSession: null,
     activeSessionId: initialRoute.sessionId,
+    mainSessionId: readMainSessionId(),
     historyBefore: null,
     loadingHistory: false,
     creatingSession: false,
@@ -888,7 +929,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     selectedNeuronId: initialRoute.node,
     leftSidebarOpen: getInitialLeftSidebarOpen(),
     rightInspectorOpen: getInitialRightInspectorOpen(),
-    rightPanelTab: "memory",
+    rightPanelTab: "activity",
     focusedTaskId: null,
     focusedArtifactIndex: null,
     collabPlans: [],
@@ -1118,9 +1159,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           }
         );
         syncRouteUrl(id, "chat", null);
+        const closeMobileDrawer =
+          typeof window !== "undefined" && window.innerWidth < 1024;
         set((prev) => ({
           ...resetTaskFocus(prev),
           sessions: upsertWorkspaceSession(prev.sessions, session),
+          mainSessionId: adoptMainSession(upsertWorkspaceSession(prev.sessions, session), prev.mainSessionId),
+          leftSidebarOpen: closeMobileDrawer ? false : prev.leftSidebarOpen,
           activeSession: session,
           activeSessionId: id,
           turns: [],
@@ -1163,6 +1208,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       if (prevId !== sessionId) {
         connectWorkspaceStream(sessionId);
       }
+    },
+
+    setMainSession: (sessionId: string) => {
+      if (!get().sessions.some((session) => session.session_id === sessionId)) return;
+      persistMainSessionId(sessionId);
+      set({ mainSessionId: sessionId });
+      get().pushToast("已设为主对话", "ok");
     },
 
     loadOlderHistory: async () => {
@@ -1247,6 +1299,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           syncRouteUrl(sessionId, "chat", null);
           set((prev) => ({
             sessions: upsertWorkspaceSession(prev.sessions, session),
+            mainSessionId: adoptMainSession(upsertWorkspaceSession(prev.sessions, session), prev.mainSessionId),
             activeSession: session,
             activeSessionId: sessionId,
           }));

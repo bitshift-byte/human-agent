@@ -458,7 +458,6 @@
 .bubble {
   --bubble-r: min(22px, 60%);
   min-height: 44px;
-  max-width: 100%;
   padding: 11px 15px;
   border-radius: var(--bubble-r);
   overflow-wrap: anywhere;

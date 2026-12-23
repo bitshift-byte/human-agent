@@ -6,6 +6,7 @@ import {
   HelpCircle,
   Loader2,
   Paperclip,
+  Plus,
   Shield,
   ShieldAlert,
   Square,
@@ -31,7 +32,7 @@ interface SlashCommandItem {
 
 const SLASH_COMMANDS: SlashCommandItem[] = [
   { cmd: "/remember ", label: "/remember", description: "记住一条长期工作偏好", action: "insert" },
-  { cmd: "/new", label: "/new", description: "开启一段新对话", action: "run" },
+  { cmd: "/new", label: "/new", description: "新建一段旁聊", action: "run" },
   { cmd: "/sleep", label: "/sleep", description: "立即整理并提炼长期记忆", action: "run" },
   { cmd: "/dnd", label: "/dnd", description: "切换免打扰模式", action: "run" },
   { cmd: "/neurons", label: "/neurons", description: "打开记忆与图谱视图", action: "run" },
@@ -186,7 +187,7 @@ export function Composer() {
     const el = textareaRef.current;
     if (!el) return;
     el.style.height = "auto";
-    el.style.height = `${Math.min(el.scrollHeight, 180)}px`;
+    el.style.height = `${Math.min(el.scrollHeight, 192)}px`;
   };
 
   const detectMention = (value: string, cursor: number) => {
@@ -299,16 +300,15 @@ export function Composer() {
   };
 
   return (
-    <div className="shrink-0 bg-[var(--bg-app)] px-5 pb-5 pt-2 sm:px-8">
-      <div className="relative mx-auto max-w-3xl space-y-2">
-        {/* Live Mission Dock: running tasks + pending approvals */}
+    <div className="px-3 pb-2.5 sm:px-6">
+      <div className="pointer-events-auto relative mx-auto max-w-3xl space-y-2">
         {(runningTasks.length > 0 || pendingApprovalsCount > 0) && (
           <div className="flex flex-wrap items-center gap-1.5 px-0.5">
             {pendingApprovalsCount > 0 && (
               <button
                 type="button"
                 onClick={jumpToApproval}
-                className="inline-flex items-center gap-1.5 rounded-full border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] px-2.5 py-1 text-[11px] font-medium text-[var(--status-danger-ink)] transition hover:brightness-105 active:scale-95 cursor-pointer"
+                className="glass inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--status-danger-ink)] transition hover:brightness-95"
               >
                 <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
                 <span>{pendingApprovalsCount} 项待确认 · 点击定位</span>
@@ -319,7 +319,7 @@ export function Composer() {
               return (
                 <div
                   key={task.task_id}
-                  className="live-scanline inline-flex max-w-full items-center gap-1.5 rounded-full border border-[var(--accent-primary)]/30 bg-[var(--bg-surface)] pl-2.5 pr-1.5 py-1 text-[11px] text-[var(--fg-secondary)] shadow-[var(--shadow-card)]"
+                  className="glass inline-flex h-8 max-w-full items-center gap-1.5 rounded-full pl-3 pr-1.5 text-xs text-[var(--fg-secondary)]"
                 >
                   <button
                     type="button"
@@ -328,11 +328,11 @@ export function Composer() {
                     title="查看专员实况"
                   >
                     <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-primary)]" />
-                    <span className="max-w-[120px] truncate font-semibold text-[var(--fg-primary)]">
+                    <span className="max-w-[120px] truncate font-medium text-[var(--fg-primary)]">
                       {task.organ_name}
                     </span>
                     {latestStep && (
-                      <span className="hidden max-w-[160px] truncate text-[10.5px] text-[var(--fg-muted)] sm:inline">
+                      <span className="hidden max-w-[180px] truncate text-[var(--fg-muted)] sm:inline">
                         {latestStep}
                       </span>
                     )}
@@ -342,7 +342,7 @@ export function Composer() {
                     onClick={() => void cancelTask(task.task_id)}
                     aria-label={`停止 ${task.organ_name}`}
                     title="停止此任务"
-                    className="rounded-full p-0.5 text-[var(--fg-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] cursor-pointer"
+                    className="grid size-6 shrink-0 place-items-center rounded-full text-[var(--fg-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] cursor-pointer"
                   >
                     <Square className="h-2.5 w-2.5 fill-current" />
                   </button>
@@ -352,9 +352,8 @@ export function Composer() {
           </div>
         )}
 
-        {/* Slash or @Mention Autocomplete Popover */}
-        {activePopup && (
-          <div className="absolute bottom-full left-0 right-0 z-30 mb-1.5 max-h-56 overflow-y-auto rounded-xl border border-[var(--border-strong)] bg-[var(--bg-surface)] p-1.5 shadow-xl">
+                {activePopup && (
+          <div className="absolute bottom-full left-0 right-0 z-30 glass mb-2 max-h-64 overflow-y-auto rounded-[22px] p-2">
             <div className="px-2 py-1 text-[10px] font-medium text-[var(--fg-muted)]">
               {activePopup === "slash" ? "快捷命令（↑↓ 选择 · Enter 确认）" : "引用工作区文件或专员（↑↓ 选择 · Enter 插入）"}
             </div>
@@ -368,7 +367,7 @@ export function Composer() {
                       executeSlash(item);
                     }}
                     className={cn(
-                      "flex w-full cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-1.5 text-left text-xs",
+                      "flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px]",
                       idx === selectedPopupIdx
                         ? "bg-[var(--bg-hover)] text-[var(--fg-primary)]"
                         : "text-[var(--fg-secondary)]"
@@ -391,7 +390,7 @@ export function Composer() {
                       applyMention(opt);
                     }}
                     className={cn(
-                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded-lg px-2.5 py-1.5 text-left text-xs",
+                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13px]",
                       idx === selectedPopupIdx
                         ? "bg-[var(--bg-hover)] text-[var(--fg-primary)]"
                         : "text-[var(--fg-secondary)]"
@@ -429,13 +428,16 @@ export function Composer() {
               void handleFiles(e.dataTransfer.files);
             }
           }}
+          onClick={(e) => {
+            if (e.target === e.currentTarget) textareaRef.current?.focus();
+          }}
           className={cn(
-            "relative overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-[var(--shadow-dock)] transition-all duration-150",
+            "glass relative cursor-text overflow-hidden rounded-[30px] border border-transparent p-2.5 transition-[border-color,box-shadow] duration-150",
             dragging
-              ? "border-[var(--accent-primary)] bg-[var(--accent-neural-soft)]/30 shadow-[var(--shadow-glow)]"
+              ? "border-[var(--accent-primary)]"
               : waitingInputTask
-              ? "border-[var(--status-warn)]/60 focus-within:border-[var(--status-warn)]"
-              : "border-[var(--border-subtle)] focus-within:border-[var(--accent-primary)]/55 focus-within:shadow-[var(--shadow-glow)]"
+              ? "border-[var(--status-warn)]/60"
+              : "focus-within:border-[var(--border-subtle)]"
           )}
         >
           {dragging && (
@@ -444,7 +446,7 @@ export function Composer() {
             </div>
           )}
           {waitingInputTask && (
-            <div className="flex items-center gap-1.5 border-b border-[var(--border-subtle)] bg-[var(--accent-neural-soft)]/55 px-3.5 py-1.5 text-xs text-[var(--fg-primary)]">
+            <div className="flex items-center gap-1.5 px-2 pb-2 pt-0.5 text-[13px] text-[var(--status-warn-ink)]">
               <HelpCircle className="h-3.5 w-3.5 shrink-0 text-[var(--status-warn)]" />
               <span className="truncate">
                 {waitingInputTask.organ_name}正在等待补充信息，直接回复即可继续处理
@@ -453,11 +455,11 @@ export function Composer() {
           )}
 
           {attachments.length > 0 && (
-            <div className="flex flex-wrap items-center gap-1.5 border-b border-[var(--border-subtle)] px-3 py-2">
+            <div className="flex flex-wrap items-center gap-1.5 px-1 pb-2">
               {attachments.map((att) => (
                 <span
                   key={att.attachment_id}
-                  className="inline-flex items-center gap-1.5 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 py-1 text-[11px] text-[var(--fg-primary)]"
+                  className="inline-flex items-center gap-1.5 rounded-full bg-[var(--bg-hover)] py-1 pl-3 pr-1.5 text-xs text-[var(--fg-primary)]"
                 >
                   <Paperclip className="h-3 w-3 text-[var(--accent-neural)]" />
                   <span className="max-w-[140px] truncate">{att.name}</span>
@@ -481,10 +483,37 @@ export function Composer() {
             </div>
           )}
 
-          <div className="px-3.5 pb-1.5 pt-3">
+          <div className="flex items-end gap-1.5">
+            <input
+              ref={fileInputRef}
+              type="file"
+              multiple
+              className="hidden"
+              onChange={(e) => {
+                if (e.target.files?.length) {
+                  void handleFiles(e.target.files);
+                }
+                e.target.value = "";
+              }}
+            />
+            <button
+              type="button"
+              disabled={uploading || attachments.length >= 6}
+              onClick={() => fileInputRef.current?.click()}
+              title="上传图片或文件附件（支持粘贴/拖拽）"
+              aria-label="添加附件"
+              className="grid size-9 shrink-0 place-items-center rounded-full text-[var(--fg-primary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] disabled:opacity-40 cursor-pointer"
+            >
+              {uploading ? (
+                <Loader2 className="size-[18px] animate-spin text-[var(--accent-neural)]" />
+              ) : (
+                <Plus className="size-5" strokeWidth={1.9} />
+              )}
+            </button>
             <textarea
               ref={textareaRef}
-              rows={2}
+              rows={1}
+              aria-label="消息"
               value={input}
               onChange={(e) => {
                 const next = e.target.value;
@@ -502,120 +531,76 @@ export function Composer() {
               onKeyDown={handleKeyDown}
               placeholder={
                 waitingInputTask
-                  ? "补充所需的文件路径或具体说明，按 Enter 发送..."
-                  : "直接交代任务，输入 @ 引用文件/专员，/ 执行命令，或粘贴截图..."
+                  ? "补充文件路径或具体说明"
+                  : "发消息，@ 引用文件或专员，/ 执行命令"
               }
-              className="w-full resize-none bg-transparent text-sm leading-relaxed text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none"
+              className="max-h-48 min-h-6 min-w-0 flex-1 resize-none self-center bg-transparent text-base leading-6 sm:text-[15px] sm:leading-6 text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none"
             />
-          </div>
-
-          <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] px-3 py-2 text-xs text-[var(--fg-muted)]">
-            <div className="flex min-w-0 items-center gap-2.5">
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  if (e.target.files?.length) {
-                    void handleFiles(e.target.files);
-                  }
-                  e.target.value = "";
-                }}
-              />
+            {pendingTurn && !input.trim() && attachments.length === 0 ? (
               <button
                 type="button"
-                disabled={uploading || attachments.length >= 6}
-                onClick={() => fileInputRef.current?.click()}
-                title="上传图片或文件附件（支持粘贴/拖拽）"
-                aria-label="添加附件"
-                className="inline-flex h-6 w-6 items-center justify-center rounded-md text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] disabled:opacity-40 cursor-pointer"
+                onClick={() => void cancelTurn(pendingTurn.requestId!)}
+                aria-label="停止生成"
+                title="停止当前回复生成"
+                className="grid size-9 shrink-0 cursor-pointer place-items-center rounded-full bg-[var(--accent-inverse)] text-[var(--accent-inverse-fg)] transition hover:opacity-85"
               >
-                {uploading ? (
-                  <Loader2 className="h-3.5 w-3.5 animate-spin text-[var(--accent-neural)]" />
-                ) : (
-                  <Paperclip className="h-3.5 w-3.5" />
-                )}
+                <Square className="h-3 w-3 fill-current" />
               </button>
-
-              <span
-                className="inline-flex items-center gap-1.5 truncate rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-0.5 font-mono text-[11px] text-[var(--fg-primary)]"
-                title={modelInfo.detail}
-              >
-                <span className="h-1.5 w-1.5 shrink-0 rounded-full bg-[var(--accent-primary-container)]" />
-                <span className="truncate">{modelInfo.short}</span>
-              </span>
-
-              <div
+            ) : (
+              <button
+                type="submit"
+                disabled={!input.trim() && attachments.length === 0}
+                aria-label="发送消息"
                 className={cn(
-                  "relative inline-flex h-6 items-center rounded-full border transition-colors",
-                  approvalMode === "never"
-                    ? "border-[var(--status-danger)]/45 bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)]"
-                    : approvalMode === "workspace-auto"
-                    ? "border-[var(--status-warn)]/45 bg-[var(--status-warn-soft)] text-[var(--status-warn-ink)]"
-                    : "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-secondary)] hover:border-[var(--border-strong)] hover:text-[var(--fg-primary)]"
+                  "grid size-9 shrink-0 cursor-pointer place-items-center rounded-full transition-[background-color,color,filter] duration-150",
+                  input.trim() || attachments.length > 0
+                    ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:brightness-95"
+                    : "cursor-default bg-[var(--bg-hover)] text-[var(--fg-muted)]"
                 )}
-                title={APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.hint}
               >
-                <Shield className="pointer-events-none ml-2 size-3 shrink-0 opacity-80" aria-hidden="true" />
-                <select
-                  aria-label="审批粒度"
-                  data-testid="approval-mode-select"
-                  value={approvalMode}
-                  onChange={(e) => void setApprovalMode(e.target.value as ApprovalMode)}
-                  className="h-full appearance-none bg-transparent pl-1 pr-2 text-[11px] font-medium focus:outline-none cursor-pointer"
-                  style={{ WebkitAppearance: "none", MozAppearance: "none", appearance: "none" }}
-                >
-                  {APPROVAL_MODE_OPTIONS.map((opt) => (
-                    <option key={opt.value} value={opt.value}>
-                      {opt.label}
-                    </option>
-                  ))}
-                </select>
-              </div>
-
-              {sessionTokens > 0 && (
-                <span
-                  className="hidden font-mono text-[11px] tabular-nums text-[var(--fg-muted)] sm:inline"
-                  title="本会话累计模型 Token 消耗"
-                >
-                  {(sessionTokens / 1000).toFixed(1)}k tok
-                </span>
-              )}
-            </div>
-
-            <div className="flex items-center gap-2.5">
-              <span className="hidden text-xs text-[var(--fg-muted)] sm:inline">
-                Enter 发送 · @ 引用 · / 命令
-              </span>
-              {pendingTurn && !input.trim() && attachments.length === 0 ? (
-                <button
-                  type="button"
-                  onClick={() => void cancelTurn(pendingTurn.requestId!)}
-                  aria-label="停止生成"
-                  title="停止当前回复生成"
-                  className="flex h-8 w-8 items-center justify-center rounded-full bg-[var(--status-danger)] text-white transition-all hover:opacity-90 cursor-pointer"
-                >
-                  <Square className="h-3 w-3 fill-current" />
-                </button>
-              ) : (
-                <button
-                  type="submit"
-                  disabled={!input.trim() && attachments.length === 0}
-                  aria-label="发送消息"
-                  className={cn(
-                    "flex h-8 w-8 items-center justify-center rounded-full transition-all cursor-pointer",
-                    input.trim() || attachments.length > 0
-                      ? "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:opacity-90 shadow-[var(--shadow-card)]"
-                      : "bg-[var(--bg-elevated)] text-[var(--fg-muted)] cursor-not-allowed opacity-55"
-                  )}
-                >
-                  <ArrowUp className="h-4 w-4" strokeWidth={2} />
-                </button>
-              )}
-            </div>
+                <ArrowUp className="size-5" strokeWidth={2.1} />
+              </button>
+            )}
           </div>
         </form>
+
+        <div className="flex min-h-7 items-center justify-between gap-2 px-2 text-xs text-[var(--fg-muted)]">
+          <div
+            className={cn(
+              "relative inline-flex h-7 items-center rounded-full transition-colors hover:bg-[var(--bg-hover)]",
+              approvalMode === "never"
+                ? "text-[var(--status-danger-ink)]"
+                : approvalMode === "workspace-auto"
+                ? "text-[var(--status-warn-ink)]"
+                : "hover:text-[var(--fg-primary)]"
+            )}
+            title={APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.hint}
+          >
+            <Shield className="pointer-events-none ml-2 size-3 shrink-0 opacity-80" aria-hidden="true" />
+            <select
+              aria-label="审批粒度"
+              data-testid="approval-mode-select"
+              value={approvalMode}
+              onChange={(e) => void setApprovalMode(e.target.value as ApprovalMode)}
+              className="h-full appearance-none bg-transparent rounded-full pl-1.5 pr-2.5 text-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+              style={{ WebkitAppearance: "none", MozAppearance: "none", appearance: "none" }}
+            >
+              {APPROVAL_MODE_OPTIONS.map((opt) => (
+                <option key={opt.value} value={opt.value}>
+                  {opt.label}
+                </option>
+              ))}
+            </select>
+          </div>
+          <span className="flex min-w-0 items-center gap-1.5 pr-1" title={modelInfo.detail}>
+            <span className="truncate">{modelInfo.short}</span>
+            {sessionTokens > 0 && (
+              <span className="shrink-0 tabular-nums" title="本会话累计模型 Token 消耗">
+                · {(sessionTokens / 1000).toFixed(1)}k tok
+              </span>
+            )}
+          </span>
+        </div>
       </div>
     </div>
   );

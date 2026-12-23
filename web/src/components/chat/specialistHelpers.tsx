@@ -95,3 +95,22 @@ export function ElapsedTime({ started }: { started: number }) {
     </span>
   );
 }
+
+export interface TaskSelection {
+  task: ActiveTaskItem;
+  turn: ConversationTurn;
+}
+
+export function getSessionTasks(turns: ConversationTurn[], tasksById: Record<string, ActiveTaskItem>) {
+  const selections = new Map<string, TaskSelection>();
+  for (const turn of turns) {
+    for (const stored of turn.tasks ?? []) {
+      selections.set(stored.task_id, { task: tasksById[stored.task_id] ?? stored, turn });
+    }
+    const dispatched = turn.dispatchedTaskId ? tasksById[turn.dispatchedTaskId] : undefined;
+    if (dispatched && !selections.has(dispatched.task_id)) {
+      selections.set(dispatched.task_id, { task: dispatched, turn });
+    }
+  }
+  return Array.from(selections.values()).reverse();
+}
