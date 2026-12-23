@@ -122,6 +122,8 @@ class ChatReply:
     lamp: str
     task_id: str | None = None
     approval_id: str | None = None
+    # Set on the line shown when a task starts, which is not an answer worth recalling.
+    dispatched_task_id: str | None = None
 
 
 @dataclass(slots=True)
