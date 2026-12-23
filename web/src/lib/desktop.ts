@@ -21,6 +21,7 @@ export function isDesktopRuntime(): boolean {
 export function focusApprovalCard(approvalId: string): boolean {
   const card = document.getElementById(`task-approval-${approvalId}`);
   if (!card) return false;
+  card.closest("details")?.setAttribute("open", "");
   card.scrollIntoView({ block: "center" });
   card.focus({ preventScroll: true });
   return true;

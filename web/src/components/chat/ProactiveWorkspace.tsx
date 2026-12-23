@@ -268,6 +268,7 @@ function NoticeCard({
       {approvals.map((approval) => (
         <div key={approval.task_id} id={`task-approval-${approval.task_id}`} tabIndex={-1}>
           <ApprovalGateCard
+            showRequest
             approval={{ ...approval, allow_session_grant: false }}
             hasPatch={approval.patch_index !== undefined}
             onViewPatch={() => onViewPatch(approval)}
@@ -493,7 +494,7 @@ export function ProactiveInspectorPanel({ sessionId }: { sessionId: string | nul
                         layoutId="proactive-mode-pill"
                         transition={{ type: "spring", stiffness: 460, damping: 36 }}
                         aria-hidden="true"
-                        className="absolute inset-0 rounded-full bg-[var(--bg-surface)] shadow-[var(--shadow-float)]"
+                        className="absolute inset-0 rounded-full bg-[var(--bg-segment)] shadow-[var(--shadow-float)]"
                       />
                     )}
                     <span className="relative z-10">{modes[mode][0]}</span>
@@ -544,7 +545,7 @@ export function ProactiveInspectorPanel({ sessionId }: { sessionId: string | nul
                       layoutId="proactive-subtab-pill"
                       transition={{ type: "spring", stiffness: 460, damping: 36 }}
                       aria-hidden="true"
-                      className="absolute inset-0 rounded-full bg-[var(--bg-surface)] shadow-[var(--shadow-float)]"
+                      className="absolute inset-0 rounded-full bg-[var(--bg-segment)] shadow-[var(--shadow-float)]"
                     />
                   )}
                   <span className="relative z-10">{item.label}</span>
