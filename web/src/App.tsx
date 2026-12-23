@@ -166,6 +166,12 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
             <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45" />
             <Dialog.Content
               aria-describedby={undefined}
+              tabIndex={-1}
+              onOpenAutoFocus={(e) => {
+                // Focusing the filter field would raise the on-screen keyboard on touch devices.
+                e.preventDefault();
+                (e.currentTarget as HTMLElement | null)?.focus();
+              }}
               className="fixed inset-y-0 left-0 z-40 flex h-dvh shadow-2xl focus:outline-none"
             >
               <Dialog.Title className="sr-only">对话列表</Dialog.Title>
