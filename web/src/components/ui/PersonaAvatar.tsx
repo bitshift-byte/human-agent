@@ -14,7 +14,7 @@ export function PersonaAvatar({
 }) {
   return (
     <span
-      className={cn("persona-avatar", className)}
+      className={cn("persona-avatar", size >= 80 && "shadow-[var(--shadow-float)]", className)}
       data-busy={busy ? "true" : undefined}
       style={{ width: size, height: size }}
       aria-hidden="true"

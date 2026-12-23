@@ -26,6 +26,9 @@ export type TimelineEntry = {
   status: keyof typeof TIMELINE_STATUS;
   title: string;
   detail?: string;
+  input?: string;
+  output?: string;
+  duration_ms?: number;
   ts?: string;
 };
 

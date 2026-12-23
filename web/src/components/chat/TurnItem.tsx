@@ -1,8 +1,9 @@
-import { useState, type ReactNode } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   BookmarkCheck,
   BookmarkPlus,
+  Brain,
   Check,
   ChevronDown,
   CircleSlash,
@@ -37,17 +38,52 @@ function SupervisorThinkingBlock({
   text: string;
   streaming: boolean;
 }) {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(streaming);
+  const userToggledRef = useRef(false);
+  const prevStreamingRef = useRef(streaming);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const prev = prevStreamingRef.current;
+    prevStreamingRef.current = streaming;
+    if (!prev && streaming) {
+      userToggledRef.current = false;
+      setOpen(true);
+    } else if (prev && !streaming && !userToggledRef.current) {
+      setOpen(false);
+    }
+  }, [streaming]);
+
+  useEffect(() => {
+    if (streaming && open && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [streaming, open, text]);
 
   return (
     <div className="max-w-[86%] text-[13px]">
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="-ml-1 inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+        onClick={() => {
+          userToggledRef.current = true;
+          setOpen((v) => !v);
+        }}
+        className="-ml-1 inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
       >
-        <span className={cn(streaming && "text-shimmer")}>{streaming ? "正在思考…" : "已思考"}</span>
+        <Brain
+          className={cn(
+            "size-3.5 shrink-0 text-[var(--accent-primary)]",
+            streaming && "motion-safe:animate-pulse"
+          )}
+          aria-hidden="true"
+        />
+        <span className={cn(streaming && "text-shimmer")}>
+          {streaming ? "正在思考…" : "已思考"}
+        </span>
+        <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]/85">
+          · {text.length} 字
+        </span>
         <ChevronDown
           className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")}
           aria-hidden="true"
@@ -62,7 +98,10 @@ function SupervisorThinkingBlock({
             transition={{ duration: 0.18, ease: "easeOut" }}
             className="overflow-hidden"
           >
-            <div className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-2.5 leading-relaxed text-[var(--fg-secondary)] [overflow-wrap:anywhere]">
+            <div
+              ref={scrollRef}
+              className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-2.5 leading-relaxed text-[var(--fg-secondary)] [overflow-wrap:anywhere]"
+            >
               {text}
             </div>
           </motion.div>
@@ -713,6 +752,57 @@ export function ApprovalGateCard({
   );
 }
 
+function UserMessageBubble({
+  text,
+  createdAt,
+}: {
+  text: string;
+  createdAt?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const pushToast = useNeuralStore((s) => s.pushToast);
+
+  const copyMessage = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      pushToast("已复制消息", "ok");
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Ignore clipboard error
+    }
+  };
+
+  return (
+    <div className="group/user flex w-full items-end justify-end gap-1">
+      <div
+        className={cn(
+          "flex shrink-0 items-center transition-opacity duration-150 pointer-coarse:opacity-100",
+          copied
+            ? "opacity-100"
+            : "opacity-0 group-focus-within/user:opacity-100 group-hover/user:opacity-100"
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => void copyMessage()}
+          aria-label={copied ? "已复制" : "复制消息"}
+          title={createdAt ? `复制消息 · ${formatShortTime(createdAt)}` : "复制消息"}
+          className={BUBBLE_ACTION}
+        >
+          {copied ? <Check className="size-3.5 text-[var(--status-ok)]" /> : <Copy className="size-3.5" />}
+        </button>
+      </div>
+      <div
+        className="bubble bubble-user max-w-[78%] whitespace-pre-wrap text-[15px] leading-[22px]"
+        title={createdAt ? formatShortTime(createdAt) : undefined}
+      >
+        {text}
+      </div>
+    </div>
+  );
+}
+
 export function TurnItem({
   turn,
   task,
@@ -791,12 +881,7 @@ export function TurnItem({
     >
       {turn.userText && (
         <div className="flex flex-col items-end gap-1.5">
-          <div
-            className="bubble bubble-user max-w-[78%] whitespace-pre-wrap text-[15px] leading-[22px]"
-            title={turn.userCreatedAt ? formatShortTime(turn.userCreatedAt) : undefined}
-          >
-            {turn.userText}
-          </div>
+          <UserMessageBubble text={turn.userText} createdAt={turn.userCreatedAt} />
           {turn.attachments && turn.attachments.length > 0 && (
             <div className="flex max-w-[78%] flex-wrap justify-end gap-1.5">
               {turn.attachments.map((att, idx) => (
@@ -881,7 +966,7 @@ export function TurnItem({
           {(turn.thinkingText || turn.streamingThinking) && (
             <SupervisorThinkingBlock
               text={turn.thinkingText || turn.streamingThinking || ""}
-              streaming={Boolean(turn.pending && !displayedText)}
+              streaming={Boolean(turn.pending)}
             />
           )}
 

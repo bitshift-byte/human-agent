@@ -2,6 +2,8 @@ import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUp,
+  Check,
+  ChevronDown,
   Cpu,
   FileCode2,
   HelpCircle,
@@ -110,9 +112,31 @@ export function Composer() {
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileItem[]>([]);
   const [selectedPopupIdx, setSelectedPopupIdx] = useState(0);
+  const [approvalMenuOpen, setApprovalMenuOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const approvalMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!approvalMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (approvalMenuRef.current && !approvalMenuRef.current.contains(e.target as Node)) {
+        setApprovalMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setApprovalMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [approvalMenuOpen]);
 
   const sendMessage = useNeuralStore((s) => s.sendMessage);
   const cancelTurn = useNeuralStore((s) => s.cancelTurn);
@@ -455,12 +479,12 @@ export function Composer() {
             if (e.target === e.currentTarget) textareaRef.current?.focus();
           }}
           className={cn(
-            "glass relative cursor-text overflow-hidden rounded-[30px] border border-transparent p-2.5 transition-[border-color,box-shadow] duration-150",
+            "glass relative cursor-text overflow-hidden rounded-[30px] p-2.5 transition-shadow duration-150 focus-within:shadow-[var(--shadow-composer-focus)]",
             dragging
-              ? "border-[var(--accent-primary)]"
+              ? "border border-[var(--accent-primary)]"
               : waitingInputTask
-              ? "border-[var(--border-strong)]"
-              : "focus-within:border-[var(--border-subtle)]"
+              ? "border border-[var(--border-strong)]"
+              : "border border-transparent"
           )}
         >
           {dragging && (
@@ -588,32 +612,85 @@ export function Composer() {
         </form>
 
         <div className="flex min-h-7 items-center justify-between gap-2 px-2 text-xs text-[var(--fg-muted)]">
-          <div
-            className={cn(
-              "relative inline-flex h-7 items-center rounded-full transition-colors hover:bg-[var(--bg-hover)]",
-              approvalMode === "never"
-                ? "text-[var(--status-danger-ink)]"
-                : approvalMode === "workspace-auto"
-                ? "text-[var(--status-warn-ink)]"
-                : "hover:text-[var(--fg-primary)]"
-            )}
-            title={APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.hint}
-          >
-            <Shield className="pointer-events-none ml-2 size-3 shrink-0 opacity-80" aria-hidden="true" />
-            <select
+          <div ref={approvalMenuRef} className="relative">
+            <button
+              type="button"
               aria-label="审批粒度"
+              aria-haspopup="listbox"
+              aria-expanded={approvalMenuOpen}
               data-testid="approval-mode-select"
-              value={approvalMode}
-              onChange={(e) => void setApprovalMode(e.target.value as ApprovalMode)}
-              className="h-full appearance-none bg-transparent rounded-full pl-1.5 pr-2.5 text-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
-              style={{ WebkitAppearance: "none", MozAppearance: "none", appearance: "none" }}
+              onClick={() => setApprovalMenuOpen((v) => !v)}
+              title={APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.hint}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]",
+                approvalMode === "never"
+                  ? "text-[var(--status-danger-ink)]"
+                  : approvalMode === "workspace-auto"
+                  ? "text-[var(--status-warn-ink)]"
+                  : "hover:text-[var(--fg-primary)]"
+              )}
             >
-              {APPROVAL_MODE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+              <Shield className="size-3 shrink-0 opacity-80" aria-hidden="true" />
+              <span>{APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.label}</span>
+              <ChevronDown
+                className={cn("size-3 shrink-0 opacity-70 transition-transform duration-150", approvalMenuOpen && "rotate-180")}
+                aria-hidden="true"
+              />
+            </button>
+            <AnimatePresence>
+              {approvalMenuOpen && (
+                <motion.div
+                  role="listbox"
+                  aria-label="选择审批粒度"
+                  initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 6, scale: 0.98 }}
+                  transition={{ duration: 0.14, ease: [0.4, 0, 0.2, 1] }}
+                  className="absolute bottom-full left-0 z-30 mb-2 w-72 rounded-[20px] bg-[var(--bg-surface)]/95 p-1.5 backdrop-blur-xl ring-1 ring-inset ring-[var(--glass-border)] shadow-[var(--shadow-dock)]"
+                >
+                  {APPROVAL_MODE_OPTIONS.map((opt) => {
+                    const selected = opt.value === approvalMode;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onClick={() => {
+                          setApprovalMenuOpen(false);
+                          void setApprovalMode(opt.value);
+                        }}
+                        className={cn(
+                          "flex w-full cursor-pointer items-start justify-between gap-2.5 rounded-2xl px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]",
+                          selected && "bg-[var(--bg-hover)]"
+                        )}
+                      >
+                        <span className="min-w-0 space-y-0.5">
+                          <span
+                            className={cn(
+                              "block text-[13px] font-medium leading-tight",
+                              opt.value === "never"
+                                ? "text-[var(--status-danger-ink)]"
+                                : opt.value === "workspace-auto"
+                                ? "text-[var(--status-warn-ink)]"
+                                : "text-[var(--fg-primary)]"
+                            )}
+                          >
+                            {opt.label}
+                          </span>
+                          <span className="block text-[11px] leading-snug text-[var(--fg-muted)]">
+                            {opt.hint}
+                          </span>
+                        </span>
+                        {selected && (
+                          <Check className="mt-0.5 size-3.5 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
           <span className="flex min-w-0 items-center gap-1.5 pr-1" title={modelInfo.detail}>
             <span className="truncate">{modelInfo.short}</span>

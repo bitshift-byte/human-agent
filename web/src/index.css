@@ -77,10 +77,12 @@
   --bubble-user-fg: #111112;
   --bubble-agent: #E9EAEB;
   --glass: rgba(255, 255, 255, 0.76);
+  --glass-border: rgba(17, 17, 18, 0.07);
 
   --shadow-dock: 0 4px 12px rgba(17, 17, 18, 0.12), 0 6px 24px rgba(17, 17, 18, 0.08);
   --shadow-card: 0 1px 2px rgba(17, 17, 18, 0.03);
   --shadow-float: 0 2px 8px rgba(17, 17, 18, 0.08), 0 2px 16px rgba(17, 17, 18, 0.04);
+  --shadow-composer-focus: inset 0 0 0 1px rgba(17, 17, 18, 0.14), 0 4px 14px rgba(17, 17, 18, 0.10), 0 2px 20px rgba(17, 17, 18, 0.05);
   --shadow-glow: 0 0 0 3px rgba(0, 100, 212, 0.14);
 
   --avatar-from: #FFFFFF;
@@ -139,10 +141,12 @@
   --bubble-user-fg: #FFFFFF;
   --bubble-agent: #262628;
   --glass: rgba(56, 56, 56, 0.8);
+  --glass-border: rgba(255, 255, 255, 0.11);
 
   --shadow-dock: 0 6px 16px rgba(0, 0, 0, 0.36), 0 8px 32px rgba(0, 0, 0, 0.28);
   --shadow-card: none;
   --shadow-float: 0 2px 8px rgba(0, 0, 0, 0.24), 0 2px 16px rgba(0, 0, 0, 0.14);
+  --shadow-composer-focus: inset 0 0 0 1px rgba(255, 255, 255, 0.2), 0 4px 16px rgba(0, 0, 0, 0.34), 0 2px 24px rgba(0, 0, 0, 0.2);
   --shadow-glow: 0 0 0 3px rgba(75, 147, 255, 0.24);
 
   --avatar-from: #4A5568;
@@ -196,6 +200,11 @@
     background-image: none;
   }
 
+  input[type="search"]::-webkit-search-cancel-button {
+    -webkit-appearance: none;
+    appearance: none;
+  }
+
   .font-serif {
     font-family: var(--font-serif);
     font-optical-sizing: auto;
@@ -213,8 +222,12 @@
 }
 
 ::-webkit-scrollbar-thumb {
-  background: var(--border-strong);
+  background: var(--border-subtle);
   border-radius: 9999px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: var(--border-strong);
 }
 
 /* React Flow editorial overrides */
@@ -456,7 +469,7 @@
   background: var(--glass);
   -webkit-backdrop-filter: blur(36px);
   backdrop-filter: blur(36px);
-  box-shadow: var(--shadow-float);
+  box-shadow: inset 0 0 0 1px var(--glass-border), var(--shadow-float);
 }
 
 /* Chat bubbles. Percent cap keeps short bubbles from turning into ovals. */

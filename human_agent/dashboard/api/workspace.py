@@ -9,7 +9,7 @@ from typing import Any
 
 from human_agent.contracts import (
     ActiveTaskItem, ChatApproval, ChatReply, ChatTurn, EventKind, NeuralEvent,
-    display_command_summary, display_tool_path, restore_legacy_plan_feedback,
+    display_command_summary, display_tool_path, restore_legacy_plan_feedback, sanitize_tool_preview,
 )
 from human_agent.ports import GraphStore
 
@@ -54,12 +54,20 @@ def display_tool_step(entry: dict[str, Any], workspace: Path | None) -> dict[str
     else:
         detail = ""
     status = entry.get("status")
-    return {
+    projected: dict[str, Any] = {
         "id": entry["id"], "kind": "tool", "ts": entry.get("ts", ""),
         "tool": tool, "title": title, "detail": detail[:240],
         "status": "error" if status in ("error", "failed") else "running" if status == "running" else "done",
         **{key: entry[key] for key in ("step_id", "organ_name") if key in entry},
     }
+    if isinstance(entry.get("input"), str) and entry["input"].strip():
+        projected["input"] = sanitize_tool_preview(entry["input"], limit=1500)
+    if isinstance(entry.get("output"), str) and entry["output"].strip():
+        projected["output"] = sanitize_tool_preview(entry["output"], limit=3000)
+    duration = entry.get("duration_ms")
+    if isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0:
+        projected["duration_ms"] = duration
+    return projected
 
 
 def _display_activity(text: str, workspace: Path | None) -> str:

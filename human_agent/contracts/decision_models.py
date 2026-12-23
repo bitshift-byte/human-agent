@@ -73,12 +73,24 @@ class ActiveTaskItem:
     def upsert_tool_step(self, entry: dict[str, Any]) -> dict[str, Any]:
         for index, previous in enumerate(self.feed):
             if previous["id"] == entry["id"]:
-                entry = {**entry, "ts": previous["ts"], "detail": entry["detail"] or previous["detail"]}
-                self.feed[index] = entry
-                break
-        else:
-            self.feed.append(entry)
-            del self.feed[:-40]
+                merged = {
+                    **entry,
+                    "ts": previous["ts"],
+                    "detail": entry["detail"] or previous["detail"],
+                }
+                kept_input = entry.get("input") or previous.get("input")
+                kept_output = entry.get("output") or previous.get("output")
+                kept_duration = entry.get("duration_ms") if "duration_ms" in entry else previous.get("duration_ms")
+                if kept_input:
+                    merged["input"] = kept_input
+                if kept_output:
+                    merged["output"] = kept_output
+                if isinstance(kept_duration, int) and not isinstance(kept_duration, bool) and kept_duration >= 0:
+                    merged["duration_ms"] = kept_duration
+                self.feed[index] = merged
+                return merged
+        self.feed.append(entry)
+        del self.feed[:-40]
         return entry
 
 

@@ -109,9 +109,9 @@ from .skill_evolution_models import (
 from .skill_models import AgentSkillDocument, AgentSkillMetadata
 from .task_display import (
     DELIVERABLE_TEXT_LIMIT, LEGACY_PLAN_FEEDBACK_LIMIT, TaskTextFilter, compact_task_feedback, display_command_summary,
-    display_tool_path, has_internal_collaboration_path,
-    plan_completion_feedback, restore_legacy_plan_feedback, sanitize_deliverable_text, select_specialist_prose,
-    visible_task_text,
+    display_tool_path, format_tool_input, has_internal_collaboration_path,
+    plan_completion_feedback, restore_legacy_plan_feedback, sanitize_deliverable_text, sanitize_tool_preview,
+    select_specialist_prose, visible_task_text,
 )
 
 __all__ = [
@@ -269,6 +269,7 @@ __all__ = [
     "compact_task_feedback",
     "display_command_summary",
     "display_tool_path",
+    "format_tool_input",
     "has_internal_collaboration_path",
     "estimate_text_tokens",
     "explicit_habit_rule",
@@ -282,6 +283,7 @@ __all__ = [
     "plan_completion_feedback",
     "restore_legacy_plan_feedback",
     "sanitize_deliverable_text",
+    "sanitize_tool_preview",
     "scope_contains",
     "select_specialist_prose",
     "short_ascii_cues",

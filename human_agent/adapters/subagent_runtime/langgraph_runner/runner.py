@@ -7,6 +7,7 @@ import inspect
 import json
 import os
 import re
+import time
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 from typing import Any, Literal
@@ -31,8 +32,8 @@ from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_too
 from human_agent.adapters.subagent_runtime.command_sandbox import command_refusal
 from human_agent.contracts import (
     DocumentReview, ModelProfileCredentials, OrganRuntimeConfig, SubAgentRunOutput, TaskContextPack, TaskTextFilter,
-    display_command_summary, display_tool_path, estimate_text_tokens,
-    sanitize_deliverable_text, select_specialist_prose, visible_task_text,
+    display_command_summary, display_tool_path, estimate_text_tokens, format_tool_input,
+    sanitize_deliverable_text, sanitize_tool_preview, select_specialist_prose, visible_task_text,
 )
 from human_agent.core.dynamic_organs import effective_scope_paths
 
@@ -167,6 +168,7 @@ class _TaskProgress(AsyncCallbackHandler):
         self._writes: dict[UUID, str] = {}
         self._source_reads: dict[UUID, tuple[str, bool]] = {}
         self._tool_meta: dict[UUID, tuple[str, str, str]] = {}
+        self._tool_started: dict[UUID, float] = {}
         self._read_excerpts: dict[str, list[str]] = {}
         self._think = TaskTextFilter()
         self._saw_tool_chunk = False
@@ -268,28 +270,48 @@ class _TaskProgress(AsyncCallbackHandler):
 
         progress_text = f"正在{title}" + (f" · {detail}" if detail and detail != "." else "")
         self._tool_meta[run_id] = (tool_kind, title, detail)
+        self._tool_started[run_id] = time.monotonic()
         self._emit(progress_text)
         if self._emit_stream is not None:
+            input_preview = format_tool_input(name, args, self._workspace, limit=1500)
             self._emit_stream({
                 "kind": "tool_start", "id": str(run_id), "tool": tool_kind, "title": title, "detail": detail,
                 "status": "running",
+                **({"input": input_preview} if input_preview else {}),
             })
 
     async def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
         path = self._writes.pop(run_id, None)
         read = self._source_reads.pop(run_id, None)
         meta = self._tool_meta.pop(run_id, ("action", "使用工具", ""))
+        started = self._tool_started.pop(run_id, None)
+        duration_ms = max(0, int((time.monotonic() - started) * 1000)) if started is not None else None
         status_ok = getattr(output, "status", "success") == "success"
         command = output.artifact if meta[0] == "command" and isinstance(output, ToolMessage) else None
         display_ok = status_ok and (not isinstance(command, dict) or (command.get("executed") and command.get("exit_code") == 0))
+        content = getattr(output, "content", output)
         if self._emit_stream is not None:
+            if isinstance(content, list):
+                raw_out = "\n".join(
+                    str(block.get("text", block)) if isinstance(block, dict) else str(block)
+                    for block in content
+                )
+            elif content is None:
+                raw_out = ""
+            else:
+                raw_out = str(content)
+            if isinstance(command, dict) and command.get("exit_code") is not None:
+                header = f"[退出码 {command['exit_code']}]"
+                raw_out = f"{header}\n{raw_out}" if raw_out.strip() else header
+            output_preview = sanitize_tool_preview(raw_out, limit=3000)
             self._emit_stream({
                 "kind": "tool_end", "id": str(run_id), "tool": meta[0], "title": meta[1],
                 "detail": meta[2], "status": "done" if display_ok else "error",
+                **({"output": output_preview} if output_preview else {}),
+                **({"duration_ms": duration_ms} if duration_ms is not None else {}),
             })
         if not status_ok:
             return
-        content = getattr(output, "content", output)
         if read and isinstance(content, str):
             source, is_file = read
             if is_file:
@@ -315,10 +337,15 @@ class _TaskProgress(AsyncCallbackHandler):
         self._writes.pop(run_id, None)
         self._source_reads.pop(run_id, None)
         meta = self._tool_meta.pop(run_id, ("action", "使用工具", ""))
+        started = self._tool_started.pop(run_id, None)
+        duration_ms = max(0, int((time.monotonic() - started) * 1000)) if started is not None else None
         if self._emit_stream is not None:
+            error_preview = sanitize_tool_preview(str(error), limit=1500)
             self._emit_stream({
                 "kind": "tool_end", "id": str(run_id), "tool": meta[0], "title": meta[1],
                 "detail": meta[2], "status": "error",
+                **({"output": error_preview} if error_preview else {}),
+                **({"duration_ms": duration_ms} if duration_ms is not None else {}),
             })
         self._emit("工具遇到问题，正在检查")
 

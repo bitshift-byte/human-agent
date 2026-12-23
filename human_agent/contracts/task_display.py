@@ -256,3 +256,67 @@ def sanitize_deliverable_text(value: str, limit: int | None = DELIVERABLE_TEXT_L
             end = match.start()
             break
     return text[:end].rstrip() + ("…" if end < limit else "")
+
+
+_REDACTED = "[已脱敏]"
+_OUTSIDE_PATH = "[工作区外路径已隐藏]"
+_SECRET_QUERY_RE = re.compile(
+    r"([?&](?:api[_-]?key|access[_-]?token|auth[_-]?token|key|token|secret|password|passwd|auth|sig|signature)=)[^&\s#\"'<>]+",
+    re.I,
+)
+_SECRET_BEARER_RE = re.compile(r"\b(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}", re.I)
+_SECRET_SK_RE = re.compile(r"\bsk-[A-Za-z0-9_-]{12,}")
+_SECRET_FLAG_RE = re.compile(r"(--(?:api[-_]?key|token|secret|password|auth)(?:=|\s+))(\"[^\"]*\"|'[^']*'|\S+)", re.I)
+_SECRET_KV_RE = re.compile(
+    r"\b((?:OPENAI_API_KEY|API_KEY|ACCESS_TOKEN|AUTH_TOKEN|SECRET_KEY|CLIENT_SECRET|PASSWORD|TOKEN)\s*[=:]\s*)(\"[^\"]*\"|'[^']*'|\S+)",
+    re.I,
+)
+_PATH_ARG_KEYS = frozenset({"rel_path", "path", "source", "target_path"})
+_BODY_ARG_KEYS = frozenset({"content", "new_block", "old_block", "patch", "body", "note", "excerpt"})
+
+
+def sanitize_tool_preview(text: str, *, limit: int = 3000) -> str:
+    """Mask common credentials and bound a tool input/output preview for UI display."""
+    if not text:
+        return ""
+    cleaned = text.replace("\r\n", "\n").replace("\r", "\n")
+    cleaned = _SECRET_QUERY_RE.sub(lambda m: m.group(1) + _REDACTED, cleaned)
+    cleaned = _SECRET_BEARER_RE.sub(lambda m: m.group(1) + _REDACTED, cleaned)
+    cleaned = _SECRET_SK_RE.sub(_REDACTED, cleaned)
+    cleaned = _SECRET_FLAG_RE.sub(lambda m: m.group(1) + _REDACTED, cleaned)
+    cleaned = _SECRET_KV_RE.sub(lambda m: m.group(1) + _REDACTED, cleaned)
+    cleaned = cleaned.strip()
+    if not cleaned:
+        return ""
+    if len(cleaned) <= limit:
+        return cleaned
+    total = len(cleaned)
+    return f"{cleaned[:limit].rstrip()}\n…（已截断，共 {total} 字符）"
+
+
+def format_tool_input(
+    tool_name: str, args: dict[str, object], workspace: PurePath | None = None, *, limit: int = 1500,
+) -> str:
+    """Format tool arguments into a readable, redacted preview safe for UI display."""
+    if not args:
+        return ""
+    lines: list[str] = []
+    for key, raw_value in args.items():
+        if raw_value is None or raw_value == "":
+            continue
+        if isinstance(raw_value, str):
+            value = raw_value
+            if key in _PATH_ARG_KEYS and not value.startswith(("http://", "https://")):
+                scoped = display_tool_path(value, workspace if PurePath(value).is_absolute() else None)
+                if scoped:
+                    value = scoped
+                elif PurePath(value).is_absolute() or ".." in PurePath(value).parts or value.startswith("~"):
+                    value = _OUTSIDE_PATH
+            elif key in _BODY_ARG_KEYS and len(value) > 600:
+                value = f"{value[:600].rstrip()}\n…（已截断，共 {len(value)} 字符）"
+        else:
+            value = str(raw_value)
+            if len(value) > 400:
+                value = f"{value[:400].rstrip()}…"
+        lines.append(f"{key}: {value}")
+    return sanitize_tool_preview("\n".join(lines), limit=limit)

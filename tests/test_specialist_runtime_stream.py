@@ -98,8 +98,12 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual([entry["detail"] for entry in stream[::2]], ["docs/proposal.md", "", ".", "", "", "python3"])
             self.assertEqual([entry["id"] for entry in stream[::2]], [entry["id"] for entry in stream[1::2]])
             self.assertEqual(stream[-1]["status"], "error")
-            self.assertNotIn("private", str((stream, labels)))
-            self.assertNotIn("example.invalid", str((stream, labels)))
+            self.assertIn("rel_path: docs/proposal.md", stream[0]["input"])
+            self.assertIn("[工作区外路径已隐藏]", stream[2]["input"])
+            self.assertIn("[已脱敏]", stream[6]["input"])
+            self.assertIn("[退出码 2]", stream[-1]["output"])
+            self.assertNotIn("example.invalid", str(labels))
+            self.assertNotIn("private", str(labels))
 
     async def test_only_verified_final_prose_is_published_as_a_message(self):
         with tempfile.TemporaryDirectory() as directory:

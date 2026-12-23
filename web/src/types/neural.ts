@@ -88,6 +88,9 @@ export interface TaskFeedItem {
   detail: string;
   status: "running" | "done" | "error";
   ts: string;
+  input?: string;
+  output?: string;
+  duration_ms?: number;
   step_id?: string;
   organ_name?: string;
 }
