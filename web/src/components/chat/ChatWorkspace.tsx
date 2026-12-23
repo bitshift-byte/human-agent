@@ -110,6 +110,7 @@ export function ChatWorkspace({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const prependHeightRef = useRef<number | null>(null);
   const isNearBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const prevTurnsCountRef = useRef(turns.length);
   const drawerReturnFocus = useRef<HTMLElement | null>(null);
   const approvalJump = useRef<string | null>(null);
@@ -135,9 +136,12 @@ export function ChatWorkspace({
     const el = scrollerRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distance <= 96;
-    isNearBottomRef.current = near;
-    setShowJumpBottom(!near && el.scrollHeight > el.clientHeight + 160);
+    // Growing content and our own smooth scroll also move away from the end. Only scrolling up stops following.
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = el.scrollTop;
+    if (distance <= 96) isNearBottomRef.current = true;
+    else if (scrolledUp) isNearBottomRef.current = false;
+    setShowJumpBottom(!isNearBottomRef.current && el.scrollHeight > el.clientHeight + 160);
   }, []);
 
   const scrollToBottom = useCallback((smooth = false) => {
