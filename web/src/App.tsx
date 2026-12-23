@@ -59,6 +59,32 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
   }, [connectSSE]);
 
   useEffect(() => {
+    const onPopState = () => {
+      const query = new URLSearchParams(window.location.search);
+      const rawView = query.get("view");
+      const page = rawView === "neurons" || rawView === "settings" ? rawView : "chat";
+      const rawTab = query.get("tab");
+      const settingsTab =
+        rawTab === "agents" || rawTab === "mcp" || rawTab === "skills" || rawTab === "schedules" ||
+        rawTab === "memory" || rawTab === "im" || rawTab === "peers" || rawTab === "api"
+          ? rawTab
+          : "api";
+      const node = query.get("node");
+      const session = query.get("session");
+      useNeuralStore.setState((state) => ({
+        activePage: page,
+        settingsTab: page === "settings" ? settingsTab : state.settingsTab,
+        selectedNeuronId: page === "neurons" ? node : state.selectedNeuronId,
+      }));
+      if (session && session !== useNeuralStore.getState().activeSessionId) {
+        selectSession(session);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [selectSession]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();

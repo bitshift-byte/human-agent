@@ -188,16 +188,35 @@ export function ActionTooltip({
   align?: "start" | "center" | "end";
   children: React.ReactNode;
 }) {
+  const [open, setOpen] = React.useState(false);
   return (
-    <TooltipPrimitive.Root delayDuration={250}>
-      <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
+    <TooltipPrimitive.Root
+      open={open}
+      onOpenChange={setOpen}
+      delayDuration={250}
+      disableHoverableContent
+    >
+      <TooltipPrimitive.Trigger
+        asChild
+        onPointerDown={() => setOpen(false)}
+        onClick={() => setOpen(false)}
+        onFocus={(e) => {
+          // Only show tooltip on keyboard focus-visible, never on programmatic focus restore.
+          if (!e.currentTarget.matches(":focus-visible")) {
+            e.preventDefault();
+            setOpen(false);
+          }
+        }}
+      >
+        {children}
+      </TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
         <TooltipPrimitive.Content
           side={side}
           align={align}
           sideOffset={8}
           collisionPadding={12}
-          className="z-50 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] shadow-[var(--shadow-dock)]"
+          className="pointer-events-none z-50 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] shadow-[var(--shadow-dock)]"
         >
           <span>{label}</span>
           {shortcut ? <Kbd>{shortcut}</Kbd> : null}

@@ -136,11 +136,45 @@ def source_matches(source: str, target: str) -> bool:
     return path_is(source, target)
 
 
-def has_source_identity(source: str, label: str) -> bool:
-    name = PurePosixPath(source).stem
+_BOILERPLATE_FILENAMES = frozenset({
+    "readme.md", "agents.md", "handoff.md",
+    "supervisor.log", "neural_events.jsonl", "dashboard_process.log",
+})
+_HEADING_DECORATION = re.compile(r"^[#*\s>`【《「『]+|[*\s`】》」』]+$")
+_TITLE_PREFIX = re.compile(r"^(?:title|标题)\s*[：:]\s*", re.I)
+
+
+def _source_identity_candidates(label: str) -> list[str]:
+    candidates: list[str] = []
     title = re.split(r"(?:以及|和|或|及|中的|的)", label, maxsplit=1)[0]
-    expected = _SOURCE_SUFFIX.sub("", title.strip("《》「」 `"))
-    return len(expected) >= 2 and expected.casefold() in name.casefold()
+    first = _SOURCE_SUFFIX.sub("", title.strip("《》「」『』 `"))
+    if len(first) >= 2:
+        candidates.append(first)
+    for quoted in re.findall(r"[《「『]([^\n》」』]+)[》」』]", label):
+        cleaned = _SOURCE_SUFFIX.sub("", quoted.strip(" `"))
+        if len(cleaned) >= 2 and cleaned not in candidates:
+            candidates.append(cleaned)
+    return candidates
+
+
+def has_source_identity(source: str, label: str, excerpts: Collection[str] = ()) -> bool:
+    candidates = _source_identity_candidates(label)
+    if not candidates:
+        return False
+    name = PurePosixPath(source).stem.casefold()
+    if any(candidate.casefold() in name for candidate in candidates):
+        return True
+    if not excerpts or PurePosixPath(source).name.casefold() in _BOILERPLATE_FILENAMES:
+        return False
+    for excerpt in excerpts:
+        nonempty_lines = [line.strip() for line in excerpt.splitlines() if line.strip()][:5]
+        for raw_line in nonempty_lines:
+            cleaned = _TITLE_PREFIX.sub("", _HEADING_DECORATION.sub("", raw_line)).strip().casefold()
+            if not cleaned:
+                continue
+            if any(candidate.casefold() in cleaned for candidate in candidates):
+                return True
+    return False
 
 
 def directory_references(text: str) -> set[str]:

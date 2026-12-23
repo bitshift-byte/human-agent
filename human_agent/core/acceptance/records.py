@@ -11,9 +11,9 @@ _PERIOD = rf"本月|上月|上年同月|去年同期|去年同月|{MONTH}"
 _NUMBER = r"[-+]?(?:[0-9]{1,3}(?:,[0-9]{3}){1,5}|[0-9]{1,18})(?:\.[0-9]{1,8})?"
 _VALUE = re.compile(rf"\s*(?P<value>{_NUMBER})\s*(?P<unit>万元|元|件|个|吨|公斤|[%％])?\s*")
 _CLAUSE = re.compile(
-    rf"\s*(?:[-*]\s+)?(?P<entity>{REGION})?\s*(?:地区)?\s*[：:]?\s*"
-    rf"(?P<period>{_PERIOD})?\s*(?P<metric>销售额|金额|结存量|库存量)?\s*[：:]?\s*"
-    rf"(?P<after>{_PERIOD})?\s*(?:(?P<ratio>环比|同比)(?:增长率|变化率|涨幅)?)?\s*"
+    rf"\s*(?:[-*]\s+)?(?P<lead_period>{_PERIOD})?\s*(?P<entity>{REGION})?\s*(?:地区)?\s*[：:]?\s*"
+    rf"(?P<period>{_PERIOD})?\s*[：:]?\s*(?P<metric>销售额|金额|结存量|库存量)?\s*[：:]?\s*"
+    rf"(?P<after>{_PERIOD})?\s*(?:(?P<ratio>环比|同比)(?:增长率|变化率|涨幅)?)?\s*[：:]?\s*"
     r"(?P<direction>增长|上涨|增加|下降|减少|下跌)?\s*(?:为|是|达|[：:=])?\s*"
 )
 CITATION = re.compile(r"\[([^\[\]\s:]+):[Ll]?([1-9]\d{0,5})\]")
@@ -104,13 +104,48 @@ def _record(spec, entity, period, field, raw, start, line, *, column="", unit=""
                   start + match.start("value"), start + match.end("value"), column, direction, refs)
 
 
+_TRAILING_PAREN = re.compile(r"[（(]([^（）()]+)[）)]\s*$")
+
+
+def _parse_single_clause(spec, clause, clause_offset, line, number, line_offset, entity, period, refs, *, source):
+    prefix = _CLAUSE.match(clause)
+    seen_periods = [p for p in (prefix["lead_period"], prefix["period"], prefix["after"]) if p]
+    if len(seen_periods) > 1:
+        raise ValueError("期间不唯一")
+    if prefix["entity"]:
+        entity, period = prefix["entity"], ""
+    elif not (seen_periods or prefix["ratio"]):
+        raise ValueError("无法唯一定位对象和期间")
+    field = {"同比": "yoy", "环比": "mom"}.get(prefix["ratio"], "number")
+    period = (seen_periods[0] if seen_periods else "") or period or spec["period"]
+    if prefix["metric"] and prefix["metric"] not in spec["metric_names"]:
+        raise ValueError("指标不匹配")
+    direction = prefix["direction"]
+    if field == "number" and direction:
+        raise ValueError("变化量不能作为本期金额")
+    if source and prefix["entity"] and field == "number":
+        if not prefix["metric"] or not seen_periods:
+            raise ValueError("来源缺少指标名称或期间")
+    sign = -1 if direction in ("下降", "减少", "下跌") else 1 if direction else 0
+    rel_start = clause_offset - line_offset
+    local_refs = tuple(f"{m[1]}:L{m[2]}" for m in CITATION.finditer(line, rel_start, rel_start + len(clause)))
+    return (
+        _record(spec, entity, period, field, clause[prefix.end():],
+                clause_offset + prefix.end(), number, direction=sign, refs=local_refs or refs),
+        entity,
+        period,
+    )
+
+
 def _clauses(spec, line, number, offset, *, source):
     refs = tuple(f"{m[1]}:L{m[2]}" for m in CITATION.finditer(line))
     body = CITATION.sub(lambda m: " " * len(m[0]), line)
+    # Strip Markdown emphasis/backtick markers with equal-length spaces to preserve offsets.
+    body = re.sub(r"\*\*|__|`|~~", lambda m: " " * len(m[0]), body)
     entity, period = "", ""
     # ASCII commas separating clauses are distinct from thousands separators.
     body = re.sub(r",(?=\s*(?:" + REGION + r"|本月|上月|上年同月|环比|同比))", "，", body)
-    for piece in re.finditer(r"[^，。；;、]+", body):
+    for piece in re.finditer(r"[^，。；;、|｜]+", body):
         clause = piece[0]
         if not re.search(r"\d", clause):
             if (spec.get("enhanced") and not source
@@ -125,27 +160,24 @@ def _clauses(spec, line, number, offset, *, source):
             continue
         if source and re.fullmatch(r"\s*(?:促销|活动)日期[：: ]*\d{4}[-/]\d{1,2}[-/]\d{1,2}\s*", clause):
             continue
-        prefix = _CLAUSE.match(clause)
-        if prefix["period"] and prefix["after"]:
-            raise ValueError("期间不唯一")
-        if prefix["entity"]:
-            entity, period = prefix["entity"], ""
-        elif not (prefix["period"] or prefix["after"] or prefix["ratio"]):
-            raise ValueError("无法唯一定位对象和期间")
-        field = {"同比": "yoy", "环比": "mom"}.get(prefix["ratio"], "number")
-        period = prefix["period"] or prefix["after"] or period or spec["period"]
-        if prefix["metric"] and prefix["metric"] not in spec["metric_names"]:
-            raise ValueError("指标不匹配")
-        direction = prefix["direction"]
-        if field == "number" and direction:
-            raise ValueError("变化量不能作为本期金额")
-        if source and prefix["entity"] and field == "number":
-            if not prefix["metric"] or not (prefix["period"] or prefix["after"]):
-                raise ValueError("来源缺少指标名称或期间")
-        sign = -1 if direction in ("下降", "减少", "下跌") else 1 if direction else 0
-        local_refs = tuple(f"{m[1]}:L{m[2]}" for m in CITATION.finditer(line, piece.start(), piece.end()))
-        yield _record(spec, entity, period, field, clause[prefix.end():],
-                      offset + piece.start() + prefix.end(), number, direction=sign, refs=local_refs or refs)
+        paren = _TRAILING_PAREN.search(clause)
+        if paren and re.search(r"\d", clause[:paren.start()]):
+            main_clause = clause[:paren.start()]
+            inner_clause = paren.group(1)
+            main_rec, entity, period = _parse_single_clause(
+                spec, main_clause, offset + piece.start(), line, number, offset, entity, period, refs, source=source,
+            )
+            yield main_rec
+            inner_rec, _, _ = _parse_single_clause(
+                spec, inner_clause, offset + piece.start() + paren.start(1), line, number, offset,
+                entity, "", refs, source=source,
+            )
+            yield inner_rec
+            continue
+        rec, entity, period = _parse_single_clause(
+            spec, clause, offset + piece.start(), line, number, offset, entity, period, refs, source=source,
+        )
+        yield rec
 
 
 def _csv_cells(line):

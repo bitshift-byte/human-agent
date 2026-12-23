@@ -223,7 +223,7 @@ async def _delete_session(server: DashboardServer, writer: asyncio.StreamWriter,
             kept = [ev for ev in events if ev["payload"].get("session_id") != session_id]
             events.clear()
             events.extend(kept)
-        for drafts in (server._reply_drafts, server._task_drafts, server._task_thinking):
+        for drafts in (server._reply_drafts, server._reply_thinking, server._task_drafts, server._task_thinking):
             for key in list(drafts):
                 if key[0] == session_id:
                     drafts.pop(key)

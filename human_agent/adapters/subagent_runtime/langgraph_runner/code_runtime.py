@@ -17,7 +17,7 @@ from human_agent.ports import SubAgentRuntime, WorktreeError, WorktreeManagerPor
 from ..builtin_tools import bind_file_readback
 from ..command_sandbox import CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command
 from ..worktree_artifacts import save_worktree_patch
-from .targets import output_paths
+from .targets import file_references, output_paths
 from .regression import RegressionSuite
 from human_agent.core.acceptance import regression_checks
 
@@ -85,11 +85,18 @@ class BuiltinCodeRuntime:
         if ticket.expected_result == "inspect" and requested_outputs and not ticket.defer_merge_approval:
             ticket = replace(ticket, expected_result="file")
         writes = ticket.expected_result in {"file", "code_change"} and not ticket.read_only
-        if (
-            writes and not ticket.require_isolated_write and ticket.expected_result == "file" and not spec
-            and requested_outputs and all(path.startswith(("data/artifacts/", "data/logs/")) for path in requested_outputs)
-        ):
-            scoped = replace(ticket, scope_paths=sorted(requested_outputs))
+        artifact_prefixes = ("data/artifacts/", "data/logs/")
+        artifact_targets: set[str] = set()
+        if not spec and not ticket.require_isolated_write and not ticket.requirements.get("regression_required"):
+            all_refs = file_references(ticket.user_request, include_explicit_paths=True)
+            if requested_outputs and all(path.startswith(artifact_prefixes) for path in requested_outputs):
+                artifact_targets = requested_outputs
+            elif all_refs and all(path.startswith(artifact_prefixes) for path in all_refs):
+                artifact_targets = all_refs
+            elif ticket.scope_paths and all(path.startswith(artifact_prefixes) for path in ticket.scope_paths):
+                artifact_targets = set(ticket.scope_paths)
+        if writes and artifact_targets and ticket.expected_result in {"file", "code_change"}:
+            scoped = replace(ticket, scope_paths=sorted(artifact_targets))
             return await self._run_model(scoped, skill, None, writable=True)
         if writes and not self._allow_project_writes:
             if ticket.expected_result == "file" and spec is None and not ticket.require_isolated_write:

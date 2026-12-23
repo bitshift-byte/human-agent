@@ -79,7 +79,10 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
           <Button
             variant="ghost"
             size="icon"
-            onClick={() => setLeftSidebarOpen((v) => !v)}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              setLeftSidebarOpen((v) => !v);
+            }}
             aria-label="切换左侧栏"
           >
             <PanelLeft className="h-4 w-4" strokeWidth={1.75} />
@@ -208,7 +211,10 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
           <Button
             variant="ghost"
             size="icon"
-            onClick={toggleTheme}
+            onClick={(e) => {
+              e.currentTarget.blur();
+              toggleTheme();
+            }}
             aria-label="切换主题"
           >
             {theme === "dark" ? (
@@ -227,7 +233,10 @@ export function TopBar({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () =
               aria-label="工作台面板"
               aria-expanded={rightInspectorOpen}
               data-right-inspector-trigger
-              onClick={() => setRightInspectorOpen((v) => !v)}
+              onClick={(e) => {
+                e.currentTarget.blur();
+                setRightInspectorOpen((v) => !v);
+              }}
               className={cn(
                 "h-8 px-2.5 gap-1.5",
                 !rightInspectorOpen && "text-[var(--fg-secondary)]"

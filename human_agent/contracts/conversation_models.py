@@ -157,6 +157,7 @@ class ChatTurn:
     approvals: list[ChatApproval] = field(default_factory=list)
     attachments: list[dict[str, Any]] = field(default_factory=list)
     metrics: dict[str, Any] = field(default_factory=dict)
+    thinking_text: str = ""
 
     @property
     def effective_text(self) -> str:
