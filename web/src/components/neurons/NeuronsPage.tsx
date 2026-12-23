@@ -206,7 +206,7 @@ export function NeuronsPage() {
                         layoutId="neurons-subview-pill"
                         transition={{ type: "spring", stiffness: 460, damping: 36 }}
                         aria-hidden="true"
-                        className="absolute inset-0 rounded-full bg-[var(--bg-surface)] shadow-[var(--shadow-float)] dark:bg-[var(--bg-container-high)]"
+                        className="absolute inset-0 rounded-full bg-[var(--bg-segment)] shadow-[var(--shadow-float)]"
                       />
                     )}
                     <Icon className={cn("relative z-10 h-3.5 w-3.5", active && "text-[var(--accent-primary)]")} />

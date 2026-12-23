@@ -170,7 +170,7 @@ export function RightInspector({
                       layoutId={`${uniqueId}-active-tab`}
                       transition={{ duration: 0.18, ease: [0.4, 0, 0.2, 1] }}
                       aria-hidden="true"
-                      className="absolute inset-0 rounded-full bg-[var(--bg-surface)] shadow-[var(--shadow-float)] dark:bg-[var(--bg-container-high)]"
+                      className="absolute inset-0 rounded-full bg-[var(--bg-segment)] shadow-[var(--shadow-float)]"
                     />
                   )}
                   <span className="relative flex items-center gap-1.5">

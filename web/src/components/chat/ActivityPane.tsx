@@ -21,7 +21,6 @@ import type { UserScheduleItem } from "@/types/neural";
 
 const RECENT_LIMIT = 6;
 const SCHEDULE_LIMIT = 3;
-const ACTIVE_STATUSES = new Set(["running", "held", "needs_input"]);
 
 function TaskStatusIcon({ status }: { status: string }) {
   const className = "size-[18px]";
@@ -42,12 +41,14 @@ function TaskRow({ task, turn }: TaskSelection) {
     <PanelRow
       icon={<TaskStatusIcon status={task.status} />}
       title={request || task.organ_name}
-      detail={task.status === "running" ? describeRunningTask(task) : task.organ_name}
-      meta={[
-        status,
-        task.started_at && formatRelativeTime(task.started_at),
-        artifacts > 0 && `${artifacts} 份产物`,
-      ].filter(Boolean).join(" · ")}
+      detail={task.status === "running"
+        ? describeRunningTask(task)
+        : [
+            task.organ_name,
+            task.status !== "completed" && status,
+            task.started_at && formatRelativeTime(task.started_at),
+            artifacts > 0 && `${artifacts} 份产物`,
+          ].filter(Boolean).join(" · ")}
       onClick={() => openSpecialistTask(task.task_id)}
     />
   );
@@ -93,8 +94,12 @@ export function ActivityPane({ visible }: { visible: boolean }) {
 
   const tasks = useMemo(() => getSessionTasks(turns, tasksById), [turns, tasksById]);
   const running = tasks.filter(({ task }) => task.status === "running");
-  const waiting = tasks.filter(({ task }) => ACTIVE_STATUSES.has(task.status) && task.status !== "running");
-  const recent = tasks.filter(({ task }) => !ACTIVE_STATUSES.has(task.status));
+  // A question stops waiting once the chat has moved on, matching the composer hint and the presence text.
+  const latestTurnId = turns.at(-1)?.id;
+  const waiting = tasks.filter(({ task, turn }) =>
+    task.status === "held" || (task.status === "needs_input" && turn.id === latestTurnId)
+  );
+  const recent = tasks.filter((item) => item.task.status !== "running" && !waiting.includes(item));
   const shownRecent = showAll ? recent : recent.slice(0, RECENT_LIMIT);
 
   return (
@@ -126,12 +131,12 @@ export function ActivityPane({ visible }: { visible: boolean }) {
             {failed ? "暂时读不到定时任务。" : "还没有定时任务。可以让它每天固定时间替你做一件事。"}
           </p>
         )}
-        <Button variant="ghost" size="sm" onClick={() => openSettingsTab("schedules")}>
+        <Button variant="ghost" size="sm" className="-ml-1.5" onClick={() => openSettingsTab("schedules")}>
           {upcoming.length > 0 ? "查看所有定时任务" : "添加定时任务"}
         </Button>
       </PanelSection>
 
-      <PanelSection title="最近完成" count={recent.length || undefined}>
+      <PanelSection title="最近任务" count={recent.length || undefined}>
         {shownRecent.map((item) => <TaskRow key={item.task.task_id} {...item} />)}
         {recent.length === 0 && (
           <p className="px-2 text-[13px] leading-5 text-[var(--fg-secondary)]">
@@ -139,7 +144,7 @@ export function ActivityPane({ visible }: { visible: boolean }) {
           </p>
         )}
         {recent.length > RECENT_LIMIT && (
-          <Button variant="ghost" size="sm" aria-expanded={showAll} onClick={() => setShowAll((v) => !v)}>
+          <Button variant="ghost" size="sm" className="-ml-1.5" aria-expanded={showAll} onClick={() => setShowAll((v) => !v)}>
             {showAll ? "收起" : `查看全部 ${recent.length} 项`}
           </Button>
         )}
