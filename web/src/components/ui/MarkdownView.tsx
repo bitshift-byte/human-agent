@@ -500,7 +500,7 @@ export function MarkdownView({
           );
         }
         return (
-          <code className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--fg-primary)] break-words">
+          <code className="rounded-[5px] bg-[var(--bg-elevated)] px-1 py-px font-mono text-[0.88em] text-[var(--fg-primary)] break-words">
             {children}
           </code>
         );
