@@ -133,6 +133,18 @@ export function SpecialistInlineCard({
   const draftText = resultText ? "" : drafts?.[currentStep?.step_id ?? ""] ?? "";
   const displayedAnswer = resultText || draftText;
   const isAnswerStreaming = Boolean(!resultText && draftText && running);
+  const replyAlreadyShownBelow = Boolean(
+    !running &&
+      !currentStep &&
+      task.status !== "failed" &&
+      displayedAnswer.trim() &&
+      turn.extraReplies?.some(
+        (reply) =>
+          reply.task_id === task.task_id &&
+          !reply.approval_id &&
+          (reply.preview_text ?? reply.text).trim() === displayedAnswer.trim()
+      )
+  );
 
   const thinkingText = currentStep
     ? liveThinking?.[currentStep.step_id] || task.step_thinking?.[currentStep.step_id] || ""
@@ -148,7 +160,6 @@ export function SpecialistInlineCard({
   const hasFollowups = followups.some((attempt) => attempt.round > 0);
   const statusMeta = STATUS[task.status] ?? { label: task.status, tone: "neutral" as const };
   const started = Date.parse(task.started_at ?? "");
-  const stepCount = isOrchestration ? steps.length : entries.length;
 
   useEffect(() => {
     if (!expanded || !running) return;
@@ -171,7 +182,7 @@ export function SpecialistInlineCard({
     ? summarizeLine(task.one_line_status || taskResult) || "已完成"
     : summarizeLine(task.one_line_status) || statusMeta.label;
 
-  const iconClass = "h-3.5 w-3.5 shrink-0";
+  const iconClass = "size-[18px] shrink-0";
   const statusIcon = running ? (
     <Loader2 aria-hidden className={cn(iconClass, "motion-safe:animate-spin text-[var(--accent-primary)]")} />
   ) : task.status === "completed" ? (
@@ -224,55 +235,40 @@ export function SpecialistInlineCard({
       data-specialist-task-id={task.task_id}
       data-specialist-expanded={expanded ? "true" : "false"}
       className={cn(
-        "overflow-hidden rounded-2xl border bg-[var(--bg-surface)] shadow-[var(--shadow-card)] transition-colors duration-150",
-        running
-          ? "live-scanline border-[var(--accent-primary)]/45 border-l-2 border-l-[var(--accent-primary)]"
-          : task.status === "completed"
-          ? "border-[var(--border-subtle)] border-l-2 border-l-[var(--status-ok)] hover:border-[var(--border-strong)]"
-          : task.status === "held" || task.status === "needs_input"
-          ? "border-[var(--status-warn)]/40 border-l-2 border-l-[var(--status-warn)]"
-          : task.status === "failed" || task.status === "rejected"
-          ? "border-[var(--status-danger)]/40 border-l-2 border-l-[var(--status-danger)]"
-          : "border-[var(--border-subtle)] hover:border-[var(--border-strong)]"
+        "overflow-hidden rounded-[22px] bg-[var(--bg-recessed)]",
+        running && "live-scanline"
       )}
     >
-      {/* Persistent Accordion Header (actions sit outside <button> for valid HTML/a11y) */}
-      <div className="group flex w-full min-w-0 items-center gap-1 pr-2 transition-colors hover:bg-[var(--bg-sidebar)]/60">
+      {/* Actions sit outside the toggle: a button cannot contain buttons. */}
+      <div className="flex w-full min-w-0 items-center gap-1 pr-3 transition-colors hover:bg-[var(--bg-hover)]">
         <button
           type="button"
           aria-expanded={expanded}
           onClick={toggleExpanded}
-          className="flex min-w-0 flex-1 items-center gap-2.5 py-2.5 pl-3.5 pr-1 text-left text-xs focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] cursor-pointer"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2.5 pl-3 pr-1 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
         >
-          {statusIcon}
-          <span className="min-w-0 shrink-0 truncate text-[13px] font-semibold text-[var(--fg-primary)]">
-            {task.organ_status === "trial" ? "试用专员 · " : ""}
-            {task.organ_name}
+          <span className="grid size-10 shrink-0 place-items-center rounded-[10px] bg-[var(--bg-container-high)]">
+            {statusIcon}
           </span>
-          <Badge tone={statusMeta.tone} pulse={running} className="shrink-0">
-            {statusMeta.label}
-          </Badge>
-          {hasFollowups && (
-            <span className="shrink-0 rounded-full bg-[var(--bg-elevated)] px-2 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)]">
-              已追派
+          <span className="min-w-0 flex-1">
+            <span className="flex min-w-0 items-center gap-2">
+              <span className="truncate text-sm font-medium leading-5">
+                {task.organ_status === "trial" ? "试用专员 · " : ""}
+                {task.organ_name}
+              </span>
+              {task.status !== "completed" && (
+                <Badge tone={statusMeta.tone} className="shrink-0">{statusMeta.label}</Badge>
+              )}
+              {hasFollowups && <Badge tone="neutral" className="shrink-0">已追派</Badge>}
+              {running && Number.isFinite(started) && <ElapsedTime key={started} started={started} />}
             </span>
-          )}
-          <span className="min-w-0 flex-1 truncate text-[12px] text-[var(--fg-secondary)]">
-            {headerSummary}
+            <span className="flex min-w-0 items-center gap-2 text-[13px] leading-[18px] text-[var(--fg-secondary)]">
+              <span className="min-w-0 truncate">{headerSummary}</span>
+              {!expanded && displayedPaths.length > 0 && (
+                <span className="shrink-0 tabular-nums text-[var(--status-ok-ink)]">{displayedPaths.length} 份产物</span>
+              )}
+            </span>
           </span>
-
-          {running && Number.isFinite(started) && <ElapsedTime key={started} started={started} />}
-
-          {!expanded && stepCount > 0 && (
-            <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-[var(--fg-muted)] sm:inline">
-              {stepCount} 步
-            </span>
-          )}
-          {!expanded && displayedPaths.length > 0 && (
-            <span className="hidden shrink-0 font-mono text-[11px] tabular-nums text-[var(--status-ok)] sm:inline">
-              {displayedPaths.length} 产物
-            </span>
-          )}
         </button>
 
         <div className="flex shrink-0 items-center gap-1">
@@ -281,7 +277,7 @@ export function SpecialistInlineCard({
               type="button"
               aria-label="停止任务"
               onClick={(e) => void stopTask(e)}
-              className="inline-flex shrink-0 items-center gap-1 rounded-md border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-2 py-0.5 text-[11px] font-medium text-[var(--status-danger-ink)] hover:opacity-90 cursor-pointer"
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--status-danger-soft)] px-3 text-xs font-medium text-[var(--status-danger-ink)] transition hover:brightness-95"
             >
               <Square className="h-2.5 w-2.5 fill-current" />
               <span>{stopping ? "停止中" : "停止"}</span>
@@ -292,7 +288,7 @@ export function SpecialistInlineCard({
             <button
               type="button"
               onClick={() => openBoard(task.task_id, false)}
-              className="hidden shrink-0 rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] px-2 py-0.5 text-[11px] font-medium text-[var(--fg-primary)] transition hover:border-[var(--accent-primary)] hover:text-[var(--accent-primary)] sm:inline-flex cursor-pointer"
+              className="hidden h-7 shrink-0 cursor-pointer items-center rounded-full bg-[var(--bg-container-high)] px-3 text-xs font-medium transition hover:brightness-95 sm:inline-flex dark:hover:brightness-125"
             >
               协作看板
             </button>
@@ -303,7 +299,7 @@ export function SpecialistInlineCard({
             title="在右侧工作台展开"
             aria-label="在右侧工作台展开"
             onClick={() => openSpecialistTask(task.task_id)}
-            className="hidden rounded-md p-1 text-[var(--fg-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] sm:inline-flex cursor-pointer"
+            className="hidden size-7 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] sm:grid"
           >
             <PanelRightOpen className="size-3.5" aria-hidden="true" />
           </button>
@@ -312,9 +308,8 @@ export function SpecialistInlineCard({
             type="button"
             aria-label={expanded ? "收起专员过程" : "展开专员过程"}
             onClick={toggleExpanded}
-            className="inline-flex shrink-0 items-center gap-0.5 rounded-md px-1.5 py-1 text-[11.5px] font-medium text-[var(--fg-muted)] hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] cursor-pointer"
+            className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
           >
-            <span className="hidden sm:inline">{expanded ? "收起" : "展开"}</span>
             <ChevronDown
               className={cn(
                 "size-4 transition-transform duration-200",
@@ -335,9 +330,9 @@ export function SpecialistInlineCard({
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
             transition={{ duration: 0.22, ease: "easeOut" }}
-            className="overflow-hidden border-t border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/40"
+            className="overflow-hidden"
           >
-            <div className="space-y-3 p-3.5 text-xs">
+            <div className="space-y-2.5 px-3 pb-3 pt-1 text-xs">
               {/* Orchestration step switcher pills */}
               {isOrchestration && (
                 <div className="flex flex-wrap items-center gap-1.5" aria-label="编排步骤">
@@ -345,10 +340,10 @@ export function SpecialistInlineCard({
                     type="button"
                     onClick={() => setSelectedStepId("")}
                     className={cn(
-                      "rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer",
+                      "cursor-pointer rounded-full px-3 py-1 text-xs font-medium transition",
                       !currentStep
-                        ? "border-[var(--accent-primary)]/45 bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
-                        : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                        ? "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
+                        : "bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                     )}
                   >
                     总览
@@ -369,10 +364,10 @@ export function SpecialistInlineCard({
                         type="button"
                         onClick={() => setSelectedStepId(step.step_id)}
                         className={cn(
-                          "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition cursor-pointer",
+                          "inline-flex items-center gap-1.5 rounded-full px-3 py-1 text-xs font-medium transition cursor-pointer",
                           activeStep
-                            ? "border-[var(--accent-primary)]/45 bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
-                            : "border-[var(--border-subtle)] bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                            ? "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
+                            : "bg-[var(--bg-surface)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                         )}
                       >
                         <span className={cn("font-mono text-[10px]", stepTone)}>
@@ -389,7 +384,7 @@ export function SpecialistInlineCard({
               {(thinkingText || hasThinkingFallback) && (
                 <section
                   aria-label="思考过程"
-                  className="rounded-xl border border-[var(--border-subtle)] border-l-2 border-l-[var(--accent-primary)]/60 bg-[var(--bg-recessed)]/75 px-3 py-2.5 space-y-1.5"
+                  className="rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3 space-y-1.5"
                 >
                   <div className="flex items-center justify-between gap-2 text-[11px]">
                     <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
@@ -421,7 +416,7 @@ export function SpecialistInlineCard({
               {hasFollowups && (
                 <section
                   aria-label="大脑复核与追派"
-                  className="space-y-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5"
+                  className="space-y-1.5 rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3"
                 >
                   <h4 className="text-[11px] font-semibold text-[var(--fg-primary)]">复核与追派</h4>
                   <ol className="space-y-1.5 border-l border-[var(--border-subtle)] pl-2.5">
@@ -448,7 +443,7 @@ export function SpecialistInlineCard({
               {entries.length > 0 && (
                 <section
                   aria-label="执行步骤"
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-2.5 space-y-2"
+                  className="rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3 space-y-2"
                 >
                   <div className="flex items-center justify-between text-[11px]">
                     <h4 className="font-semibold text-[var(--fg-primary)]">
@@ -521,10 +516,10 @@ export function SpecialistInlineCard({
               )}
 
               {/* Model Live Streaming / Final Output */}
-              {displayedAnswer && (
+              {displayedAnswer && !replyAlreadyShownBelow && (
                 <section
                   aria-label="模型回答"
-                  className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] overflow-hidden"
+                  className="overflow-hidden rounded-2xl bg-[var(--bg-surface)]"
                 >
                   <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px]">
                     <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">

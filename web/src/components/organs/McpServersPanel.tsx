@@ -117,7 +117,7 @@ export function McpServersPanel() {
   return (
     <section className="space-y-4">
       {/* Header & Action */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-sidebar)] px-4 py-3">
         <div className="space-y-0.5">
           <p className="text-sm font-semibold text-[var(--fg-primary)]">外部 MCP 工具服务（按需渐进式发现）</p>
           <p className="text-xs text-[var(--fg-secondary)]">
@@ -182,7 +182,7 @@ export function McpServersPanel() {
               value={serverId}
               onChange={(e) => setServerId(e.target.value)}
               placeholder="github_mcp"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             />
           </label>
           <label className="space-y-1.5 text-xs">
@@ -191,7 +191,7 @@ export function McpServersPanel() {
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
               placeholder="GitHub 工具"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-sm text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             />
           </label>
           <label className="space-y-1.5 text-xs">
@@ -199,7 +199,7 @@ export function McpServersPanel() {
             <select
               value={transport}
               onChange={(e) => setTransport(e.target.value as "stdio" | "streamable_http")}
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-sm text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-sm text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             >
               <option value="stdio">stdio（本地子进程）</option>
               <option value="streamable_http">streamable_http（远程 HTTP/HTTPS）</option>
@@ -211,7 +211,7 @@ export function McpServersPanel() {
               value={readOnlyTools}
               onChange={(e) => setReadOnlyTools(e.target.value)}
               placeholder="list_issues, get_file"
-              className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             />
           </label>
           {transport === "stdio" ? (
@@ -223,7 +223,7 @@ export function McpServersPanel() {
                   value={command}
                   onChange={(e) => setCommand(e.target.value)}
                   placeholder="npx"
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
               </label>
               <label className="space-y-1.5 text-xs">
@@ -232,7 +232,7 @@ export function McpServersPanel() {
                   value={argsText}
                   onChange={(e) => setArgsText(e.target.value)}
                   placeholder="-y @modelcontextprotocol/server-filesystem ."
-                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
               </label>
             </>
@@ -244,7 +244,7 @@ export function McpServersPanel() {
                 value={url}
                 onChange={(e) => setUrl(e.target.value)}
                 placeholder="https://example.com/mcp"
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-sm text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
               />
             </label>
           )}
@@ -368,7 +368,7 @@ export function McpServersPanel() {
                 )}
 
                 {status && status.tools.length > 0 && toolsOpen && (
-                  <div className="flex flex-wrap gap-1.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+                  <div className="flex flex-wrap gap-1.5 rounded-xl bg-[var(--bg-sidebar)] p-3">
                     {status.tools.map((tool) => (
                       <span
                         key={tool.name}

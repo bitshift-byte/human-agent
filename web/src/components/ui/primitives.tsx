@@ -5,25 +5,25 @@ import { cva, type VariantProps } from "class-variance-authority";
 import { cn } from "@/lib/utils";
 
 const buttonVariants = cva(
-  "inline-flex items-center justify-center gap-1.5 rounded-lg font-medium transition-all duration-150 ease-out active:scale-[0.98] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/40 disabled:pointer-events-none disabled:opacity-45 cursor-pointer select-none",
+  "inline-flex items-center justify-center gap-1.5 rounded-full font-medium whitespace-nowrap transition-[background-color,color,filter,opacity] duration-150 ease-in-out focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[var(--accent-primary)]/50 disabled:pointer-events-none disabled:opacity-45 cursor-pointer select-none",
   {
     variants: {
       variant: {
         primary:
-          "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:brightness-105 shadow-[var(--shadow-card)]",
+          "bg-[var(--accent-primary)] text-[var(--accent-primary-fg)] hover:brightness-95 active:brightness-90 dark:hover:brightness-110",
         secondary:
-          "bg-[var(--bg-surface)] text-[var(--fg-primary)] border border-[var(--border-subtle)] hover:bg-[var(--bg-hover)] hover:border-[var(--border-strong)] shadow-[var(--shadow-card)]",
+          "bg-[color-mix(in_srgb,var(--fg-primary)_6%,transparent)] text-[var(--fg-primary)] hover:bg-[color-mix(in_srgb,var(--fg-primary)_10%,transparent)] active:bg-[color-mix(in_srgb,var(--fg-primary)_14%,transparent)]",
         ghost:
           "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)] hover:bg-[var(--bg-hover)]",
         danger:
-          "bg-[var(--status-danger)] text-white dark:text-[#2A0505] hover:brightness-105 shadow-[var(--shadow-card)]",
+          "bg-[var(--status-danger)] text-white dark:text-[#2A0505] hover:brightness-95 active:brightness-90",
         neural:
-          "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)] border border-[var(--accent-primary)]/25 hover:border-[var(--accent-primary)]/50",
+          "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)] hover:brightness-95 dark:hover:brightness-125",
       },
       size: {
-        xs: "h-7 px-2.5 text-xs",
-        sm: "h-8 px-3 text-xs",
-        md: "h-9 px-3.5 text-[13px]",
+        xs: "h-7 px-3 text-xs",
+        sm: "h-8 px-3.5 text-[13px]",
+        md: "h-9 px-4 text-sm",
         icon: "h-8 w-8 p-0",
       },
     },
@@ -60,15 +60,15 @@ const badgeVariants = cva(
     variants: {
       tone: {
         neutral:
-          "bg-[var(--bg-elevated)] text-[var(--fg-secondary)] border border-[var(--border-subtle)]",
+          "bg-[var(--bg-elevated)] text-[var(--fg-secondary)]",
         neural:
-          "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)] border border-[var(--accent-primary)]/20",
+          "bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]",
         tertiary:
-          "bg-[var(--accent-tertiary-soft)] text-[var(--accent-tertiary)] border border-[var(--accent-tertiary)]/25",
-        ok: "bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)] border border-[var(--status-ok)]/20",
-        warn: "bg-[var(--status-warn-soft)] text-[var(--status-warn-ink)] border border-[var(--status-warn)]/25",
+          "bg-[var(--accent-tertiary-soft)] text-[var(--accent-tertiary)]",
+        ok: "bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)]",
+        warn: "bg-[var(--status-warn-soft)] text-[var(--status-warn-ink)]",
         danger:
-          "bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)] border border-[var(--status-danger)]/25",
+          "bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)]",
       },
     },
     defaultVariants: {
@@ -188,16 +188,35 @@ export function ActionTooltip({
   align?: "start" | "center" | "end";
   children: React.ReactNode;
 }) {
+  const [open, setOpen] = React.useState(false);
   return (
-    <TooltipPrimitive.Root delayDuration={250}>
-      <TooltipPrimitive.Trigger asChild>{children}</TooltipPrimitive.Trigger>
+    <TooltipPrimitive.Root
+      open={open}
+      onOpenChange={setOpen}
+      delayDuration={250}
+      disableHoverableContent
+    >
+      <TooltipPrimitive.Trigger
+        asChild
+        onPointerDown={() => setOpen(false)}
+        onClick={() => setOpen(false)}
+        onFocus={(e) => {
+          // Only show tooltip on keyboard focus-visible, never on programmatic focus restore.
+          if (!e.currentTarget.matches(":focus-visible")) {
+            e.preventDefault();
+            setOpen(false);
+          }
+        }}
+      >
+        {children}
+      </TooltipPrimitive.Trigger>
       <TooltipPrimitive.Portal>
         <TooltipPrimitive.Content
           side={side}
           align={align}
           sideOffset={8}
           collisionPadding={12}
-          className="z-50 flex items-center gap-2 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] shadow-[var(--shadow-dock)]"
+          className="glass pointer-events-none z-50 flex items-center gap-2 rounded-lg px-2.5 py-1.5 text-xs text-[var(--fg-primary)]"
         >
           <span>{label}</span>
           {shortcut ? <Kbd>{shortcut}</Kbd> : null}

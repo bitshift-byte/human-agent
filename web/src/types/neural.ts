@@ -687,6 +687,7 @@ export interface WorkspaceTurn {
   approvals: WorkspaceApproval[];
   attachments?: TurnAttachment[];
   metrics?: TurnMetrics;
+  thinking_text?: string;
 }
 
 export interface MCPToolDescriptorItem {

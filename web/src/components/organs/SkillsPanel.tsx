@@ -163,7 +163,7 @@ export function SkillsPanel({ onImported }: { onImported: () => void }) {
   return (
     <section className="space-y-4">
       {/* Header Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-sidebar)] px-4 py-3">
         <div className="space-y-0.5">
           <p className="text-sm font-semibold text-[var(--fg-primary)]">兼容 agentskills.io 开放技能标准</p>
           <p className="text-xs text-[var(--fg-secondary)]">
@@ -183,7 +183,7 @@ export function SkillsPanel({ onImported }: { onImported: () => void }) {
       </div>
 
       {/* Filter & Search Strip */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-2.5">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-sidebar)] px-4 py-2.5">
         <div className="flex flex-wrap items-center gap-1.5">
           {filterChips.map((chip) => {
             const selected = sourceFilter === chip.id;
@@ -214,7 +214,7 @@ export function SkillsPanel({ onImported }: { onImported: () => void }) {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="搜索技能名称或路径..."
-            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-8.5 pr-3 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+            className="w-full rounded-xl bg-[var(--bg-elevated)] py-1.5 pl-8.5 pr-3 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
           />
         </div>
       </div>
@@ -239,7 +239,7 @@ export function SkillsPanel({ onImported }: { onImported: () => void }) {
 
       {/* Sleep-Distilled Skill Drafts */}
       {drafts.length > 0 && (
-        <div className="space-y-3 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-4">
+        <div className="space-y-3 rounded-2xl bg-[var(--bg-sidebar)] p-4">
           <div className="flex flex-wrap items-center justify-between gap-2">
             <div className="space-y-0.5">
               <div className="flex items-center gap-2">

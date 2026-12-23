@@ -178,7 +178,7 @@ function MarkdownReaderPane({
     const lines = content.split(/\r?\n/);
     return (
       <div className="flex-1 overflow-auto p-4">
-        <div className="mx-auto max-w-4xl overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] font-mono text-xs leading-relaxed text-[var(--fg-primary)]">
+        <div className="mx-auto max-w-4xl overflow-hidden rounded-xl bg-[var(--bg-sidebar)] font-mono text-xs leading-relaxed text-[var(--fg-primary)]">
           <div className="overflow-x-auto py-3">
             {lines.map((line, idx) => (
               <div key={idx} className="flex px-3 hover:bg-[var(--bg-hover)]/45">

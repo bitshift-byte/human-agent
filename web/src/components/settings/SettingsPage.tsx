@@ -234,7 +234,7 @@ export function SettingsPage() {
 
   return (
     <div className="flex min-h-0 flex-1 flex-col">
-      <main className="flex-1 overflow-y-auto px-5 py-6 sm:px-8">
+      <main className="flex-1 overflow-y-auto px-4 pb-10 pt-4 sm:px-8">
         <div className="mx-auto flex w-full max-w-7xl flex-col gap-6 lg:flex-row lg:gap-8">
           {/* Left Settings Category Nav */}
           <nav aria-label="设置分类" className="flex shrink-0 flex-col gap-4 lg:w-56">
@@ -252,7 +252,7 @@ export function SettingsPage() {
                       aria-selected={selected}
                       onClick={() => setTab(id)}
                       className={cn(
-                        "relative flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors duration-150 cursor-pointer lg:w-full",
+                        "relative flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium transition-colors duration-150 cursor-pointer lg:w-full",
                         selected
                           ? "text-[var(--fg-primary)]"
                           : "text-[var(--fg-secondary)] hover:bg-[var(--bg-sidebar)] hover:text-[var(--fg-primary)]"
@@ -263,12 +263,12 @@ export function SettingsPage() {
                           layoutId="settings-active-nav"
                           transition={{ type: "spring", stiffness: 460, damping: 36 }}
                           aria-hidden="true"
-                          className="absolute inset-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                          className="absolute inset-0 rounded-xl bg-[var(--bg-elevated)]"
                         />
                       )}
                       <span className="relative z-10 flex items-center gap-2.5">
                         <Icon
-                          className={cn("size-4 shrink-0", selected && "text-[var(--accent-primary)]")}
+                          className={cn("size-4 shrink-0", selected && "text-[var(--fg-primary)]")}
                           aria-hidden="true"
                         />
                         <span>{label}</span>
@@ -298,7 +298,7 @@ export function SettingsPage() {
                       aria-selected={selected}
                       onClick={() => setTab(id)}
                       className={cn(
-                        "relative flex items-center justify-between gap-2 rounded-xl px-3.5 py-2.5 text-left text-[13px] font-medium transition-colors duration-150 cursor-pointer lg:w-full",
+                        "relative flex items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-sm font-medium transition-colors duration-150 cursor-pointer lg:w-full",
                         selected
                           ? "text-[var(--fg-primary)]"
                           : "text-[var(--fg-secondary)] hover:bg-[var(--bg-sidebar)] hover:text-[var(--fg-primary)]"
@@ -309,12 +309,12 @@ export function SettingsPage() {
                           layoutId="settings-active-nav"
                           transition={{ type: "spring", stiffness: 460, damping: 36 }}
                           aria-hidden="true"
-                          className="absolute inset-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                          className="absolute inset-0 rounded-xl bg-[var(--bg-elevated)]"
                         />
                       )}
                       <span className="relative z-10 flex items-center gap-2.5">
                         <Icon
-                          className={cn("size-4 shrink-0", selected && "text-[var(--accent-primary)]")}
+                          className={cn("size-4 shrink-0", selected && "text-[var(--fg-primary)]")}
                           aria-hidden="true"
                         />
                         <span>{label}</span>
@@ -380,12 +380,12 @@ export function SettingsPage() {
                             value={primaryDraft?.model ?? ""}
                             onChange={(e) => updateProvider("primary", { model: e.target.value })}
                             placeholder="例如 glm-4-plus / gpt-4o-mini"
-                            className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-[13px] text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                            className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-[13px] text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                           />
                         </div>
                         <div className="space-y-1.5">
                           <span className="block text-xs font-semibold text-[var(--fg-primary)]">当前生效大脑驱动</span>
-                          <div className="flex min-h-[38px] items-center rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-secondary)]">
+                          <div className="flex min-h-[38px] items-center rounded-xl bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-secondary)]">
                             <span className="truncate">{snapshot.active_provider || "未连接网关（启发式回退）"}</span>
                           </div>
                         </div>
@@ -403,7 +403,7 @@ export function SettingsPage() {
                                 model: preset.model,
                               })
                             }
-                            className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1 text-xs font-medium text-[var(--fg-secondary)] transition-colors hover:border-[var(--accent-primary)] hover:text-[var(--fg-primary)] cursor-pointer"
+                            className="rounded-full bg-[var(--bg-elevated)] px-3 py-1 text-xs font-medium text-[var(--fg-secondary)] transition-colors hover:bg-[var(--bg-container-high)] hover:text-[var(--fg-primary)] cursor-pointer"
                           >
                             {preset.label}
                           </button>
@@ -519,7 +519,7 @@ export function SettingsPage() {
                                         ? `已配置 (${provider.api_key_masked})，留空保持不变`
                                         : "粘贴 sk-..."
                                     }
-                                    className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                                    className="min-w-0 flex-1 rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                                   />
                                   <button
                                     type="button"
@@ -554,7 +554,7 @@ export function SettingsPage() {
                                   value={draft.base_url}
                                   onChange={(e) => updateProvider(provider.provider_id, { base_url: e.target.value })}
                                   placeholder={provider.supports_empty_fallback ? "留空则继承主网关地址" : "https://api.openai.com/v1"}
-                                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                                  className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                                 />
                               </div>
 
@@ -571,7 +571,7 @@ export function SettingsPage() {
                                   value={draft.model}
                                   onChange={(e) => updateProvider(provider.provider_id, { model: e.target.value })}
                                   placeholder={provider.supports_empty_fallback ? "留空则继承主模型" : "gpt-4o-mini"}
-                                  className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                                  className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-1.5 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                                 />
                               </div>
                             </div>
@@ -628,7 +628,7 @@ export function SettingsPage() {
                             id="policy-sandbox"
                             value={policyDraft.sandbox}
                             onChange={(e) => setPolicyDraft((p) => ({ ...p, sandbox: e.target.value }))}
-                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                            className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                           >
                             <option value="auto">auto（自动选择最佳隔离）</option>
                             <option value="native">native（原生受限沙箱）</option>
@@ -650,7 +650,7 @@ export function SettingsPage() {
                             id="policy-worktree"
                             value={policyDraft.worktree_backend}
                             onChange={(e) => setPolicyDraft((p) => ({ ...p, worktree_backend: e.target.value }))}
-                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                            className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                           >
                             <option value="auto">auto（优先 Git Worktree）</option>
                             <option value="git">git（Git Worktree）</option>
@@ -671,7 +671,7 @@ export function SettingsPage() {
                             id="policy-autospawn"
                             value={policyDraft.auto_spawn}
                             onChange={(e) => setPolicyDraft((p) => ({ ...p, auto_spawn: e.target.value }))}
-                            className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                            className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                           >
                             <option value="auto">auto（允许按缺口自动孵化）</option>
                             <option value="off">off（仅使用手动/内置专员）</option>
@@ -729,7 +729,7 @@ export function SettingsPage() {
                             </summary>
                             <div className="mt-3 grid grid-cols-1 gap-2.5 md:grid-cols-2">
                               {trustTiers.map((tier) => (
-                                <div key={tier.tier} className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 space-y-1">
+                                <div key={tier.tier} className="rounded-xl bg-[var(--bg-sidebar)] p-3 space-y-1">
                                   <div className="flex flex-wrap items-center justify-between gap-1.5">
                                     <span className="font-semibold text-[var(--fg-primary)]">{tier.label}</span>
                                     <Badge tone={tier.require_approval ? "warn" : "ok"}>
@@ -773,7 +773,7 @@ export function SettingsPage() {
                           value={policyDraft.skills_dirs}
                           onChange={(e) => setPolicyDraft((p) => ({ ...p, skills_dirs: e.target.value }))}
                           placeholder="例如 /Users/you/team-skills（修改后点击底部「保存设置」生效）"
-                          className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                          className="w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                         />
                       </div>
                       <p className="text-xs text-[var(--fg-muted)]">

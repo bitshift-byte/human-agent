@@ -198,7 +198,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
               )}
             </>
           ) : (
-            <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 text-xs text-[var(--fg-muted)]">
+            <p className="rounded-xl bg-[var(--bg-sidebar)] p-3 text-xs text-[var(--fg-muted)]">
               发送一条消息后，将按 Token 预算自动装配任务记忆卡、近 72 小时同话题背景与热对话原文。
             </p>
           )}
@@ -214,7 +214,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
           </span>
         </div>
         {epoch ? (
-          <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 text-[11px]">
+          <div className="space-y-2 rounded-xl bg-[var(--bg-sidebar)] p-2.5 text-[11px]">
             <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono text-[10px] text-[var(--fg-muted)]">
               <span className="text-[var(--fg-primary)]">
                 {EPOCH_EVENT_LABELS[epoch.epoch_event] ?? epoch.epoch_event}
@@ -308,7 +308,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
             <span className="text-[11px] text-[var(--fg-muted)]">常驻不丢失</span>
           </div>
 
-          <div className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 space-y-2.5">
+          <div className="rounded-xl bg-[var(--bg-sidebar)] p-3 space-y-2.5">
             {/* Goal */}
             <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-2.5 space-y-1">
               <div className="flex items-center justify-between text-[11px] text-[var(--fg-muted)]">
@@ -394,7 +394,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                   value={newConstraint}
                   onChange={(e) => setNewConstraint(e.target.value)}
                   placeholder="补充硬约束（如：必须保留旧数据兼容）"
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
                 <button
                   type="submit"
@@ -511,7 +511,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                   value={newRejectedOption}
                   onChange={(e) => setNewRejectedOption(e.target.value)}
                   placeholder="记录已否决方案（避免重复提议）"
-                  className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2.5 py-1 text-[11px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="min-w-0 flex-1 rounded-xl bg-[var(--bg-elevated)] px-2.5 py-1 text-[11px] text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
                 <button
                   type="submit"
@@ -586,7 +586,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
             {recentEpisodes.map((ep) => (
               <div
                 key={ep.episode_id}
-                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 space-y-1.5"
+                className="rounded-xl bg-[var(--bg-sidebar)] p-2.5 space-y-1.5"
               >
                 <div className="flex items-center justify-between gap-2">
                   <span className="inline-flex items-center gap-1 text-[11px] font-medium text-[var(--status-warn)]">
@@ -701,7 +701,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     selectNeuron(n.neuron_id, true);
                     onClose?.();
                   }}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 text-left transition-colors hover:border-[var(--accent-primary)] cursor-pointer space-y-1"
+                  className="w-full rounded-xl bg-[var(--bg-sidebar)] p-2.5 text-left transition-colors hover:border-[var(--accent-primary)] cursor-pointer space-y-1"
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="flex min-w-0 items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
@@ -831,7 +831,7 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                     {inspectedEpisode.user_text}
                   </div>
                 </div>
-                <div className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+                <div className="space-y-1 rounded-xl bg-[var(--bg-sidebar)] p-3">
                   <div className="text-[11px] font-medium text-[var(--fg-secondary)]">当时回复 / 交付</div>
                   <div className="whitespace-pre-wrap leading-relaxed text-[var(--fg-primary)]">
                     {inspectedEpisode.assistant_text || "（无正文记录）"}

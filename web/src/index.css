@@ -4,12 +4,18 @@
 @source "../node_modules/streamdown/dist/*.js";
 
 @theme inline {
-  --font-sans: "Inter Variable", "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC",
-    "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei", sans-serif;
+  --font-sans: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI",
+    "Inter Variable", "PingFang SC", "Hiragino Sans GB", "Noto Sans SC", "Microsoft YaHei UI",
+    "Microsoft YaHei", sans-serif;
   --font-mono: "JetBrains Mono Variable", "JetBrains Mono", "SF Mono", Menlo, Monaco,
     Consolas, "PingFang SC", monospace;
   --font-serif: "Newsreader Variable", "Newsreader", "Songti SC", "STSong",
     "Noto Serif SC", "Source Han Serif SC", Georgia, serif;
+
+  --radius-md: 0.5rem;
+  --radius-lg: 0.75rem;
+  --radius-xl: 1rem;
+  --radius-2xl: 1.375rem;
 
   --color-background: var(--bg-app);
   --color-foreground: var(--fg-primary);
@@ -22,48 +28,60 @@
 }
 
 :root {
-  --bg-app: #FAF9F6;
-  --bg-sidebar: #F3F2EE;
+  color-scheme: light;
+
+  --bg-app: #FCFCFC;
+  --bg-sidebar: #F3F4F5;
   --bg-surface: #FFFFFF;
-  --bg-elevated: #ECEAE4;
-  --bg-container-high: #F1EFEA;
-  --bg-hover: #E9E7E0;
-  --bg-surface-variant: #FBF3EA;
-  --bg-recessed: #F0EEE9;
+  --bg-elevated: #EEEFF0;
+  --bg-container-high: #E9EAEB;
+  --bg-hover: rgba(0, 0, 0, 0.05);
+  --bg-surface-variant: rgba(0, 100, 212, 0.06);
+  --bg-recessed: #F3F4F5;
 
-  --fg-primary: #18181B;
-  --fg-secondary: #52525B;
-  --fg-muted: #71717A;
+  --fg-primary: #111112;
+  --fg-secondary: #5C5E61;
+  --fg-muted: #6B6E72;
 
-  --border-subtle: rgba(24, 24, 27, 0.08);
-  --border-strong: rgba(24, 24, 27, 0.16);
+  --border-subtle: rgba(0, 0, 0, 0.08);
+  --border-strong: rgba(0, 0, 0, 0.18);
 
-  --accent-primary: #C85A17;
+  --accent-primary: #0064D4;
   --accent-primary-fg: #FFFFFF;
-  --accent-primary-container: #F28C43;
-  --accent-on-primary-container: #7C2D12;
-  --accent-neural: #C85A17;
-  --accent-neural-soft: rgba(200, 90, 23, 0.10);
-  --accent-neural-ink: #9A3412;
-  --accent-inverse: #18181B;
-  --accent-inverse-fg: #FAFAFA;
-  --accent-tertiary: #0284C7;
-  --accent-tertiary-soft: rgba(2, 132, 199, 0.10);
+  --accent-primary-container: #1793FF;
+  --accent-on-primary-container: #00377B;
+  --accent-neural: #0064D4;
+  --accent-neural-soft: rgba(0, 100, 212, 0.09);
+  --accent-neural-ink: #0058BE;
+  --accent-inverse: #111112;
+  --accent-inverse-fg: #FFFFFF;
+  --accent-tertiary: #8523C6;
+  --accent-tertiary-soft: rgba(133, 35, 198, 0.09);
 
-  --status-ok: #15803D;
-  --status-success: #15803D;
-  --status-ok-soft: rgba(21, 128, 61, 0.10);
-  --status-ok-ink: #166534;
-  --status-warn: #B45309;
-  --status-warn-soft: rgba(180, 83, 9, 0.10);
-  --status-warn-ink: #92400E;
-  --status-danger: #DC2626;
-  --status-danger-soft: rgba(220, 38, 38, 0.09);
-  --status-danger-ink: #991B1B;
+  --status-ok: #008200;
+  --status-success: #008200;
+  --status-ok-soft: rgba(7, 177, 35, 0.12);
+  --status-ok-ink: #006B00;
+  --status-warn: #B4491C;
+  --status-warn-soft: rgba(241, 145, 110, 0.18);
+  --status-warn-ink: #973A13;
+  --status-danger: #C01F37;
+  --status-danger-soft: rgba(250, 71, 88, 0.11);
+  --status-danger-ink: #A3182D;
 
-  --shadow-dock: 0 12px 32px -8px rgba(24, 24, 27, 0.10), 0 2px 6px -1px rgba(24, 24, 27, 0.04);
-  --shadow-card: 0 1px 2px rgba(24, 24, 27, 0.04), 0 0 0 1px rgba(24, 24, 27, 0.02);
-  --shadow-glow: 0 0 0 3px rgba(200, 90, 23, 0.14);
+  --bubble-user: #CBE5FF;
+  --bubble-user-fg: #111112;
+  --bubble-agent: #E9EAEB;
+  --glass: rgba(255, 255, 255, 0.76);
+
+  --shadow-dock: 0 4px 12px rgba(17, 17, 18, 0.12), 0 6px 24px rgba(17, 17, 18, 0.08);
+  --shadow-card: 0 1px 2px rgba(17, 17, 18, 0.03);
+  --shadow-float: 0 2px 8px rgba(17, 17, 18, 0.08), 0 2px 16px rgba(17, 17, 18, 0.04);
+  --shadow-glow: 0 0 0 3px rgba(0, 100, 212, 0.14);
+
+  --avatar-from: #FFFFFF;
+  --avatar-mid: #E6F1FF;
+  --avatar-to: #C4DCFB;
 
   --logo-petal-amber: #D96B27;
   --logo-petal-ink: #18181B;
@@ -71,48 +89,60 @@
 }
 
 .dark {
-  --bg-app: #0D0E11;
-  --bg-sidebar: #131419;
-  --bg-surface: #181A20;
-  --bg-elevated: #20232B;
-  --bg-container-high: #252933;
-  --bg-hover: #232630;
-  --bg-surface-variant: rgba(245, 158, 92, 0.08);
-  --bg-recessed: #090A0D;
+  color-scheme: dark;
 
-  --fg-primary: #F4F4F5;
-  --fg-secondary: #A1A1AA;
-  --fg-muted: #71717A;
+  --bg-app: #181819;
+  --bg-sidebar: #1F1F20;
+  --bg-surface: #232325;
+  --bg-elevated: #2E2F31;
+  --bg-container-high: #323435;
+  --bg-hover: rgba(255, 255, 255, 0.09);
+  --bg-surface-variant: rgba(75, 147, 255, 0.1);
+  --bg-recessed: #1F1F20;
 
-  --border-subtle: rgba(255, 255, 255, 0.08);
-  --border-strong: rgba(255, 255, 255, 0.16);
+  --fg-primary: #FFFFFF;
+  --fg-secondary: #B5B7BB;
+  --fg-muted: #989B9E;
 
-  --accent-primary: #F59E5C;
-  --accent-primary-fg: #1A0E05;
-  --accent-primary-container: #EA7D35;
-  --accent-on-primary-container: #FFEDD5;
-  --accent-neural: #F59E5C;
-  --accent-neural-soft: rgba(245, 158, 92, 0.13);
-  --accent-neural-ink: #FED7AA;
-  --accent-inverse: #F4F4F5;
-  --accent-inverse-fg: #111215;
-  --accent-tertiary: #38BDF8;
-  --accent-tertiary-soft: rgba(56, 189, 248, 0.13);
+  --border-subtle: rgba(255, 255, 255, 0.1);
+  --border-strong: rgba(255, 255, 255, 0.2);
 
-  --status-ok: #4ADE80;
-  --status-success: #4ADE80;
-  --status-ok-soft: rgba(74, 222, 128, 0.12);
-  --status-ok-ink: #BBF7D0;
-  --status-warn: #FBBF24;
-  --status-warn-soft: rgba(251, 191, 36, 0.12);
-  --status-warn-ink: #FDE68A;
-  --status-danger: #F87171;
-  --status-danger-soft: rgba(248, 113, 113, 0.13);
-  --status-danger-ink: #FECACA;
+  --accent-primary: #4B93FF;
+  --accent-primary-fg: #08111F;
+  --accent-primary-container: #1793FF;
+  --accent-on-primary-container: #E6F7FF;
+  --accent-neural: #4B93FF;
+  --accent-neural-soft: rgba(75, 147, 255, 0.16);
+  --accent-neural-ink: #A6CBFF;
+  --accent-inverse: #FFFFFF;
+  --accent-inverse-fg: #111112;
+  --accent-tertiary: #C78BF0;
+  --accent-tertiary-soft: rgba(199, 139, 240, 0.15);
 
-  --shadow-dock: 0 18px 40px -10px rgba(0, 0, 0, 0.58), 0 0 0 1px rgba(255, 255, 255, 0.05);
-  --shadow-card: 0 1px 3px rgba(0, 0, 0, 0.32), 0 0 0 1px rgba(255, 255, 255, 0.02);
-  --shadow-glow: 0 0 0 3px rgba(245, 158, 92, 0.18);
+  --status-ok: #40C246;
+  --status-success: #40C246;
+  --status-ok-soft: rgba(64, 194, 70, 0.15);
+  --status-ok-ink: #93E097;
+  --status-warn: #F1916E;
+  --status-warn-soft: rgba(241, 145, 110, 0.16);
+  --status-warn-ink: #F8C0AB;
+  --status-danger: #FF6972;
+  --status-danger-soft: rgba(250, 71, 88, 0.16);
+  --status-danger-ink: #FFB0B5;
+
+  --bubble-user: #0070E0;
+  --bubble-user-fg: #FFFFFF;
+  --bubble-agent: #262628;
+  --glass: rgba(56, 56, 56, 0.8);
+
+  --shadow-dock: 0 6px 16px rgba(0, 0, 0, 0.36), 0 8px 32px rgba(0, 0, 0, 0.28);
+  --shadow-card: none;
+  --shadow-float: 0 2px 8px rgba(0, 0, 0, 0.24), 0 2px 16px rgba(0, 0, 0, 0.14);
+  --shadow-glow: 0 0 0 3px rgba(75, 147, 255, 0.24);
+
+  --avatar-from: #4A5568;
+  --avatar-mid: #2C3442;
+  --avatar-to: #1D222C;
 
   --logo-petal-amber: #F59E5C;
   --logo-petal-ink: #E4E4E7;
@@ -134,7 +164,6 @@
     background-color: var(--bg-app);
     color: var(--fg-primary);
     font-family: var(--font-sans);
-    font-feature-settings: "cv02", "cv03", "cv04", "cv11";
     text-rendering: optimizeLegibility;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
@@ -168,7 +197,7 @@
   }
 }
 
-/* Subtle warm scrollbars */
+/* Quiet scrollbars */
 ::-webkit-scrollbar {
   width: 6px;
   height: 6px;
@@ -377,12 +406,14 @@
   .ha-logo-mark *,
   .live-scanline::after,
   .synaptic-dot-breathe,
-  .text-shimmer {
+  .text-shimmer,
+  .typing-dots > span,
+  .persona-avatar[data-busy="true"]::after {
     animation: none !important;
   }
 }
 
-/* Live activity scanline & ambient hero glow */
+/* Live activity scanline */
 @keyframes liveScanline {
   0% {
     transform: translateX(-100%);
@@ -415,8 +446,84 @@
   pointer-events: none;
 }
 
-.ambient-hero-glow {
-  background:
-    radial-gradient(600px circle at 50% 0%, color-mix(in srgb, var(--accent-primary) 11%, transparent), transparent 68%),
-    radial-gradient(460px circle at 78% 18%, color-mix(in srgb, var(--accent-tertiary) 7%, transparent), transparent 72%);
+/* Frosted surfaces: composer, floating pills, menus */
+.glass {
+  background: var(--glass);
+  -webkit-backdrop-filter: blur(36px);
+  backdrop-filter: blur(36px);
+  box-shadow: var(--shadow-float);
+}
+
+/* Chat bubbles. Percent cap keeps short bubbles from turning into ovals. */
+.bubble {
+  --bubble-r: min(22px, 60%);
+  min-height: 44px;
+  padding: 11px 15px;
+  border-radius: var(--bubble-r);
+  overflow-wrap: anywhere;
+}
+
+.bubble-user {
+  background: var(--bubble-user);
+  color: var(--bubble-user-fg);
+  border-bottom-right-radius: 6px;
+}
+
+/* Nested code, tables and chips use the panel tokens; rebase them on the bubble fill. */
+.bubble-agent {
+  --bg-sidebar: color-mix(in srgb, var(--bg-surface) 78%, var(--bubble-agent));
+  --bg-elevated: color-mix(in srgb, var(--fg-primary) 7%, transparent);
+  background: var(--bubble-agent);
+  border-bottom-left-radius: 6px;
+}
+
+.bubble-danger {
+  background: var(--status-danger-soft);
+}
+
+@keyframes typingDot {
+  0%, 60%, 100% { transform: translateY(0); opacity: 0.35; }
+  30% { transform: translateY(-3px); opacity: 0.9; }
+}
+
+.typing-dots {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.typing-dots > span {
+  width: 6px;
+  height: 6px;
+  border-radius: 9999px;
+  background: var(--fg-secondary);
+  animation: typingDot 1.3s ease-in-out infinite;
+}
+
+.typing-dots > span:nth-child(2) { animation-delay: 0.16s; }
+.typing-dots > span:nth-child(3) { animation-delay: 0.32s; }
+
+@keyframes personaRing {
+  0%, 100% { transform: scale(1); opacity: 0.55; }
+  50% { transform: scale(1.07); opacity: 0.15; }
+}
+
+.persona-avatar {
+  position: relative;
+  display: grid;
+  flex-shrink: 0;
+  place-items: center;
+  border-radius: 9999px;
+  background: radial-gradient(circle at 32% 22%, var(--avatar-from), var(--avatar-mid) 48%, var(--avatar-to));
+  box-shadow: inset 0 0 0 1px var(--border-subtle);
+}
+
+.persona-avatar[data-busy="true"]::after {
+  content: "";
+  position: absolute;
+  inset: -3px;
+  border-radius: inherit;
+  border: 2px solid var(--accent-primary);
+  animation: personaRing 2.2s ease-in-out infinite;
+  pointer-events: none;
 }

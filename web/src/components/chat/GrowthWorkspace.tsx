@@ -25,7 +25,7 @@ export function GrowthInspectorPanel({ sessionId }: { sessionId: string | null }
   if (!sessionId) {
     return (
       <div className="flex flex-1 flex-col items-center justify-center gap-2 px-5 py-10 text-center text-xs text-[var(--fg-muted)]">
-        <span className="grid size-10 place-items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)]">
+        <span className="grid size-10 place-items-center rounded-xl bg-[var(--bg-sidebar)]">
           <Compass className="size-4.5 text-[var(--fg-secondary)]" aria-hidden="true" />
         </span>
         <p>开始对话后，这里将追踪长期目标、关键决策、技能沉淀与评估指标。</p>
@@ -38,7 +38,7 @@ export function GrowthInspectorPanel({ sessionId }: { sessionId: string | null }
       <div className="shrink-0 border-b border-[var(--border-subtle)] px-3 py-2.5">
         <nav
           aria-label="成长记录"
-          className="grid grid-cols-5 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-1"
+          className="grid grid-cols-5 gap-1 rounded-xl bg-[var(--bg-sidebar)] p-1"
         >
           {sections.map(({ id, title, icon: Icon }, index) => {
             const active = index === selected;

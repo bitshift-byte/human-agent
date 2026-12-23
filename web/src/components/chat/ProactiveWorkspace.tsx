@@ -136,7 +136,7 @@ interface Snapshot {
 }
 
 const inputStyle =
-  "w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-app)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none";
+  "w-full rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50";
 
 function formatTime(value: string) {
   return new Date(value).toLocaleString("zh-CN", {
@@ -254,7 +254,7 @@ function NoticeCard({
     <article
       key={item.observation_id}
       aria-label={item.title}
-      className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3.5 py-3 shadow-[var(--shadow-card)]"
+      className="space-y-2 rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3"
     >
       <div className="flex flex-wrap items-center gap-2 text-[11px] text-[var(--fg-muted)]">
         <Badge tone={item.stage === "proposed_l3" ? "danger" : "neural"} pulse={approvals.length > 0}>
@@ -355,8 +355,8 @@ export function ProactiveWorkspace({
   if (!error && cards.length === 0) return null;
 
   return (
-    <div className="shrink-0 border-b border-[var(--border-subtle)] bg-[var(--bg-sidebar)]/60 px-5 sm:px-8">
-      <div className="mx-auto max-w-3xl py-2 space-y-2">
+    <div className="shrink-0 px-3 sm:px-6">
+      <div className="mx-auto max-w-3xl space-y-2 rounded-[22px] bg-[var(--bg-recessed)] px-4 py-3">
         {error && (
           <p role="alert" className="text-xs text-[var(--status-danger)]">{error}</p>
         )}
@@ -464,13 +464,13 @@ export function ProactiveInspectorPanel({ sessionId }: { sessionId: string | nul
         </div>
       ) : (
         <>
-          <fieldset className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+          <fieldset className="space-y-2 rounded-xl bg-[var(--bg-sidebar)] p-3">
             <legend className="sr-only">运行模式</legend>
             <div className="flex items-center justify-between text-[11px]">
               <span className="font-semibold text-[var(--fg-primary)]">运行模式</span>
               <span className="text-[var(--fg-muted)]">{modes[snapshot.mode][0]}</span>
             </div>
-            <div className="grid grid-cols-3 gap-1 rounded-lg bg-[var(--bg-elevated)] p-0.5">
+            <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--bg-elevated)] p-1">
               {(Object.keys(modes) as Mode[]).map((mode) => {
                 const active = snapshot.mode === mode;
                 return (
@@ -493,7 +493,7 @@ export function ProactiveInspectorPanel({ sessionId }: { sessionId: string | nul
                         layoutId="proactive-mode-pill"
                         transition={{ type: "spring", stiffness: 460, damping: 36 }}
                         aria-hidden="true"
-                        className="absolute inset-0 rounded-md bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                        className="absolute inset-0 rounded-full bg-[var(--bg-surface)] shadow-[var(--shadow-float)]"
                       />
                     )}
                     <span className="relative z-10">{modes[mode][0]}</span>
@@ -521,7 +521,7 @@ export function ProactiveInspectorPanel({ sessionId }: { sessionId: string | nul
             </div>
           </div>
 
-          <div className="grid grid-cols-3 gap-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-1">
+          <div className="grid grid-cols-3 gap-1 rounded-full bg-[var(--bg-elevated)] p-1">
             {[
               { id: "observations", label: "观察记录" },
               { id: "watchlist", label: "挂心清单" },
@@ -544,7 +544,7 @@ export function ProactiveInspectorPanel({ sessionId }: { sessionId: string | nul
                       layoutId="proactive-subtab-pill"
                       transition={{ type: "spring", stiffness: 460, damping: 36 }}
                       aria-hidden="true"
-                      className="absolute inset-0 rounded-lg bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                      className="absolute inset-0 rounded-full bg-[var(--bg-surface)] shadow-[var(--shadow-float)]"
                     />
                   )}
                   <span className="relative z-10">{item.label}</span>
@@ -639,7 +639,7 @@ export function ProactiveInspectorPanel({ sessionId }: { sessionId: string | nul
                 <Plus className="h-3.5 w-3.5" aria-hidden /> {showForm ? "收起表单" : "添加挂心事项"}
               </Button>
               {showForm && (
-                <form onSubmit={addIntention} className="space-y-2.5 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5">
+                <form onSubmit={addIntention} className="space-y-2.5 rounded-xl bg-[var(--bg-sidebar)] p-3.5">
                   <label className="block space-y-1 text-[11px] font-medium text-[var(--fg-secondary)]">事项名称<input name="title" className={inputStyle} required maxLength={100} /></label>
                   <label className="block space-y-1 text-[11px] font-medium text-[var(--fg-secondary)]">触发线索（逗号分隔）<input name="cues" className={inputStyle} required maxLength={400} /></label>
                   <label className="block space-y-1 text-[11px] font-medium text-[var(--fg-secondary)]">关注条件<textarea name="condition" className={inputStyle} required maxLength={400} rows={2} /></label>

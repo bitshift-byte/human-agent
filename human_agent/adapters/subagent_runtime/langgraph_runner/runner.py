@@ -51,7 +51,30 @@ _BOILERPLATE_SOURCE_NAMES = frozenset({
 })
 _REPEAT_GUARD_TOOLS = frozenset({
     "read_file_slice", "list_workspace_dir", "rg_search", "view_file_outline", "confirm_task_source",
+    "read_collab_board", "post_collab_note",
 })
+_BARE_CD_RE = re.compile(r"^\s*cd(?:\s+(?![&|;]).*)?$", re.S)
+_STANDALONE_CD_SEPARATORS = re.compile(r"(?:&&|\|\||[;&|\n])")
+
+
+def _is_bare_cd_command(command: str) -> bool:
+    stripped = command.strip()
+    if not stripped or _STANDALONE_CD_SEPARATORS.search(stripped):
+        return False
+    return _BARE_CD_RE.fullmatch(stripped) is not None
+
+
+_REGULAR_MODEL_CALL_SECONDS = 180
+
+
+def _make_model_call_timeout(timeout_s: float):
+    @wrap_model_call
+    async def _bound_model_call(request, handler):
+        # Bound a single model turn without counting time spent waiting on user approvals.
+        async with asyncio.timeout(timeout_s):
+            return await handler(request)
+
+    return _bound_model_call
 
 
 class _ToolLoopAbort(RuntimeError):
@@ -134,6 +157,7 @@ class _TaskProgress(AsyncCallbackHandler):
         self, workspace: Path, emit: Callable[[str], None], source_needed: str | None, user_request: str,
         emit_stream: Callable[[dict[str, Any]], None] | None = None,
         artifacts_dir: Path | None = None,
+        peer_review: bool = False,
     ) -> None:
         self._workspace = workspace.resolve()
         self._artifacts_dir = artifacts_dir
@@ -150,6 +174,8 @@ class _TaskProgress(AsyncCallbackHandler):
         self.artifact_paths: list[str] = []
         self._source_label = source_needed or ""
         self._required_sources = required_sources(self._source_label, user_request) if source_needed else set()
+        self._explicit_user_sources = required_sources("", user_request) if source_needed else set()
+        self._peer_review = peer_review
         self._source_dirs = directory_references(self._source_label) if source_needed else set()
         self._broad_source = bool(
             source_needed and not self._required_sources and is_broad_source_scope(self._source_label)
@@ -303,6 +329,15 @@ class _TaskProgress(AsyncCallbackHandler):
         matched: set[str] = set()
         if self._required_sources:
             matched = {target for target in self._required_sources if source_matches(source, target)}
+            if not matched and self._peer_review:
+                excerpts = self._read_excerpts.get(source, ())
+                matched = {
+                    target
+                    for target in self._required_sources
+                    if target not in self._explicit_user_sources
+                    and not target.startswith(("http://", "https://"))
+                    and has_source_identity(source, Path(target).stem, excerpts)
+                }
             if not matched:
                 missing = ", ".join(sorted(self._required_sources - self._confirmed_sources)) or ", ".join(
                     sorted(self._required_sources)
@@ -322,7 +357,7 @@ class _TaskProgress(AsyncCallbackHandler):
                 dirs = ", ".join(sorted(self._source_dirs))
                 raise ToolException(f"这里读到的内容不在工单指定目录内。请从以下目录读取并核对：{dirs}。")
             matched.add(source)
-        elif has_source_identity(source, self._source_label):
+        elif has_source_identity(source, self._source_label, self._read_excerpts.get(source, ())):
             matched.add(source)
         if not matched:
             raise ToolException("这里读到的内容和工单指定的原文不一致。请查找所需材料。")
@@ -440,7 +475,8 @@ class LangGraphSubAgentRuntime:
         # In a staged document plan the parent request can name inputs reserved for later steps.
         source_request = "" if documents else user_request
         progress = _TaskProgress(workspace, emit, source_needed, source_request,
-                                 emit_stream if self._on_stream else None, artifacts_dir)
+                                 emit_stream if self._on_stream else None, artifacts_dir,
+                                 peer_review=(toolset_kind == "peer"))
         if documents:
             local_tools = {"read_file_slice", "confirm_task_source", "read_collab_board", "post_collab_note"}
             if review_paths:
@@ -654,11 +690,47 @@ class LangGraphSubAgentRuntime:
                         f"用户要求只运行指定的命令。请将以下命令原样提交：{verbatim_command}",
                         tool_call_id=call["id"], name=name, status="error",
                     )
+                if _is_bare_cd_command(action):
+                    reason = (
+                        "每次命令都在工作区根目录的独立快照中执行，单独执行 cd 不会保留目录状态。"
+                        "请直接从工作区根目录运行目标命令，或用 && 合并在同一条命令里。"
+                    )
+                    return ToolMessage(
+                        reason, tool_call_id=call["id"], name=name, status="error",
+                        artifact=command_refusal(action, reason)[1],
+                    )
+                cmd_sig = ("run_workspace_command", " ".join(action.split()))
+                cmd_repeats = identical_call_counts.get(cmd_sig, 0) + 1
+                identical_call_counts[cmd_sig] = cmd_repeats
+                if cmd_repeats >= 5:
+                    raise _ToolLoopAbort(
+                        f"专员重复执行相同命令已达 {cmd_repeats} 次且无进展，已提前中止。请检查输出后汇总结论。"
+                    )
+                if cmd_repeats >= 3:
+                    reason = (
+                        "你已经多次执行过完全相同的命令。不要重复运行，请直接检查已有输出，修改代码或给出最终结论。"
+                    )
+                    return ToolMessage(
+                        reason, tool_call_id=call["id"], name=name, status="error",
+                        artifact=command_refusal(action, reason)[1],
+                    )
                 if approved_command:
                     if approved_command_used:
                         return ToolMessage("本次批准仅允许执行一次。", tool_call_id=call["id"], name=name, status="error")
                     approved_command_used = True
             elif name in {"write_workspace_file", "apply_patch"} and isinstance(args.get("rel_path"), str):
+                write_sig = (name, json.dumps(args, sort_keys=True, ensure_ascii=False))
+                write_repeats = identical_call_counts.get(write_sig, 0) + 1
+                identical_call_counts[write_sig] = write_repeats
+                if write_repeats >= 5:
+                    raise _ToolLoopAbort(
+                        f"专员对 {args['rel_path']} 重复提交相同写入已达 {write_repeats} 次且无进展，已提前中止。"
+                    )
+                if write_repeats >= 3:
+                    return ToolMessage(
+                        "你已经多次以完全相同的内容提交该文件操作。请不要重复写入，继续下一步验证或直接给出结论。",
+                        tool_call_id=call["id"], name=name, status="error",
+                    )
                 verb = "删除" if name == "apply_patch" and args.get("operation") == "delete" else "写入"
                 action = f"{verb}文件 {args['rel_path']}"
             forced_rule = "organ_extra_tool_approval" if name in extra_approval else None
@@ -923,7 +995,8 @@ class LangGraphSubAgentRuntime:
                         )},
                     ], config={"callbacks": [progress]})
                     messages.append(answer)
-            else:
+            if not prechecked_sources:
+                messages = []
                 user_content = f"[任务号 {task_id}] {instruction}"
                 if rendered_context:
                     user_content = f"{user_content}\n\n{rendered_context}"
@@ -945,6 +1018,9 @@ class LangGraphSubAgentRuntime:
                     middleware.append(track_usage)
                 if documents and expected_result == "inspect":
                     middleware.append(_bound_document_read)
+                elif not documents:
+                    call_timeout = float(execution.timeout_sec) if execution.timeout_sec else _REGULAR_MODEL_CALL_SECONDS
+                    middleware.append(_make_model_call_timeout(min(call_timeout, _REGULAR_MODEL_CALL_SECONDS)))
                 recursion_limit = self._max_steps * 2 + 2
                 if execution.max_steps is not None:
                     middleware.append(ModelCallLimitMiddleware(run_limit=execution.max_steps, exit_behavior="error"))

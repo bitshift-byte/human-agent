@@ -140,6 +140,7 @@ class DashboardServer:
         self._task_drafts: dict[tuple[str, str], dict[str, str]] = {}
         self._task_thinking: dict[tuple[str, str], dict[str, str]] = {}
         self._reply_drafts: dict[tuple[str, str], str] = {}
+        self._reply_thinking: dict[tuple[str, str], str] = {}
         self._chat_requests: dict[str, str] = {}
         self._recent_events: deque[dict[str, Any]] = deque(maxlen=25)
         self._conversation: deque[dict[str, Any]] = deque(maxlen=80)
@@ -215,8 +216,12 @@ class DashboardServer:
                     key = (session_id, payload["request_id"])
                     if payload.get("reset"):
                         self._reply_drafts.pop(key, None)
-                    elif text := payload.get("text"):
-                        self._reply_drafts[key] = (self._reply_drafts.get(key, "") + text)[:32000]
+                        self._reply_thinking.pop(key, None)
+                    else:
+                        if text := payload.get("text"):
+                            self._reply_drafts[key] = (self._reply_drafts.get(key, "") + text)[:32000]
+                        if thinking := payload.get("thinking"):
+                            self._reply_thinking[key] = (self._reply_thinking.get(key, "") + thinking)[:16000]
                 self._broadcast(event.kind.value, serializable, session_id=session_id)
             return
         if event.kind in TURN_EVENT_KINDS and (session_id := payload.get("session_id")):
@@ -224,8 +229,15 @@ class DashboardServer:
             if turn is not None:
                 previous = turn.pending_approvals
                 project_turn(turn, event, self._store, self._workspace_dir)
-                if event.kind == EventKind.BRAIN_REPLY and turn.status != "pending":
-                    self._reply_drafts.pop((session_id, turn.request_id), None)
+                if event.kind == EventKind.BRAIN_REPLY:
+                    key = (session_id, turn.request_id)
+                    if turn.status != "pending":
+                        self._reply_drafts.pop(key, None)
+                        thought = self._reply_thinking.pop(key, "")
+                    else:
+                        thought = self._reply_thinking.get(key, "")
+                    if thought and not turn.thinking_text:
+                        turn.thinking_text = thought[:16000]
                 artifacts = ()
                 if event.kind in (EventKind.ORGAN_PROGRESS, EventKind.ORGAN_RESULT):
                     task = payload["task"]

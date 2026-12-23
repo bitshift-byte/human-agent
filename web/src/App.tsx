@@ -1,15 +1,18 @@
 import { Suspense, lazy, useEffect, useState } from "react";
 import { MotionConfig } from "motion/react";
+import * as Dialog from "@radix-ui/react-dialog";
 import { AlertCircle, X } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { BrandLogo } from "@/components/ui/BrandLogo";
 import { TooltipProvider } from "@/components/ui/primitives";
 import { ToastViewport } from "@/components/ui/ToastViewport";
+import { Dock, MobileTabBar } from "@/components/layout/Dock";
 import { Sidebar } from "@/components/layout/Sidebar";
 import { TopBar } from "@/components/layout/TopBar";
 import { CommandPalette } from "@/components/layout/CommandPalette";
 import { ChatWorkspace } from "@/components/chat/ChatWorkspace";
 import { DesktopRuntimeGate } from "@/components/desktop/RuntimeSettings";
+import { DESKTOP_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { isDesktopRuntime, readDesktopApprovalLink } from "@/lib/desktop";
 
 const NeuronsPage = lazy(() =>
@@ -37,6 +40,8 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
   const setCommandPaletteOpen = useNeuralStore((s) => s.setCommandPaletteOpen);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
   const selectSession = useNeuralStore((s) => s.selectSession);
+  const desktop = useMediaQuery(DESKTOP_QUERY);
+  const showSidebar = activePage === "chat" && leftSidebarOpen;
   const [approvalTarget, setApprovalTarget] = useState(() => readDesktopApprovalLink());
 
   useEffect(() => {
@@ -59,6 +64,32 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
   }, [connectSSE]);
 
   useEffect(() => {
+    const onPopState = () => {
+      const query = new URLSearchParams(window.location.search);
+      const rawView = query.get("view");
+      const page = rawView === "neurons" || rawView === "settings" ? rawView : "chat";
+      const rawTab = query.get("tab");
+      const settingsTab =
+        rawTab === "agents" || rawTab === "mcp" || rawTab === "skills" || rawTab === "schedules" ||
+        rawTab === "memory" || rawTab === "im" || rawTab === "peers" || rawTab === "api"
+          ? rawTab
+          : "api";
+      const node = query.get("node");
+      const session = query.get("session");
+      useNeuralStore.setState((state) => ({
+        activePage: page,
+        settingsTab: page === "settings" ? settingsTab : state.settingsTab,
+        selectedNeuronId: page === "neurons" ? node : state.selectedNeuronId,
+      }));
+      if (session && session !== useNeuralStore.getState().activeSessionId) {
+        selectSession(session);
+      }
+    };
+    window.addEventListener("popstate", onPopState);
+    return () => window.removeEventListener("popstate", onPopState);
+  }, [selectSession]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
       if (!(e.metaKey || e.ctrlKey)) return;
       const key = e.key.toLowerCase();
@@ -67,7 +98,7 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
         setCommandPaletteOpen(true);
       } else if (key === "b") {
         e.preventDefault();
-        setLeftSidebarOpen((v) => !v);
+        if (activePage === "chat") setLeftSidebarOpen((v) => !v);
       } else if (key === "i") {
         e.preventDefault();
         setRightInspectorOpen((v) => !v);
@@ -91,6 +122,7 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [
+    activePage,
     openSettingsTab,
     setActivePage,
     setCommandPaletteOpen,
@@ -99,72 +131,85 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
     startNewSession,
   ]);
 
+  const header = (
+    <>
+      <TopBar onOpenRuntimeSettings={onOpenRuntimeSettings} />
+      {errorBanner && (
+        <div
+          role="alert"
+          className="relative z-20 mx-4 mb-2 flex items-center justify-between gap-2 rounded-xl bg-[var(--status-danger-soft)] px-4 py-2.5 text-[13px] text-[var(--status-danger-ink)]"
+        >
+          <span className="flex min-w-0 items-center gap-2">
+            <AlertCircle className="size-4 shrink-0" aria-hidden="true" />
+            <span className="[overflow-wrap:anywhere]">{errorBanner}</span>
+          </span>
+          <button
+            type="button"
+            aria-label="关闭错误提示"
+            onClick={clearError}
+            className="grid size-7 shrink-0 cursor-pointer place-items-center rounded-full hover:bg-[var(--bg-hover)]"
+          >
+            <X className="size-4" />
+          </button>
+        </div>
+      )}
+    </>
+  );
+
   return (
-      <div className="relative flex h-screen w-screen overflow-hidden bg-[var(--bg-app)] text-[var(--fg-primary)]">
-        {leftSidebarOpen && (
-          <>
-            <div className="hidden lg:flex h-full shrink-0">
+    <div className="relative flex h-dvh w-screen flex-col overflow-hidden bg-[var(--bg-app)] text-[var(--fg-primary)]">
+      <div className="flex min-h-0 flex-1">
+        <Dock onOpenRuntimeSettings={onOpenRuntimeSettings} />
+        {desktop && showSidebar && <Sidebar />}
+        <Dialog.Root open={!desktop && showSidebar} onOpenChange={setLeftSidebarOpen}>
+          <Dialog.Portal>
+            <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45" />
+            <Dialog.Content
+              aria-describedby={undefined}
+              tabIndex={-1}
+              onOpenAutoFocus={(e) => {
+                // Focusing the filter field would raise the on-screen keyboard on touch devices.
+                e.preventDefault();
+                (e.currentTarget as HTMLElement | null)?.focus();
+              }}
+              className="fixed inset-y-0 left-0 z-40 flex h-dvh shadow-2xl focus:outline-none"
+            >
+              <Dialog.Title className="sr-only">对话列表</Dialog.Title>
               <Sidebar />
-            </div>
-            <div className="fixed inset-0 z-40 flex lg:hidden">
-              <div
-                className="fixed inset-0 bg-black/45 backdrop-blur-[1px]"
-                onClick={() => setLeftSidebarOpen(false)}
-                aria-hidden="true"
-              />
-              <div className="relative z-10 flex h-full shadow-2xl">
-                <Sidebar />
-              </div>
-            </div>
-          </>
-        )}
+            </Dialog.Content>
+          </Dialog.Portal>
+        </Dialog.Root>
 
         <div className="flex min-w-0 flex-1 flex-col">
-          <TopBar onOpenRuntimeSettings={onOpenRuntimeSettings} />
-
-          {errorBanner && (
-            <div className="flex items-center justify-between gap-2 border-b border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-4 py-2 text-xs text-[var(--status-danger)]">
-              <span className="flex items-center gap-2">
-                <AlertCircle className="h-3.5 w-3.5 shrink-0" />
-                <span>{errorBanner}</span>
-              </span>
-              <button
-                type="button"
-                onClick={clearError}
-                className="rounded p-0.5 hover:bg-black/5 cursor-pointer"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            </div>
-          )}
-
           {activePage === "chat" ? (
             <ChatWorkspace
+              header={header}
               approvalTarget={approvalTarget}
               onApprovalFocused={() => setApprovalTarget(null)}
               onConnectModel={offlineModel ? onOpenRuntimeSettings : undefined}
             />
           ) : (
-            <Suspense
-              fallback={
-                <div className="flex flex-1 items-center justify-center gap-2.5 text-xs text-[var(--fg-muted)]">
-                  <BrandLogo state="thinking" size={24} />
-                  <span>正在加载…</span>
-                </div>
-              }
-            >
-              {activePage === "settings" ? (
-                <SettingsPage />
-              ) : (
-                <NeuronsPage />
-              )}
-            </Suspense>
+            <>
+              {header}
+              <Suspense
+                fallback={
+                  <div className="flex flex-1 items-center justify-center gap-2.5 text-xs text-[var(--fg-muted)]">
+                    <BrandLogo state="thinking" size={24} />
+                    <span>正在加载…</span>
+                  </div>
+                }
+              >
+                {activePage === "settings" ? <SettingsPage /> : <NeuronsPage />}
+              </Suspense>
+            </>
           )}
         </div>
-
-        <CommandPalette />
-        <ToastViewport />
       </div>
+      <MobileTabBar />
+
+      <CommandPalette />
+      <ToastViewport />
+    </div>
   );
 }
 

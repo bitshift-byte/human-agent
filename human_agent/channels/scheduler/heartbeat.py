@@ -90,6 +90,8 @@ class HeartbeatScheduler:
                 for observation in await source.collect():
                     if enabled():
                         self.publish_observation(observation)
+            except asyncio.CancelledError:
+                return
             except asyncio.QueueFull:
                 logger.warning("Observation mailbox is full; skipped remaining patrol observations")
                 return
