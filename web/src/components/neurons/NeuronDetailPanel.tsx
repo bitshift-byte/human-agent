@@ -110,7 +110,7 @@ export function NeuronDetailPanel({
           <div className="text-xs font-medium text-[var(--fg-secondary)]">
             内容摘要
           </div>
-          <p className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3 text-[13px] leading-[1.65] text-[var(--fg-primary)]">
+          <p className="rounded-xl bg-[var(--bg-sidebar)] p-3 text-[13px] leading-[1.65] text-[var(--fg-primary)]">
             {neuron.core_summary}
           </p>
         </div>

@@ -138,7 +138,7 @@ export function ImGatewayPanel() {
   return (
     <section className="space-y-4">
       {/* Header & Action */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-sidebar)] px-4 py-3">
         <div className="space-y-0.5">
           <p className="text-sm font-semibold text-[var(--fg-primary)]">多端 IM 网关（飞书 / Telegram）</p>
           <p className="text-xs text-[var(--fg-secondary)]">
@@ -164,7 +164,7 @@ export function ImGatewayPanel() {
       </div>
 
       {/* Security & Routing Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-2.5 text-xs">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-sidebar)] px-4 py-2.5 text-xs">
         <div className="flex items-center gap-2 text-[var(--fg-primary)]">
           <ShieldCheck className="size-4 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
           <span>
@@ -187,12 +187,12 @@ export function ImGatewayPanel() {
               value={channelId}
               onChange={(e) => setChannelId(e.target.value)}
               required
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             />
             <select
               value={kind}
               onChange={(e) => setKind(e.target.value === "telegram" ? "telegram" : "feishu")}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             >
               <option value="feishu">飞书 / Feishu Webhook</option>
               <option value="telegram">Telegram Bot</option>
@@ -202,14 +202,14 @@ export function ImGatewayPanel() {
               placeholder="显示名称"
               value={displayName}
               onChange={(e) => setDisplayName(e.target.value)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             />
             <input
               type="text"
               placeholder="入站校验 Token / Secret Token"
               value={verificationToken}
               onChange={(e) => setVerificationToken(e.target.value)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             />
             {kind === "feishu" ? (
               <>
@@ -218,14 +218,14 @@ export function ImGatewayPanel() {
                   placeholder="飞书出站 Webhook URL"
                   value={webhookUrl}
                   onChange={(e) => setWebhookUrl(e.target.value)}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
                 <input
                   type="text"
                   placeholder="飞书签名密钥（可选）"
                   value={signingSecret}
                   onChange={(e) => setSigningSecret(e.target.value)}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
               </>
             ) : (
@@ -235,14 +235,14 @@ export function ImGatewayPanel() {
                   placeholder="Telegram Bot Token"
                   value={botToken}
                   onChange={(e) => setBotToken(e.target.value)}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
                 <input
                   type="text"
                   placeholder="默认接收 Chat ID"
                   value={defaultChatId}
                   onChange={(e) => setDefaultChatId(e.target.value)}
-                  className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
                 />
               </>
             )}
@@ -258,7 +258,7 @@ export function ImGatewayPanel() {
               placeholder="允许的发送者 ID 白名单（逗号或空格分隔，留空则仅依赖校验令牌）"
               value={allowedSenders}
               onChange={(e) => setAllowedSenders(e.target.value)}
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none sm:col-span-2"
+              className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50 sm:col-span-2"
             />
             <div className="flex justify-end gap-2 border-t border-[var(--border-subtle)] pt-3 sm:col-span-2">
               <Button type="button" size="sm" variant="ghost" onClick={() => setShowForm(false)}>
@@ -321,7 +321,7 @@ export function ImGatewayPanel() {
                   </Badge>
                 </header>
 
-                <div className="grid grid-cols-1 gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 sm:grid-cols-3">
+                <div className="grid grid-cols-1 gap-3 rounded-xl bg-[var(--bg-sidebar)] p-3.5 sm:grid-cols-3">
                   <div className="space-y-0.5">
                     <div className="text-[11px] text-[var(--fg-muted)]">渠道 ID</div>
                     <div className="truncate font-mono text-xs text-[var(--fg-primary)]">{ch.channel_id}</div>
@@ -363,7 +363,7 @@ export function ImGatewayPanel() {
         })}
 
         {!hasFeishu && (
-          <article className="flex h-full flex-col justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-5">
+          <article className="flex h-full flex-col justify-between gap-4 rounded-xl bg-[var(--bg-sidebar)] p-5">
             <div className="space-y-2.5">
               <header className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">
@@ -390,7 +390,7 @@ export function ImGatewayPanel() {
         )}
 
         {!hasTelegram && (
-          <article className="flex h-full flex-col justify-between gap-4 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-5">
+          <article className="flex h-full flex-col justify-between gap-4 rounded-xl bg-[var(--bg-sidebar)] p-5">
             <div className="space-y-2.5">
               <header className="flex items-center justify-between gap-2">
                 <div className="flex items-center gap-2.5">

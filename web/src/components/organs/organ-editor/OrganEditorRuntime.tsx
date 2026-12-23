@@ -3,7 +3,7 @@ import { Button } from "@/components/ui/primitives";
 import type { ExecutionPolicyConfig, ModelOverrideConfig, OrganCapabilityProfile, OrganEditorOptions } from "@/types/neural";
 import { maySetTemperature, maySetWriteScope, ORGAN_EDITOR_INPUT, type RuntimeEditorDraft } from "./organEditorConfig";
 
-const SECTION = "space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 sm:p-4";
+const SECTION = "space-y-3 rounded-xl bg-[var(--bg-sidebar)] p-3.5 sm:p-4";
 const TITLE = "text-sm font-semibold text-[var(--fg-primary)]";
 const FIELD = "grid gap-1.5 text-xs font-medium text-[var(--fg-primary)]";
 const HINT = "text-xs leading-relaxed text-[var(--fg-secondary)]";

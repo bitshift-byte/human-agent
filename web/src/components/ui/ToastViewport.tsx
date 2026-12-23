@@ -5,22 +5,18 @@ import { cn } from "@/lib/utils";
 
 const TONE_STYLES = {
   ok: {
-    box: "border-[var(--status-ok)]/30 bg-[var(--bg-surface)] text-[var(--fg-primary)]",
     icon: "text-[var(--status-ok)]",
     Icon: CheckCircle2,
   },
   warn: {
-    box: "border-[var(--status-warn)]/35 bg-[var(--bg-surface)] text-[var(--fg-primary)]",
     icon: "text-[var(--status-warn)]",
     Icon: AlertTriangle,
   },
   danger: {
-    box: "border-[var(--status-danger)]/35 bg-[var(--bg-surface)] text-[var(--fg-primary)]",
     icon: "text-[var(--status-danger)]",
     Icon: XCircle,
   },
   neutral: {
-    box: "border-[var(--border-strong)] bg-[var(--bg-surface)] text-[var(--fg-primary)]",
     icon: "text-[var(--accent-primary)]",
     Icon: Info,
   },
@@ -34,7 +30,7 @@ export function ToastViewport() {
     <div
       aria-live="polite"
       aria-atomic="false"
-      className="pointer-events-none fixed top-16 right-5 z-[90] flex w-[min(92vw,22rem)] flex-col gap-2"
+      className="pointer-events-none fixed inset-x-0 top-16 z-[90] mx-auto flex w-fit max-w-[min(92vw,24rem)] flex-col items-center gap-2"
     >
       <AnimatePresence initial={false}>
         {toasts.map((toast) => {
@@ -44,13 +40,12 @@ export function ToastViewport() {
             <motion.div
               key={toast.id}
               layout
-              initial={{ opacity: 0, y: -10, scale: 0.96 }}
+              initial={{ opacity: 0, y: -8, scale: 0.98 }}
               animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: -6, scale: 0.96 }}
-              transition={{ type: "spring", stiffness: 420, damping: 32 }}
+              exit={{ opacity: 0, y: -8, scale: 0.98 }}
+              transition={{ duration: 0.18, ease: [0.4, 0, 0.2, 1] }}
               className={cn(
-                "pointer-events-auto flex items-center gap-2.5 rounded-xl border px-3.5 py-2.5 text-xs font-medium shadow-[var(--shadow-dock)] backdrop-blur-md",
-                tone.box
+                "glass pointer-events-auto flex items-center gap-2 rounded-[22px] py-2.5 pl-3.5 pr-2.5 text-[13px] text-[var(--fg-primary)]"
               )}
               role="status"
             >

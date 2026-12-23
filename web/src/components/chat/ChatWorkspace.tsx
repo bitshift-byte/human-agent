@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from "react";
+import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { motion } from "motion/react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
@@ -22,8 +22,10 @@ import { RightInspector } from "@/components/chat/RightInspector";
 import { ProprioceptionModal } from "@/components/collab/ProprioceptionModal";
 import { Button } from "@/components/ui/primitives";
 import { BrandLogo } from "@/components/ui/BrandLogo";
+import { PersonaAvatar } from "@/components/ui/PersonaAvatar";
 import { focusApprovalCard, type DesktopApprovalLink } from "@/lib/desktop";
-import { formatModelLabel } from "@/lib/utils";
+import { DESKTOP_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
+import { formatShortTime } from "@/lib/utils";
 
 const STARTER_PROMPTS = [
   {
@@ -31,34 +33,41 @@ const STARTER_PROMPTS = [
     prompt: "帮我整理一份本周项目的研发进展周报。",
     hint: "汇集近期工作记录，按偏好生成结构化文档",
     Icon: FileText,
-    tone: "text-[var(--accent-tertiary)] bg-[var(--accent-tertiary-soft)]",
   },
   {
     title: "记住工作习惯",
     prompt: "记住：以后所有周报统一用四段式，单独增加「风险与阻塞」一栏。",
     hint: "一句话沉淀偏好，后续任务自动遵守",
     Icon: Sparkles,
-    tone: "text-[var(--accent-primary)] bg-[var(--accent-neural-soft)]",
   },
   {
     title: "多专员接力改代码",
     prompt: "让 Claude Code 实现改动，再用 Codex 补单测并在隔离工作树里验证通过。",
     hint: "独立分支开发与测试，审阅 Diff 后合并",
     Icon: GitMerge,
-    tone: "text-[var(--status-ok)] bg-[var(--status-ok-soft)]",
   },
 ];
 
-const DESKTOP_INSPECTOR_QUERY = "(min-width: 64rem)";
+const SEPARATOR_GAP_MS = 30 * 60 * 1000;
 
-function subscribeDesktopInspector(onChange: () => void) {
-  const media = window.matchMedia(DESKTOP_INSPECTOR_QUERY);
-  media.addEventListener("change", onChange);
-  return () => media.removeEventListener("change", onChange);
-}
+/** Label above a turn when a new day or a long pause starts; empty when it continues the previous one. */
+function getTimeSeparator(current?: string, previous?: string): string {
+  const time = Date.parse(current ?? "");
+  if (Number.isNaN(time)) return "";
+  const before = Date.parse(previous ?? "");
+  const date = new Date(time);
+  const sameDayAsPrevious = !Number.isNaN(before) && new Date(before).toDateString() === date.toDateString();
+  if (sameDayAsPrevious && time - before < SEPARATOR_GAP_MS) return "";
 
-function getDesktopInspector() {
-  return window.matchMedia(DESKTOP_INSPECTOR_QUERY).matches;
+  const clock = formatShortTime(current);
+  const now = new Date();
+  if (date.toDateString() === now.toDateString()) return clock;
+  const day = date.toLocaleDateString("zh-CN", {
+    year: date.getFullYear() === now.getFullYear() ? undefined : "numeric",
+    month: "long",
+    day: "numeric",
+  });
+  return `${day} ${clock}`;
 }
 
 function getInspectorToggle() {
@@ -66,10 +75,12 @@ function getInspectorToggle() {
 }
 
 export function ChatWorkspace({
+  header,
   approvalTarget,
   onApprovalFocused,
   onConnectModel,
 }: {
+  header: ReactNode;
   approvalTarget?: DesktopApprovalLink | null;
   onApprovalFocused?: () => void;
   onConnectModel?: () => void;
@@ -91,9 +102,8 @@ export function ChatWorkspace({
   const openSettingsTab = useNeuralStore((s) => s.openSettingsTab);
   const neuronsCount = useNeuralStore((s) => s.neurons.length);
   const registeredOrgans = useNeuralStore((s) => s.registeredOrgans);
-  const llmProvider = useNeuralStore((s) => s.llmProvider);
   const proactiveMode = useNeuralStore((s) => s.proactiveSummary.mode);
-  const desktopInspector = useSyncExternalStore(subscribeDesktopInspector, getDesktopInspector);
+  const desktopInspector = useMediaQuery(DESKTOP_QUERY);
   const desktopInspectorOpen = desktopInspector && rightInspectorOpen;
 
   const scrollerRef = useRef<HTMLDivElement | null>(null);
@@ -103,11 +113,23 @@ export function ChatWorkspace({
   const prevTurnsCountRef = useRef(turns.length);
   const drawerReturnFocus = useRef<HTMLElement | null>(null);
   const approvalJump = useRef<string | null>(null);
+  const composerRef = useRef<HTMLDivElement | null>(null);
+  const [composerHeight, setComposerHeight] = useState(112);
   const [showJumpBottom, setShowJumpBottom] = useState(false);
+
+  // The composer floats over the thread, so the thread reserves its measured height at the end.
+  useLayoutEffect(() => {
+    const composer = composerRef.current;
+    if (!composer) return;
+    const measure = () => setComposerHeight(composer.offsetHeight);
+    measure();
+    const observer = new ResizeObserver(measure);
+    observer.observe(composer);
+    return () => observer.disconnect();
+  }, []);
 
   const lastVisibleTurn = turns[turns.length - 1];
   const readyOrgansCount = registeredOrgans.filter((o) => o.available !== false).length;
-  const modelInfo = formatModelLabel(llmProvider);
 
   const handleScroll = useCallback(() => {
     const el = scrollerRef.current;
@@ -232,8 +254,9 @@ export function ChatWorkspace({
   return (
     <div className="relative flex flex-1 min-h-0 overflow-hidden">
       <PanelGroup direction="horizontal" className="flex-1 min-h-0">
-        <Panel id="chat" order={1} defaultSize={desktopInspectorOpen ? 64 : 100} minSize={48}>
-          <div className="relative flex h-full flex-col justify-between min-w-0">
+        <Panel id="chat" order={1} defaultSize={desktopInspectorOpen ? 66 : 100} minSize={48}>
+          <div className="relative flex h-full min-w-0 flex-col">
+            {header}
             {sessionReady && !missingSession && (
               <ProactiveWorkspace
                 key={activeSessionId ?? "workspace"}
@@ -246,18 +269,21 @@ export function ChatWorkspace({
             <div
               ref={scrollerRef}
               onScroll={handleScroll}
-              className={turns.length === 0 ? "ambient-hero-glow flex-1 overflow-y-auto px-5 py-6 sm:px-8" : "flex-1 overflow-y-auto px-5 py-6 sm:px-8"}
+              role="region"
+              aria-label="聊天对话"
+              style={{ scrollPaddingBottom: composerHeight }}
+              className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-3 pt-6 sm:px-6"
             >
               <div ref={contentRef} className="mx-auto max-w-3xl">
                 {storageError && (
-                  <div className="mb-4 rounded-xl border border-[var(--status-danger)]/30 bg-[var(--status-danger-soft)] px-3.5 py-2.5 text-xs text-[var(--status-danger-ink)]">
+                  <div className="mb-4 rounded-2xl bg-[var(--status-danger-soft)] px-4 py-3 text-[13px] text-[var(--status-danger-ink)]">
                     {storageError}
                   </div>
                 )}
 
                 {missingSession ? (
                   <div className="py-16 text-center text-sm text-[var(--fg-muted)]">
-                    找不到这段对话，请从左侧选择历史记录或开启新对话。
+                    找不到这段对话，请从对话列表选择其他对话，或新建旁聊。
                   </div>
                 ) : !sessionReady && turns.length === 0 ? (
                   <div className="flex items-center justify-center gap-2.5 py-20 text-xs text-[var(--fg-muted)]">
@@ -269,37 +295,36 @@ export function ChatWorkspace({
                     initial={{ opacity: 0, y: 12 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ duration: 0.32, ease: "easeOut" }}
-                    className="py-10 sm:py-16 space-y-8"
+                    className="flex flex-col items-center gap-8 py-8 text-center sm:py-14"
                   >
-                    <div className="space-y-4">
-                      <BrandLogo state="idle" size={44} label="Human Agent" />
+                    <div className="flex flex-col items-center gap-4">
+                      <PersonaAvatar size={88} />
                       <div className="space-y-2">
-                        <h2 className="text-[28px] sm:text-[34px] font-semibold tracking-[-0.03em] leading-tight text-[var(--fg-primary)]">
+                        <h2 className="text-[24px] font-semibold leading-8 tracking-[-0.015em] sm:text-[28px] sm:leading-9 text-[var(--fg-primary)]">
                           {onConnectModel ? "欢迎使用 Human Agent" : "今天想推进什么？"}
                         </h2>
-                        <p className="max-w-xl text-[14px] leading-relaxed text-[var(--fg-secondary)]">
+                        <p className="mx-auto max-w-md text-[15px] leading-[22px] text-[var(--fg-secondary)]">
                           {onConnectModel
                             ? "你可以先查看历史对话，或告诉我需要记住的工作习惯。连接模型后，就能自由提问或把任务交给专员。"
                             : "直接交代需求或让我记住你的习惯。查资料、改代码、跑测试会交给后台专员并行处理，期间随时可以继续对话。"}
                         </p>
                       </div>
 
-                      {/* System Readiness Strip */}
-                      <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                      <div className="flex flex-wrap items-center justify-center gap-1 text-[13px]">
                         <button
                           type="button"
                           onClick={() => openSettingsTab("agents")}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--fg-secondary)] shadow-[var(--shadow-card)] transition hover:border-[var(--accent-primary)]/45 hover:text-[var(--fg-primary)] cursor-pointer"
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-[var(--fg-secondary)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
                         >
-                          <Bot className="size-3.5 text-[var(--status-ok)]" aria-hidden="true" />
+                          <Bot className="size-3.5" aria-hidden="true" />
                           <span className="tabular-nums">{readyOrgansCount} 位专员就绪</span>
                         </button>
                         <button
                           type="button"
                           onClick={() => setActivePage("neurons")}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--fg-secondary)] shadow-[var(--shadow-card)] transition hover:border-[var(--accent-primary)]/45 hover:text-[var(--fg-primary)] cursor-pointer"
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-[var(--fg-secondary)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
                         >
-                          <Brain className="size-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
+                          <Brain className="size-3.5" aria-hidden="true" />
                           <span className="tabular-nums">{neuronsCount} 条长期记忆</span>
                         </button>
                         <button
@@ -308,66 +333,46 @@ export function ChatWorkspace({
                             setRightPanelTab("proactive");
                             setRightInspectorOpen(true);
                           }}
-                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-3 py-1.5 font-medium text-[var(--fg-secondary)] shadow-[var(--shadow-card)] transition hover:border-[var(--accent-primary)]/45 hover:text-[var(--fg-primary)] cursor-pointer"
+                          className="inline-flex cursor-pointer items-center gap-1.5 rounded-full px-3 py-1.5 text-[var(--fg-secondary)] transition-colors hover:bg-[var(--bg-elevated)] hover:text-[var(--fg-primary)]"
                         >
-                          <Radar className="size-3.5 text-[var(--accent-tertiary)]" aria-hidden="true" />
+                          <Radar className="size-3.5" aria-hidden="true" />
                           <span>{proactiveLabel}</span>
                         </button>
-                        <span
-                          className="inline-flex items-center gap-1.5 rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-1.5 font-mono text-[11px] text-[var(--fg-muted)]"
-                          title={modelInfo.detail}
-                        >
-                          <span className="size-1.5 rounded-full bg-[var(--accent-primary)]" aria-hidden="true" />
-                          <span>{modelInfo.short}</span>
-                        </span>
                       </div>
                     </div>
 
-                    {/* 3-Column Bento Starter Prompts */}
                     {onConnectModel ? (
                       <Button variant="primary" size="md" onClick={onConnectModel}>
                         连接模型
                         <ArrowRight aria-hidden className="size-4" />
                       </Button>
                     ) : (
-                      <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
-                        {STARTER_PROMPTS.map((item) => {
-                          const Icon = item.Icon;
-                          return (
-                            <motion.button
-                              key={item.title}
-                              type="button"
-                              whileHover={{ y: -2 }}
-                              whileTap={{ scale: 0.985 }}
-                              transition={{ type: "spring", stiffness: 450, damping: 28 }}
-                              onClick={() => void sendMessage(item.prompt)}
-                              className="group flex h-full flex-col justify-between gap-4 rounded-2xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] p-4 text-left shadow-[var(--shadow-card)] transition-colors duration-150 hover:border-[var(--accent-primary)]/50 cursor-pointer"
-                            >
-                              <div className="space-y-3">
-                                <span className={`inline-flex size-8 items-center justify-center rounded-xl ${item.tone}`}>
-                                  <Icon className="size-4" aria-hidden="true" />
-                                </span>
-                                <div className="space-y-1">
-                                  <div className="text-[13.5px] font-semibold text-[var(--fg-primary)]">
-                                    {item.title}
-                                  </div>
-                                  <div className="text-xs leading-relaxed text-[var(--fg-secondary)]">
-                                    {item.hint}
-                                  </div>
-                                </div>
-                              </div>
-                              <div className="flex items-center gap-1 text-[11.5px] font-medium text-[var(--accent-primary)] opacity-80 transition group-hover:opacity-100">
-                                <span>立即开始</span>
-                                <ArrowRight className="size-3.5 transition-transform group-hover:translate-x-0.5" />
-                              </div>
-                            </motion.button>
-                          );
-                        })}
+                      <div className="grid w-full max-w-xl gap-1">
+                        {STARTER_PROMPTS.map(({ title, prompt, hint, Icon }) => (
+                          <button
+                            key={title}
+                            type="button"
+                            onClick={() => void sendMessage(prompt)}
+                            className="group flex w-full cursor-pointer items-center gap-3 rounded-2xl p-2 text-left transition-colors duration-150 hover:bg-[var(--bg-elevated)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+                          >
+                            <span className="grid size-10 shrink-0 place-items-center rounded-[10px] bg-[var(--bg-elevated)] transition-colors group-hover:bg-[var(--bg-container-high)]">
+                              <Icon className="size-[18px]" aria-hidden="true" />
+                            </span>
+                            <span className="min-w-0 flex-1">
+                              <span className="block text-sm font-medium leading-5">{title}</span>
+                              <span className="block truncate text-[13px] leading-[18px] text-[var(--fg-secondary)]">{hint}</span>
+                            </span>
+                            <ArrowRight
+                              className="mr-2 size-4 shrink-0 text-[var(--fg-muted)] opacity-0 transition-opacity group-hover:opacity-100 group-focus-visible:opacity-100"
+                              aria-hidden="true"
+                            />
+                          </button>
+                        ))}
                       </div>
                     )}
                   </motion.div>
                 ) : (
-                  <div className="space-y-7 pb-4">
+                  <div className="space-y-5 pb-3">
                     {historyBefore !== null && (
                       <div className="flex justify-center">
                         <Button
@@ -386,36 +391,50 @@ export function ChatWorkspace({
                       </div>
                     )}
 
-                    {turns.map((turn) => (
-                      <TurnItem
-                        key={turn.id}
-                        turn={turn}
-                        task={
-                          turn.dispatchedTaskId
-                            ? tasksById[turn.dispatchedTaskId]
-                            : undefined
-                        }
-                      />
-                    ))}
+                    {turns.map((turn, index) => {
+                      const previous = turns[index - 1];
+                      const separator = getTimeSeparator(
+                        turn.userCreatedAt ?? turn.replyCreatedAt,
+                        previous?.replyCreatedAt ?? previous?.userCreatedAt
+                      );
+                      return (
+                        <Fragment key={turn.id}>
+                          {separator && (
+                            <p className="py-1.5 text-center text-xs tabular-nums text-[var(--fg-muted)]">{separator}</p>
+                          )}
+                          <TurnItem
+                            turn={turn}
+                            task={turn.dispatchedTaskId ? tasksById[turn.dispatchedTaskId] : undefined}
+                          />
+                        </Fragment>
+                      );
+                    })}
                   </div>
                 )}
+                <div aria-hidden="true" style={{ height: composerHeight + 8 }} />
               </div>
             </div>
 
             {showJumpBottom && (
-              <div className="pointer-events-none absolute bottom-[148px] left-0 right-0 flex justify-center z-20">
+              <div className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ bottom: composerHeight + 12 }}>
                 <button
                   type="button"
                   onClick={() => scrollToBottom(true)}
-                  className="pointer-events-auto inline-flex items-center gap-1.5 rounded-full border border-[var(--border-strong)] bg-[var(--bg-surface)]/95 px-3.5 py-1.5 text-xs font-medium text-[var(--fg-primary)] shadow-[var(--shadow-dock)] backdrop-blur transition hover:bg-[var(--bg-hover)] cursor-pointer active:scale-95"
+                  aria-label="回到最新"
+                  title="回到最新"
+                  className="glass pointer-events-auto grid size-9 cursor-pointer place-items-center rounded-full transition hover:brightness-95"
                 >
-                  <ArrowDown className="h-3.5 w-3.5 text-[var(--accent-primary)]" />
-                  <span>回到最新</span>
+                  <ArrowDown className="size-[18px]" aria-hidden="true" />
                 </button>
               </div>
             )}
 
-            <Composer />
+            <div
+              ref={composerRef}
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-[var(--bg-app)] from-35% to-transparent pt-2"
+            >
+              <Composer />
+            </div>
           </div>
         </Panel>
 
@@ -433,8 +452,8 @@ export function ChatWorkspace({
             <Panel
               id="inspector"
               order={2}
-              defaultSize={36}
-              minSize={24}
+              defaultSize={34}
+              minSize={26}
               maxSize={48}
             >
               <RightInspector onClose={closeInspector} onJumpToApproval={handleApprovalJump} />
@@ -446,9 +465,9 @@ export function ChatWorkspace({
       {!desktopInspector && (
         <Dialog.Root open={rightInspectorOpen} onOpenChange={setRightInspectorOpen}>
           <Dialog.Portal>
-            <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45 backdrop-blur-[2px]" />
+            <Dialog.Overlay className="fixed inset-0 z-40 bg-black/45" />
             <Dialog.Content
-              className="fixed inset-y-0 right-0 z-40 flex h-dvh w-[min(92vw,28rem)] min-w-0 border-l border-[var(--border-subtle)] shadow-2xl focus:outline-none"
+              className="fixed inset-y-0 right-0 z-40 flex h-dvh w-[min(92vw,28rem)] min-w-0 shadow-2xl focus:outline-none"
               aria-describedby={undefined}
               onOpenAutoFocus={() => {
                 const current = document.activeElement;

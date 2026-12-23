@@ -135,7 +135,7 @@ export function SchedulesPanel() {
   return (
     <section className="space-y-4">
       {/* Header Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-sidebar)] px-4 py-3">
         <div className="space-y-0.5">
           <p className="text-sm font-semibold text-[var(--fg-primary)]">定时任务调度（Cron / APScheduler）</p>
           <p className="text-xs text-[var(--fg-secondary)]">
@@ -193,7 +193,7 @@ export function SchedulesPanel() {
               value={name}
               onChange={(e) => setName(e.target.value)}
               required
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+              className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
             />
             <div className="flex gap-2">
               <input
@@ -202,14 +202,14 @@ export function SchedulesPanel() {
                 value={cronExpr}
                 onChange={(e) => setCronExpr(e.target.value)}
                 required
-                className="min-w-0 flex-1 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                className="min-w-0 flex-1 rounded-xl bg-[var(--bg-elevated)] px-3 py-2 font-mono text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
               />
               <input
                 type="text"
                 placeholder="时区"
                 value={timezone}
                 onChange={(e) => setTimezone(e.target.value)}
-                className="w-32 rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                className="w-32 rounded-xl bg-[var(--bg-elevated)] px-2.5 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
               />
             </div>
             <div className="flex flex-wrap items-center gap-1.5 sm:col-span-2">
@@ -231,7 +231,7 @@ export function SchedulesPanel() {
               value={prompt}
               onChange={(e) => setPrompt(e.target.value)}
               required
-              className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none sm:col-span-2"
+              className="rounded-xl bg-[var(--bg-elevated)] px-3 py-2 text-xs text-[var(--fg-primary)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50 sm:col-span-2"
             />
             <div className="flex flex-wrap items-center justify-between gap-2 border-t border-[var(--border-subtle)] pt-3 sm:col-span-2">
               <label className="flex items-center gap-2 text-xs text-[var(--fg-secondary)] cursor-pointer">

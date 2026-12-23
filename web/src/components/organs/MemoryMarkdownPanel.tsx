@@ -98,7 +98,7 @@ export function MemoryMarkdownPanel() {
   return (
     <section className="space-y-4">
       {/* Header Banner */}
-      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-4 py-3">
+      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[var(--bg-sidebar)] px-4 py-3">
         <div className="space-y-0.5">
           <div className="flex items-center gap-2">
             <FileText className="size-4 text-[var(--accent-primary)]" aria-hidden="true" />
@@ -265,7 +265,7 @@ export function MemoryMarkdownPanel() {
                   rows={16}
                   value={content}
                   onChange={(e) => setContent(e.target.value)}
-                  className="w-full rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 font-mono text-xs leading-relaxed text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
+                  className="w-full rounded-xl bg-[var(--bg-sidebar)] p-3.5 font-mono text-xs leading-relaxed text-[var(--fg-primary)] focus:border-[var(--accent-primary)] focus:outline-none"
                 />
               </div>
             )}

@@ -333,7 +333,7 @@ export function DesktopRuntimeGate({ children }: { children: (openSettings: () =
               Human Agent
             </div>
             <div className="space-y-3">
-              <h1 className="max-w-[10em] font-serif text-[28px] font-medium tracking-[-0.02em] sm:text-[32px]">设置桌面工作台</h1>
+              <h1 className="max-w-[10em] text-[28px] font-semibold tracking-[-0.02em] sm:text-[32px]">设置桌面工作台</h1>
               <p className="max-w-[22em] text-sm leading-relaxed text-[var(--fg-secondary)]">
                 选择专员可以使用的工作区文件夹。模型可以稍后再设置。
               </p>

@@ -72,25 +72,25 @@ export function CommandPalette() {
   return (
     <Dialog.Root open={open} onOpenChange={setOpen}>
       <Dialog.Portal>
-        <Dialog.Overlay className="fixed inset-0 z-50 bg-[var(--accent-inverse)]/35 backdrop-blur-[2px]" />
+        <Dialog.Overlay className="fixed inset-0 z-50 bg-black/30 dark:bg-black/55" />
         <Dialog.Content
           aria-describedby={undefined}
-          className="fixed left-1/2 top-[16%] z-50 w-[92vw] max-w-xl -translate-x-1/2 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] shadow-[var(--shadow-dock)] focus:outline-none"
+          className="fixed left-1/2 top-[16%] z-50 w-[92vw] max-w-xl -translate-x-1/2 overflow-hidden rounded-[26px] bg-[var(--bg-surface)] shadow-[var(--shadow-dock)] focus:outline-none"
         >
           <Dialog.Title className="sr-only">全局搜索与快捷操作</Dialog.Title>
           <Command className="flex flex-col" loop>
-            <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-3.5 py-3">
+            <div className="flex items-center gap-2.5 border-b border-[var(--border-subtle)] px-5 py-4">
               <Search className="h-4 w-4 shrink-0 text-[var(--fg-muted)]" />
               <Command.Input
                 autoFocus
                 value={query}
                 onValueChange={setQuery}
                 placeholder="搜索历史对话、已记住的偏好、专员或快捷操作..."
-                className="w-full bg-transparent text-sm text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none"
+                className="w-full bg-transparent text-base text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none"
               />
             </div>
 
-            <Command.List className="max-h-80 overflow-y-auto p-2 text-xs">
+            <Command.List className="max-h-[min(26rem,60dvh)] overflow-y-auto p-2 text-[13px]">
               <Command.Empty className="py-8 text-center text-[var(--fg-muted)]">
                 没有找到匹配的内容
               </Command.Empty>
@@ -105,7 +105,7 @@ export function CommandPalette() {
                       key={`session-${hit.session_id}`}
                       value={`${query} ${hit.title} ${hit.snippet}`}
                       onSelect={() => runAndClose(() => selectSession(hit.session_id))}
-                      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         <MessageSquare className="h-3.5 w-3.5 shrink-0 text-[var(--accent-neural)]" />
@@ -132,17 +132,17 @@ export function CommandPalette() {
               >
                 <Command.Item
                   onSelect={() => runAndClose(() => void startNewSession())}
-                  className="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <span className="flex items-center gap-2">
                     <Plus className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
-                    <span>新建对话</span>
+                    <span>新建旁聊</span>
                   </span>
                 </Command.Item>
 
                 <Command.Item
                   onSelect={() => runAndClose(() => setActivePage("chat"))}
-                  className="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <span className="flex items-center gap-2">
                     <MessageSquare className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
@@ -152,7 +152,7 @@ export function CommandPalette() {
 
                 <Command.Item
                   onSelect={() => runAndClose(() => setActivePage("neurons"))}
-                  className="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <span className="flex items-center gap-2">
                     <Network className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
@@ -162,7 +162,7 @@ export function CommandPalette() {
 
                 <Command.Item
                   onSelect={() => runAndClose(() => openSettingsTab("agents"))}
-                  className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer items-center gap-2 rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <Cpu className="size-3.5 text-[var(--fg-secondary)]" aria-hidden="true" />
                   专员管理
@@ -170,7 +170,7 @@ export function CommandPalette() {
 
                 <Command.Item
                   onSelect={() => runAndClose(() => openSettingsTab("api"))}
-                  className="flex cursor-pointer items-center gap-2 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer items-center gap-2 rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <Settings className="size-3.5 text-[var(--fg-secondary)]" aria-hidden="true" />
                   系统设置
@@ -178,7 +178,7 @@ export function CommandPalette() {
 
                 <Command.Item
                   onSelect={() => runAndClose(() => void toggleDnd())}
-                  className="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <span className="flex items-center gap-2">
                     <BellOff className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
@@ -188,7 +188,7 @@ export function CommandPalette() {
 
                 <Command.Item
                   onSelect={() => runAndClose(() => void runSleepCycle())}
-                  className="flex cursor-pointer items-center justify-between rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                  className="flex cursor-pointer items-center justify-between rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                 >
                   <span className="flex items-center gap-2">
                     <Moon className="h-3.5 w-3.5 text-[var(--fg-secondary)]" />
@@ -209,7 +209,7 @@ export function CommandPalette() {
                       onSelect={() =>
                         runAndClose(() => selectNeuron(n.neuron_id, true))
                       }
-                      className="flex cursor-pointer items-center justify-between gap-3 rounded-lg px-2.5 py-2 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
+                      className="flex cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2.5 text-[var(--fg-primary)] aria-selected:bg-[var(--bg-hover)]"
                     >
                       <div className="flex min-w-0 items-center gap-2">
                         {n.neuron_type === "organ" ? (

@@ -366,7 +366,7 @@ export function OrgansManagementPanel() {
           {visibleOrgans.length > 0 ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="font-serif text-[19px] font-medium tracking-[-0.01em] text-[var(--fg-primary)] tabular-nums">
+                <h3 className="text-[19px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] tabular-nums">
                   {filterOptions.find((f) => f.key === lifecycleFilter)?.label} ({visibleOrgans.length})
                 </h3>
                 <span className="text-xs text-[var(--fg-secondary)]">
@@ -431,7 +431,7 @@ export function OrgansManagementPanel() {
       )}
 
       {Boolean(report?.organ_lifecycle_changes?.length) && (
-        <div className="space-y-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-4" aria-label="本轮夜间整理">
+        <div className="space-y-2 rounded-xl bg-[var(--bg-sidebar)] p-4" aria-label="本轮夜间整理">
           <h3 className="text-sm font-semibold text-[var(--fg-primary)]">本轮夜间整理</h3>
           <ul className="space-y-1 text-xs text-[var(--fg-secondary)]">
             {report?.organ_lifecycle_changes?.map((entry, index) => <li key={`${entry}-${index}`}>{entry}</li>)}

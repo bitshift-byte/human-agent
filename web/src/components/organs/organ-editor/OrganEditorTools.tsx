@@ -14,7 +14,7 @@ import type {
 } from "@/types/neural";
 import { ORGAN_EDITOR_INPUT } from "./organEditorConfig";
 
-const SECTION = "space-y-3 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3.5 sm:p-4";
+const SECTION = "space-y-3 rounded-xl bg-[var(--bg-sidebar)] p-3.5 sm:p-4";
 const TITLE = "text-sm font-semibold text-[var(--fg-primary)]";
 const HINT = "text-xs leading-relaxed text-[var(--fg-secondary)]";
 const DISCLOSURE = "flex cursor-pointer list-none items-center gap-1.5 rounded-md text-xs font-medium text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-[var(--accent-primary)] [&::-webkit-details-marker]:hidden";

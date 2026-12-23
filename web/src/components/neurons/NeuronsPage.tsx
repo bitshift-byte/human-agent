@@ -156,7 +156,7 @@ export function NeuronsPage() {
   ];
 
   return (
-    <div className="flex-1 overflow-y-auto px-5 py-6 sm:px-8">
+    <div className="flex-1 overflow-y-auto px-4 pb-10 pt-4 sm:px-8">
       <div className="mx-auto max-w-[90rem] space-y-5">
         {/* Page Header */}
         <div className="flex flex-wrap items-end justify-between gap-4">
@@ -184,7 +184,7 @@ export function NeuronsPage() {
               <span>{isSleeping ? "正在整理..." : "立即整理记忆"}</span>
             </Button>
 
-            <div className="inline-flex items-center rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-1 text-xs">
+            <div className="inline-flex items-center rounded-full bg-[var(--bg-elevated)] p-1 text-[13px]">
               {[
                 { id: "graph" as const, label: "关系图谱", Icon: LayoutGrid },
                 { id: "directory" as const, label: "列表检索", Icon: Table2 },
@@ -197,7 +197,7 @@ export function NeuronsPage() {
                     type="button"
                     onClick={() => setSubView(id)}
                     className={cn(
-                      "relative flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-medium transition-colors cursor-pointer",
+                      "relative flex items-center gap-1.5 rounded-full px-3.5 py-1.5 font-medium transition-colors cursor-pointer",
                       active ? "text-[var(--fg-primary)]" : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
                     )}
                   >
@@ -206,7 +206,7 @@ export function NeuronsPage() {
                         layoutId="neurons-subview-pill"
                         transition={{ type: "spring", stiffness: 460, damping: 36 }}
                         aria-hidden="true"
-                        className="absolute inset-0 rounded-lg bg-[var(--bg-surface)] shadow-[var(--shadow-card)]"
+                        className="absolute inset-0 rounded-full bg-[var(--bg-surface)] shadow-[var(--shadow-float)] dark:bg-[var(--bg-container-high)]"
                       />
                     )}
                     <Icon className={cn("relative z-10 h-3.5 w-3.5", active && "text-[var(--accent-primary)]")} />
@@ -371,7 +371,7 @@ export function NeuronsPage() {
                 value={query}
                 onChange={(e) => setQuery(e.target.value)}
                 placeholder="搜索名称、关键词或内容..."
-                className="w-full rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-8.5 pr-3 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:border-[var(--accent-primary)] focus:outline-none"
+                className="w-full rounded-xl bg-[var(--bg-elevated)] py-1.5 pl-8.5 pr-3 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-none focus:ring-2 focus:ring-[var(--accent-primary)]/50"
               />
             </div>
           )}
@@ -639,7 +639,7 @@ export function NeuronsPage() {
                     {inspectedEpisode.user_text}
                   </div>
                 </div>
-                <div className="space-y-1 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-3">
+                <div className="space-y-1 rounded-xl bg-[var(--bg-sidebar)] p-3">
                   <div className="text-[11px] font-medium text-[var(--fg-secondary)]">当时回复 / 交付</div>
                   <div className="whitespace-pre-wrap leading-relaxed text-[var(--fg-primary)]">
                     {inspectedEpisode.assistant_text || "（无正文记录）"}
