@@ -366,7 +366,7 @@ export function OrgansManagementPanel() {
           {visibleOrgans.length > 0 ? (
             <div className="space-y-3">
               <div className="flex items-center justify-between">
-                <h3 className="font-serif text-[19px] font-medium tracking-[-0.01em] text-[var(--fg-primary)] tabular-nums">
+                <h3 className="text-[19px] font-semibold tracking-[-0.01em] text-[var(--fg-primary)] tabular-nums">
                   {filterOptions.find((f) => f.key === lifecycleFilter)?.label} ({visibleOrgans.length})
                 </h3>
                 <span className="text-xs text-[var(--fg-secondary)]">

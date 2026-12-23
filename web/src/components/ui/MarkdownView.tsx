@@ -167,7 +167,7 @@ function CodeBlock({
   };
 
   return (
-    <div className="not-prose my-3 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] font-sans shadow-2xs">
+    <div className="not-prose my-3 overflow-hidden rounded-xl bg-[var(--bg-sidebar)] font-sans">
       <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">
         <div className="flex min-w-0 items-center gap-2">
           <span className="truncate font-mono font-medium text-[var(--fg-secondary)]">
@@ -311,7 +311,7 @@ export function MarkdownView({
 }) {
   const isCompact = variant === "compact";
   const isDocument = variant === "document";
-  const resolvedFontStyle = fontStyle ?? (isCompact ? "sans" : "serif");
+  const resolvedFontStyle = fontStyle ?? (isDocument ? "serif" : "sans");
 
   const components = useMemo<Components>(() => {
     const collapsibleCode = variant !== "document";
@@ -325,7 +325,7 @@ export function MarkdownView({
               ? "mt-3.5 mb-2 pb-1 text-[15.5px] font-semibold tracking-tight leading-snug"
               : isDocument
               ? "font-serif mt-7 mb-3.5 pb-2 text-[26px] font-medium tracking-[-0.015em] leading-tight"
-              : "font-serif mt-4.5 mb-2.5 pb-1.5 text-[1.45rem] font-medium tracking-[-0.015em] leading-snug"
+              : "mt-4 mb-2 border-b-0 text-[19px] font-semibold tracking-[-0.015em] leading-snug"
           )}
         >
           {children}
@@ -340,7 +340,7 @@ export function MarkdownView({
               ? "mt-3 mb-1.5 pb-1 text-[14px] font-semibold tracking-tight leading-snug"
               : isDocument
               ? "font-serif mt-6 mb-3 pb-1.5 text-[21px] font-medium tracking-[-0.015em] leading-snug"
-              : "font-serif mt-4 mb-2 pb-1 text-[1.2rem] font-medium tracking-[-0.015em] leading-snug"
+              : "mt-3.5 mb-1.5 border-b-0 text-[17px] font-semibold tracking-[-0.01em] leading-snug"
           )}
         >
           {children}
@@ -355,7 +355,7 @@ export function MarkdownView({
               ? "mt-2.5 mb-1 text-[13px] font-semibold leading-snug"
               : isDocument
               ? "font-serif mt-5 mb-2 text-[17.5px] font-medium tracking-[-0.01em] leading-snug"
-              : "font-serif mt-3.5 mb-1.5 text-[1.06rem] font-medium tracking-[-0.01em] leading-snug"
+              : "mt-3 mb-1 text-[15.5px] font-semibold leading-snug"
           )}
         >
           {children}
@@ -389,7 +389,7 @@ export function MarkdownView({
               ? "mb-2 leading-[1.68]"
               : isDocument
               ? "mb-3.5 leading-[1.82]"
-              : "mb-2.5 leading-[1.76]"
+              : "mb-2 leading-[1.6]"
           )}
         >
           {children}
@@ -433,7 +433,7 @@ export function MarkdownView({
             className={cn(
               "[overflow-wrap:anywhere] marker:text-[var(--fg-muted)] [&>p]:mb-1 [&>p:last-child]:mb-0 [&>ul]:mt-1 [&>ul]:mb-0 [&>ol]:mt-1 [&>ol]:mb-0",
               isTask ? "flex items-start gap-2 list-none" : "",
-              isCompact ? "leading-[1.68]" : isDocument ? "leading-[1.82]" : "leading-[1.76]",
+              isCompact ? "leading-[1.68]" : isDocument ? "leading-[1.82]" : "leading-[1.6]",
               liClass
             )}
           >
@@ -500,7 +500,7 @@ export function MarkdownView({
           );
         }
         return (
-          <code className="rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)]/85 px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--fg-primary)] break-words">
+          <code className="rounded-md bg-[var(--bg-elevated)] px-1.5 py-[1px] font-mono text-[0.88em] text-[var(--fg-primary)] break-words">
             {children}
           </code>
         );
@@ -566,7 +566,7 @@ export function MarkdownView({
           ? "text-[13px] leading-[1.68]"
           : isDocument
           ? "text-[15.5px] leading-[1.82]"
-          : "text-[15px] leading-[1.76]",
+          : "text-[15px] leading-[1.6]",
         className
       )}
       mode={streaming ? "streaming" : "static"}
