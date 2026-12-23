@@ -62,3 +62,9 @@ Status: implemented
 - `tests/test_desktop_runtime.py` 覆盖只设工作区、配置重读、拒绝无密钥的云端连接、补配模型、清除凭据和切换服务。删除配置文件后，旧凭据不会在首次启动时被自动启用。全量单测 460 项，452 项通过，8 项因 Docker 或操作系统条件跳过。前端构建、Rust 5 项测试、Apple Silicon 测试包签名检查和 DMG 校验通过。
 - Chrome 连接实际桌面引擎，模拟原生目录选择和重启桥接。输入不完整的模型地址、名称与测试密钥后点击「稍后设置」，请求中没有模型或密钥字段。受保护目录被拒绝，改选普通目录后进入离线工作台。核对了刷新后的待审批与取消、右上角补配、真实 GLM 问答、只读检索进度与完成后的回放。
 - 从 DMG 复制出原生应用，在独立数据目录观察到工作区步骤、启动端口切换和离线首页。另用包内引擎在临时工作区先离线问候，经 `/api/settings/system` 补配模型，重启后沿用原会话调用真实 GLM。测试使用本机转发和一次性钥匙串凭据，结束后清除该凭据，SQLite 完整性检查通过。未验证 Windows 与 Linux 安装包。
+
+### 2026-12-23 CI desktop-rust-checks 夹具
+
+- **设计目标**：`cargo test` 仍走 Tauri `build.rs`，需要 `externalBin`、`resources`（`engine/`）和 `frontendDist`（`web/dist`）路径存在；完整随包引擎仍由默认 `prepare_sidecar.py` 在真实前端构建后生成。
+- **代码行为**：`--for-cargo-test` 用与正式打包相同的 `launcher.rs`/`rustc` 路径生成 sidecar，并写入可被完整打包替换的 `engine/` 夹具标记；缺少 `web/dist/index.html` 时补最小占位。CI `desktop-rust-checks` 在 `cargo test` 前调用该模式。
+- **实测**：干净工作区执行 `python desktop/scripts/prepare_sidecar.py --for-cargo-test` 后，`cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml` 5/5 通过；`tests/test_prepare_sidecar_cargo_fixtures.py` 覆盖夹具生成与标记区分。

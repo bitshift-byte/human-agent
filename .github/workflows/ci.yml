@@ -54,10 +54,18 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
       - uses: dtolnay/rust-toolchain@stable
       - name: Install native Linux build dependencies
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Stage Tauri path fixtures for shell tests
+        # cargo test runs build.rs / tauri-build, which requires externalBin, resources, and
+        # frontendDist paths. Full packaging still uses prepare_sidecar.py without --for-cargo-test
+        # after a real web build (see build-desktop.yml).
+        run: python desktop/scripts/prepare_sidecar.py --for-cargo-test
       - name: Run desktop shell Rust tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
