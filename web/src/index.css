@@ -1,6 +1,9 @@
 @import "tailwindcss";
 @import "@xyflow/react/dist/style.css";
 @import "streamdown/styles.css";
+
+/* Theme follows the .dark class, not the OS setting. */
+@custom-variant dark (&:where(.dark, .dark *));
 @source "../node_modules/streamdown/dist/*.js";
 
 @theme inline {
@@ -38,6 +41,7 @@
   --bg-hover: rgba(0, 0, 0, 0.05);
   --bg-surface-variant: rgba(0, 100, 212, 0.06);
   --bg-recessed: #F3F4F5;
+  --bg-segment: #FFFFFF;
 
   --fg-primary: #111112;
   --fg-secondary: #5C5E61;
@@ -99,6 +103,7 @@
   --bg-hover: rgba(255, 255, 255, 0.09);
   --bg-surface-variant: rgba(75, 147, 255, 0.1);
   --bg-recessed: #1F1F20;
+  --bg-segment: #48494C;
 
   --fg-primary: #FFFFFF;
   --fg-secondary: #B5B7BB;
@@ -526,4 +531,10 @@
   border: 2px solid var(--accent-primary);
   animation: personaRing 2.2s ease-in-out infinite;
   pointer-events: none;
+}
+
+/* Theme switch crossfade */
+::view-transition-old(root),
+::view-transition-new(root) {
+  animation-duration: 0.2s;
 }

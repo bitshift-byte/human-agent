@@ -1,4 +1,5 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUp,
   Cpu,
@@ -14,7 +15,8 @@ import {
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { cn, formatModelLabel } from "@/lib/utils";
-import type { ApprovalMode, TurnAttachment, WorkspaceFileItem } from "@/types/neural";
+import { useInView } from "@/lib/useInView";
+import type { ActiveTaskItem, ApprovalMode, TurnAttachment, WorkspaceFileItem } from "@/types/neural";
 
 const APPROVAL_MODE_OPTIONS: { value: ApprovalMode; label: string; hint: string }[] = [
   { value: "untrusted", label: "严格审批", hint: "写入、命令、合并、外联和高危操作全部需要人工批准" },
@@ -49,6 +51,57 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function FloatingPill({ children }: { children: ReactNode }) {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 6 }}
+      transition={{ duration: 0.16, ease: [0.4, 0, 0.2, 1] }}
+      className="glass pointer-events-auto inline-flex max-w-full items-center rounded-full text-xs"
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+/** Stands in for the task card only while that card is scrolled out of view. */
+function RunningTaskPill({ task }: { task: ActiveTaskItem }) {
+  const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
+  const cancelTask = useNeuralStore((s) => s.cancelTask);
+  const cardInView = useInView(`[data-specialist-task-id="${CSS.escape(task.task_id)}"]`);
+  const latestStep = task.feed?.at(-1)?.title || task.one_line_status;
+  return (
+    <AnimatePresence initial={false}>
+      {!cardInView && (
+        <FloatingPill key="pill">
+          <button
+            type="button"
+            onClick={() => openSpecialistTask(task.task_id)}
+            className="inline-flex h-8 min-w-0 cursor-pointer items-center gap-1.5 pl-3"
+            title="查看专员实况"
+          >
+            <Loader2 className="size-3 shrink-0 text-[var(--accent-primary)] motion-safe:animate-spin" aria-hidden="true" />
+            <span className="max-w-[120px] truncate font-medium">{task.organ_name}</span>
+            {latestStep && (
+              <span className="hidden max-w-[180px] truncate text-[var(--fg-muted)] sm:inline">{latestStep}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => void cancelTask(task.task_id)}
+            aria-label={`停止 ${task.organ_name}`}
+            title="停止此任务"
+            className="mx-1.5 grid size-6 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
+          >
+            <Square className="size-2.5 fill-current" aria-hidden="true" />
+          </button>
+        </FloatingPill>
+      )}
+    </AnimatePresence>
+  );
+}
+
 export function Composer() {
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<TurnAttachment[]>([]);
@@ -63,10 +116,8 @@ export function Composer() {
 
   const sendMessage = useNeuralStore((s) => s.sendMessage);
   const cancelTurn = useNeuralStore((s) => s.cancelTurn);
-  const cancelTask = useNeuralStore((s) => s.cancelTask);
   const uploadAttachment = useNeuralStore((s) => s.uploadAttachment);
   const searchWorkspaceFiles = useNeuralStore((s) => s.searchWorkspaceFiles);
-  const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
   const runSleepCycle = useNeuralStore((s) => s.runSleepCycle);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
@@ -85,9 +136,11 @@ export function Composer() {
     (t) => t.status === "running"
   );
   const pendingApprovalsCount = heldApprovals.length;
+  const nextApprovalSelector = pendingApprovalsCount > 0 ? `#${CSS.escape(`task-approval-${heldApprovals[0].task_id}`)}` : null;
+  const approvalInView = useInView(nextApprovalSelector);
 
   const jumpToApproval = () => {
-    const first = document.querySelector<HTMLElement>('[data-approval-pending="true"]');
+    const first = nextApprovalSelector ? document.querySelector<HTMLElement>(nextApprovalSelector) : null;
     first?.scrollIntoView({ behavior: "smooth", block: "center" });
     first?.querySelector("button")?.focus({ preventScroll: true });
   };
@@ -302,57 +355,27 @@ export function Composer() {
   return (
     <div className="px-3 pb-2.5 sm:px-6">
       <div className="pointer-events-auto relative mx-auto max-w-3xl space-y-2">
-        {(runningTasks.length > 0 || pendingApprovalsCount > 0) && (
-          <div className="flex flex-wrap items-center gap-1.5 px-0.5">
-            {pendingApprovalsCount > 0 && (
-              <button
-                type="button"
-                onClick={jumpToApproval}
-                className="glass inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--status-danger-ink)] transition hover:brightness-95"
-              >
-                <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
-                <span>{pendingApprovalsCount} 项待确认 · 点击定位</span>
-              </button>
-            )}
-            {runningTasks.map((task) => {
-              const latestStep = task.feed?.at(-1)?.title || task.one_line_status;
-              return (
-                <div
-                  key={task.task_id}
-                  className="glass inline-flex h-8 max-w-full items-center gap-1.5 rounded-full pl-3 pr-1.5 text-xs text-[var(--fg-secondary)]"
+        <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-wrap items-center gap-1.5 px-0.5">
+          <AnimatePresence initial={false}>
+            {pendingApprovalsCount > 0 && !approvalInView && (
+              <FloatingPill key="approval">
+                <button
+                  type="button"
+                  onClick={jumpToApproval}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 font-medium text-[var(--fg-primary)]"
                 >
-                  <button
-                    type="button"
-                    onClick={() => openSpecialistTask(task.task_id)}
-                    className="inline-flex min-w-0 items-center gap-1.5 hover:text-[var(--fg-primary)] cursor-pointer"
-                    title="查看专员实况"
-                  >
-                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-primary)]" />
-                    <span className="max-w-[120px] truncate font-medium text-[var(--fg-primary)]">
-                      {task.organ_name}
-                    </span>
-                    {latestStep && (
-                      <span className="hidden max-w-[180px] truncate text-[var(--fg-muted)] sm:inline">
-                        {latestStep}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void cancelTask(task.task_id)}
-                    aria-label={`停止 ${task.organ_name}`}
-                    title="停止此任务"
-                    className="grid size-6 shrink-0 place-items-center rounded-full text-[var(--fg-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] cursor-pointer"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                  <ShieldAlert className="size-3.5 shrink-0 text-[var(--status-warn)]" aria-hidden="true" />
+                  <span>{pendingApprovalsCount} 项等你确认</span>
+                </button>
+              </FloatingPill>
+            )}
+          </AnimatePresence>
+          {runningTasks.map((task) => (
+            <RunningTaskPill key={task.task_id} task={task} />
+          ))}
+        </div>
 
-                {activePopup && (
+        {activePopup && (
           <div className="absolute bottom-full left-0 right-0 z-30 glass mb-2 max-h-64 overflow-y-auto rounded-[22px] p-2">
             <div className="px-2 py-1 text-[10px] font-medium text-[var(--fg-muted)]">
               {activePopup === "slash" ? "快捷命令（↑↓ 选择 · Enter 确认）" : "引用工作区文件或专员（↑↓ 选择 · Enter 插入）"}
@@ -436,7 +459,7 @@ export function Composer() {
             dragging
               ? "border-[var(--accent-primary)]"
               : waitingInputTask
-              ? "border-[var(--status-warn)]/60"
+              ? "border-[var(--border-strong)]"
               : "focus-within:border-[var(--border-subtle)]"
           )}
         >

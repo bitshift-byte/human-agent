@@ -336,7 +336,7 @@ export function Sidebar() {
               mainSelected ? "bg-[var(--bg-elevated)]" : "hover:bg-[var(--bg-hover)]"
             )}
           >
-            <PersonaAvatar size={40} state={presence.logo} busy={presence.busy} />
+            <PersonaAvatar size={40} state={mainSelected ? presence.logo : "idle"} busy={mainSelected && presence.busy} />
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm font-medium leading-5">主对话</span>
               <span className="flex items-center gap-1.5 text-xs leading-4 text-[var(--fg-secondary)]">

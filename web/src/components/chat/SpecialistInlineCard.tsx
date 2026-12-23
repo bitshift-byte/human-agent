@@ -16,14 +16,14 @@ import { ArtifactGallery } from "@/components/chat/ArtifactGallery";
 import {
   ElapsedTime,
   STATUS,
-  TIMELINE_STATUS,
   getAutomaticStep,
   getLegacyTimeline,
   getTaskResult,
 } from "@/components/chat/specialistHelpers";
+import { StepTimeline } from "@/components/chat/StepTimeline";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { Badge, Button } from "@/components/ui/primitives";
-import { cn, formatShortTime } from "@/lib/utils";
+import { cn } from "@/lib/utils";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import type { ActiveTaskItem, ConversationTurn, TaskFeedItem, TaskStep } from "@/types/neural";
 
@@ -31,10 +31,10 @@ const NO_STEPS: TaskStep[] = [];
 const NO_FEED: TaskFeedItem[] = [];
 const NO_ARTIFACTS: string[] = [];
 
-const AUTO_CLOSE_STATUSES = new Set(["completed", "cancelled", "rejected", "interrupted"]);
+const AUTO_CLOSE_STATUSES = new Set(["completed", "cancelled", "rejected", "interrupted", "needs_input"]);
 
 function isTaskActive(status: string): boolean {
-  return status === "running" || status === "held" || status === "needs_input";
+  return status === "running" || status === "held";
 }
 
 function summarizeLine(text: string): string {
@@ -227,9 +227,6 @@ export function SpecialistInlineCard({
     }
   };
 
-  const hasThinkingFallback =
-    !thinkingText && running && !displayedAnswer && Boolean(task.one_line_status);
-
   return (
     <section
       data-specialist-task-id={task.task_id}
@@ -277,7 +274,7 @@ export function SpecialistInlineCard({
               type="button"
               aria-label="停止任务"
               onClick={(e) => void stopTask(e)}
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--status-danger-soft)] px-3 text-xs font-medium text-[var(--status-danger-ink)] transition hover:brightness-95"
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--bg-container-high)] px-3 text-xs font-medium transition hover:brightness-95 dark:hover:brightness-125"
             >
               <Square className="h-2.5 w-2.5 fill-current" />
               <span>{stopping ? "停止中" : "停止"}</span>
@@ -381,12 +378,12 @@ export function SpecialistInlineCard({
               )}
 
               {/* Thinking / Reasoning Block */}
-              {(thinkingText || hasThinkingFallback) && (
+              {thinkingText && (
                 <section
                   aria-label="思考过程"
                   className="rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3 space-y-1.5"
                 >
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
+                  <div className="text-xs">
                     <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
                       <Brain
                         className={cn(
@@ -397,17 +394,12 @@ export function SpecialistInlineCard({
                       />
                       <span>{running && !displayedAnswer ? "正在思考…" : "思考过程"}</span>
                     </span>
-                    {thinkingText && (
-                      <span className="font-mono text-[10px] text-[var(--fg-muted)] tabular-nums">
-                        {thinkingText.length} 字
-                      </span>
-                    )}
                   </div>
                   <div
                     ref={thinkingScrollRef}
-                    className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--fg-secondary)]"
+                    className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words text-xs leading-relaxed text-[var(--fg-secondary)]"
                   >
-                    {thinkingText || task.one_line_status}
+                    {thinkingText}
                   </div>
                 </section>
               )}
@@ -445,11 +437,11 @@ export function SpecialistInlineCard({
                   aria-label="执行步骤"
                   className="rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3 space-y-2"
                 >
-                  <div className="flex items-center justify-between text-[11px]">
-                    <h4 className="font-semibold text-[var(--fg-primary)]">
+                  <div className="flex items-center justify-between text-xs text-[var(--fg-muted)]">
+                    <h4 className="font-medium text-[var(--fg-secondary)]">
                       {feed.length > 0 ? "执行步骤" : "执行记录"}
                     </h4>
-                    <span className="font-mono text-[10px] tabular-nums text-[var(--fg-muted)]">
+                    <span className="tabular-nums">
                       {entries.length} 步
                     </span>
                   </div>
@@ -457,60 +449,7 @@ export function SpecialistInlineCard({
                     ref={timelineScrollRef}
                     className="max-h-60 overflow-y-auto pr-1"
                   >
-                    <ol className="space-y-0">
-                      {entries.map(({ id, status, title, detail, ts }, index) => {
-                        const { label, Icon, color } = TIMELINE_STATUS[status];
-                        const time = formatShortTime(ts);
-                        return (
-                          <li key={id} className="relative flex min-w-0 gap-2.5 pb-2.5 last:pb-0">
-                            <div className="flex flex-col items-center">
-                              <span
-                                className={cn(
-                                  "relative z-10 flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[10px] tabular-nums",
-                                  status === "running"
-                                    ? "border-[var(--accent-primary-container)] bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
-                                    : status === "done"
-                                    ? "border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)]"
-                                    : status === "error"
-                                    ? "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)]"
-                                    : "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-secondary)]"
-                                )}
-                              >
-                                {status === "running" || status === "error" ? (
-                                  <Icon className={cn("size-3", color)} aria-hidden="true" />
-                                ) : (
-                                  <span>{index + 1}</span>
-                                )}
-                              </span>
-                              {index < entries.length - 1 && (
-                                <div className="my-0.5 w-px flex-1 bg-[var(--border-subtle)]" aria-hidden="true" />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1 space-y-0.5 pt-0.5 [overflow-wrap:anywhere]">
-                              <div className="flex items-baseline justify-between gap-2">
-                                <p className="min-w-0 text-[11.5px] font-medium leading-snug text-[var(--fg-primary)]">
-                                  <span className="sr-only">{label}，</span>
-                                  {title}
-                                </p>
-                                {time && (
-                                  <time
-                                    dateTime={ts}
-                                    className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--fg-muted)]"
-                                  >
-                                    {time}
-                                  </time>
-                                )}
-                              </div>
-                              {detail && detail !== title && (
-                                <div className="rounded-md bg-[var(--bg-sidebar)] px-2 py-1 font-mono text-[10.5px] leading-relaxed text-[var(--fg-secondary)] whitespace-pre-wrap">
-                                  {detail}
-                                </div>
-                              )}
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ol>
+                    <StepTimeline entries={entries} />
                   </div>
                 </section>
               )}
@@ -570,7 +509,7 @@ export function SpecialistInlineCard({
               )}
 
               {/* Minimal waiting placeholder when no steps/thinking/output yet */}
-              {!entries.length && !displayedAnswer && !thinkingText && !hasThinkingFallback && !displayedPaths.length && (
+              {!entries.length && !displayedAnswer && !thinkingText && !displayedPaths.length && (
                 <p className="py-1 text-[11.5px] text-[var(--fg-muted)]">
                   {task.one_line_status || (running ? "专员正在准备执行…" : "暂无详细执行记录")}
                 </p>

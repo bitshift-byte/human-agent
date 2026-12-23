@@ -1799,12 +1799,16 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
 
     setCommandPaletteOpen: (open) => set({ commandPaletteOpen: open }),
 
-    toggleTheme: () =>
-      set((state) => {
-        const next: ThemeMode = state.theme === "dark" ? "light" : "dark";
-        applyThemeClass(next);
-        return { theme: next };
-      }),
+    toggleTheme: () => {
+      const theme: ThemeMode = get().theme === "dark" ? "light" : "dark";
+      const apply = () => {
+        applyThemeClass(theme);
+        set({ theme });
+      };
+      const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+      if (document.startViewTransition && !reducedMotion) document.startViewTransition(apply);
+      else apply();
+    },
 
     setProactiveSummary: (summary) =>
       set((state) => {
