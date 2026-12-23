@@ -5,6 +5,7 @@ import {
   BookmarkPlus,
   Check,
   ChevronDown,
+  CircleSlash,
   Copy,
   FileDiff,
   GitBranch,
@@ -332,6 +333,7 @@ export function ApprovalGateCard({
   const [submitting, setSubmitting] = useState(false);
   const [showFeedback, setShowFeedback] = useState(false);
   const [feedbackText, setFeedbackText] = useState("");
+  const [expanded, setExpanded] = useState(false);
   const status = approval.status ?? (approval.resolved ?? "pending");
   const isPending = status === "pending";
 
@@ -395,6 +397,27 @@ export function ApprovalGateCard({
       ? "已中断"
       : "待确认";
 
+  if (!isPending && !expanded) {
+    const summary = (approval.instruction || title).trim().split("\n")[0];
+    return (
+      <button
+        type="button"
+        aria-expanded={false}
+        onClick={() => setExpanded(true)}
+        className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-full px-1 py-1 text-left text-[13px] text-[var(--fg-secondary)] transition-colors hover:text-[var(--fg-primary)]"
+      >
+        {status === "approved" ? (
+          <Check className="size-4 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />
+        ) : (
+          <CircleSlash className="size-4 shrink-0" aria-hidden="true" />
+        )}
+        <span className="shrink-0">{badgeText}</span>
+        <span className="min-w-0 truncate text-[var(--fg-muted)]">{summary}</span>
+        <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+      </button>
+    );
+  }
+
   return (
     <div
       data-approval-pending={isPending ? "true" : undefined}
@@ -421,19 +444,26 @@ export function ApprovalGateCard({
           )}
           <span>{title}</span>
         </div>
-        <Badge
-          tone={
-            status === "approved"
-              ? "ok"
-              : status === "interrupted" || status === "rejected"
-              ? "neutral"
-              : isNeuralGate
-              ? "neural"
-              : "danger"
-          }
-        >
-          {badgeText}
-        </Badge>
+        <div className="flex items-center gap-1.5">
+          <Badge
+            tone={
+              status === "approved"
+                ? "ok"
+                : status === "interrupted" || status === "rejected"
+                ? "neutral"
+                : isNeuralGate
+                ? "neural"
+                : "danger"
+            }
+          >
+            {badgeText}
+          </Badge>
+          {!isPending && (
+            <Button type="button" variant="ghost" size="xs" aria-expanded onClick={() => setExpanded(false)}>
+              收起
+            </Button>
+          )}
+        </div>
       </div>
 
       {approval.reason && (
