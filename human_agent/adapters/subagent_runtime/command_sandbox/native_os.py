@@ -9,6 +9,7 @@ import signal
 import subprocess
 import sys
 import time
+from collections.abc import Collection
 from contextlib import suppress
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -55,14 +56,36 @@ def _quoted(path: Path | str) -> str:
     return json.dumps(os.fspath(path), ensure_ascii=False)
 
 
-def _mac_profile(snapshot: Path, scratch: Path, *, allow_write: bool) -> str:
+def _resolve_sandbox_python() -> tuple[Path, list[Path]]:
+    """Resolve optional read-only HUMAN_AGENT_SANDBOX_PYTHON venv interpreter."""
+    configured = os.environ.get("HUMAN_AGENT_SANDBOX_PYTHON", "").strip()
+    if configured:
+        candidate = Path(configured)
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            extra: list[Path] = []
+            venv_root = candidate.parent.parent
+            if venv_root != Path("/") and venv_root != Path.home():
+                extra.append(venv_root.resolve())
+            resolved = candidate.resolve()
+            base_root = resolved.parent.parent
+            if base_root != Path("/") and base_root != Path.home() and base_root not in extra:
+                extra.append(base_root)
+            return candidate, extra
+    return Path(sys._base_executable).resolve(), []
+
+
+def _mac_profile(snapshot: Path, scratch: Path, *, allow_write: bool, extra_reads: Collection[Path] = ()) -> str:
     python = Path(sys._base_executable).resolve()
     base = Path(sys.base_prefix).resolve()
     runtime = base if base.parent != base and base != Path.home() and not base.is_relative_to(snapshot) else python.parent
-    readable = (*map(Path, _MAC_RUNTIME), runtime, snapshot, scratch)
+    filtered_extra = [p.resolve() for p in extra_reads if p != Path("/") and not p.resolve().is_relative_to(snapshot)]
+    readable = (*map(Path, _MAC_RUNTIME), runtime, *filtered_extra, snapshot, scratch)
     reads = " ".join(f"(subpath {_quoted(path)})" for path in readable)
-    parents = sorted({str(parent) for path in readable for parent in path.parents})
+    parents = sorted({str(parent) for path in (*readable, *extra_reads) for parent in path.parents})
     metadata = " ".join(f"(literal {_quoted(path)})" for path in parents)
+    tmp_alias = ' (literal "/tmp") (literal "/private/tmp")' if any(
+        str(p).startswith("/private/tmp/") or str(p).startswith("/tmp/") for p in extra_reads
+    ) else ""
     writes = f"(subpath {_quoted(scratch)})"
     if allow_write:
         writes += f" (subpath {_quoted(snapshot)})"
@@ -71,12 +94,14 @@ def _mac_profile(snapshot: Path, scratch: Path, *, allow_write: bool) -> str:
         (deny default)
         (allow process-exec)
         (deny process-fork)
+        (allow sysctl-read)
         (allow signal (target self))
-        (allow file-read-metadata {metadata})
-        (allow file-read* {reads}
+        (allow file-read-metadata {metadata} (literal "/private/var/select/developer_dir") (literal "/var/select/developer_dir"){tmp_alias})
+        (allow file-read* {reads}{tmp_alias}
             (literal "/") (literal "/dev/null") (literal "/dev/urandom") (literal "/dev/random")
             (literal "/private/etc/localtime") (literal "/private/etc/hosts")
             (literal "/private/var/select/sh") (literal "/private/var/select")
+            (literal "/private/var/select/developer_dir") (literal "/var/select/developer_dir")
             (literal "/System/Volumes/Data"))
         (allow file-write* {writes} (literal "/dev/null"))
         (deny network*)
@@ -177,6 +202,22 @@ def _run_posix(
     return bytes(captured), status, stopped
 
 
+def _looks_like_offline_failure(command: str, status: int | None, stdout: str) -> bool:
+    if status in (0, None):
+        return False
+    if any(
+        marker in stdout
+        for marker in (
+            "Could not resolve host",
+            "nodename nor servname",
+            "Name or service not known",
+            "Temporary failure in name resolution",
+        )
+    ):
+        return True
+    return status == 6 and command.lstrip().startswith(("curl ", "curl\t"))
+
+
 class NativeOsSandboxBackend:
     def is_available(self) -> tuple[bool, str]:
         if sys.platform == "darwin":
@@ -211,17 +252,34 @@ class NativeOsSandboxBackend:
                     return run(snapshot, scratch, command, allow_write=allow_write, timeout_s=timeout_s)
                 marker = "human-agent-started-" + uuid4().hex
                 shell = ["/bin/sh", "-c", _SHELL_ENTRY, "human-agent", marker, command]
+                sandbox_python, extra_reads = _resolve_sandbox_python()
                 if sys.platform == "darwin":
-                    launch = [str(_SEATBELT), "-p", _mac_profile(snapshot, scratch, allow_write=allow_write), *shell]
+                    launch = [
+                        str(_SEATBELT), "-p",
+                        _mac_profile(snapshot, scratch, allow_write=allow_write, extra_reads=extra_reads),
+                        *shell,
+                    ]
                 else:
                     from .linux_native import command_line
                     assert bwrap is not None
                     launch = command_line(bwrap, snapshot, scratch, shell, allow_write=allow_write)
                 python = Path(sys._base_executable).resolve()
+                path_entries = [str(sandbox_python.parent)]
+                if str(python.parent) not in path_entries:
+                    path_entries.append(str(python.parent))
+                path_entries.extend(["/usr/bin", "/bin"])
                 env = {
-                    "PATH": f"{python.parent}:/usr/bin:/bin", "HOME": str(scratch), "TMPDIR": str(scratch),
+                    "PATH": ":".join(path_entries), "HOME": str(scratch), "TMPDIR": str(scratch),
                     "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "LANG": "C",
+                    "PYTEST_ADDOPTS": f"-o cache_dir={scratch / 'pytest_cache'}",
                 }
+                venv_dir = sandbox_python.parent.parent
+                if (venv_dir / "pyvenv.cfg").is_file():
+                    env["VIRTUAL_ENV"] = str(venv_dir)
+                if sys.platform == "darwin" and Path("/Library/Developer/CommandLineTools").is_dir():
+                    env["DEVELOPER_DIR"] = "/Library/Developer/CommandLineTools"
+                env["GIT_CONFIG_NOSYSTEM"] = "1"
+                env["GIT_CONFIG_GLOBAL"] = os.devnull
                 raw, status, stopped = _run_posix(launch, snapshot, env, timeout_s)
         except (OSError, subprocess.SubprocessError, WorkspaceBoundaryError) as exc:
             return command_refusal(command, f"无法启动原生命令隔离。{exc}")
@@ -235,5 +293,10 @@ class NativeOsSandboxBackend:
             stdout += (
                 "\n[提示：原生沙箱禁止子进程 fork，请改用单条直接命令（例如 python3 -m unittest <测试模块>），"
                 "不要用 &&、| 或 ; 拼接。]"
+            )
+        if _looks_like_offline_failure(command, status, stdout):
+            stdout += (
+                "\n[提示：命令沙箱默认断网、环境变量已清空且 HOME 为临时目录，无法访问外网或读取宿主机真实代理/配置。"
+                "请勿反复重试联网命令；如需宿主机网络或环境变量输出，请调用 request_missing_input 请用户在宿主机执行并粘贴结果。]"
             )
         return command_receipt("native", command, stdout, status, timed_out=stopped == "timeout")

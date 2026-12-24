@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from human_agent.adapters.subagent_runtime.command_sandbox import RollbackConflictError, WorkspaceRollbackStore
 from human_agent.contracts import DEFAULT_SESSION_ID, ChatTurn, EventKind, NeuralEvent, SignalLamp
 
 from .http_transport import is_identifier, send_json, serve_sse, serve_task_file
@@ -162,6 +163,32 @@ async def handle_session_routes(
             await send_json(writer, 400, {"error": "无效的任务编号"})
             return True
         result = server._brain.cancel_task(task_id)
+        await send_json(writer, 200, result)
+        return True
+
+    if method == "POST" and path.startswith("/api/tasks/") and path.endswith("/rollback"):
+        task_id = path.removeprefix("/api/tasks/").removesuffix("/rollback")
+        if not is_identifier(task_id):
+            await send_json(writer, 400, {"error": "无效的任务编号"})
+            return True
+        if server._workspace_dir is None:
+            await send_json(writer, 400, {"error": "当前服务未挂载工作区目录。"})
+            return True
+        try:
+            result = await asyncio.to_thread(
+                WorkspaceRollbackStore(server._workspace_dir).rollback_task,
+                task_id,
+                force=bool(data.get("force")),
+            )
+        except FileNotFoundError as exc:
+            await send_json(writer, 404, {"error": str(exc)})
+            return True
+        except RollbackConflictError as exc:
+            await send_json(writer, 409, {"error": str(exc), "conflicts": exc.conflicts})
+            return True
+        except (OSError, ValueError) as exc:
+            await send_json(writer, 400, {"error": str(exc)})
+            return True
         await send_json(writer, 200, result)
         return True
 

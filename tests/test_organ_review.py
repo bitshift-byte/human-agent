@@ -177,6 +177,32 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         self.assertIn("合并未完成", replies[-1])
         self.assertEqual(llm.packets[0][0].one_line_summary, "verification code 0")
 
+    async def test_failed_command_keeps_factual_header_and_diagnostic_report(self):
+        report = "已逐条核对：\n1. `curl` 返回退出码 6（DNS 无法解析）。\n2. 沙箱默认断网且环境变量已清空。"
+        _, _, _, _, replies = await self.run_case([
+            dict(
+                success=False,
+                one_line_summary="已运行诊断命令，退出码 1。",
+                command_summary="命令退出码 1。",
+                deliverable_text=report,
+                exit_code=1,
+            ),
+        ], [BrainReviewDecision(BrainReviewAction.DELIVER, user_reply="任务未完成")])
+        self.assertTrue(replies[-1].startswith("任务未完成。命令退出码 1。"))
+        self.assertIn("`curl` 返回退出码 6", replies[-1])
+
+        # Internal collaboration paths must not leak in failed command diagnostic body.
+        _, _, _, _, leaked = await self.run_case([
+            dict(
+                success=False,
+                one_line_summary="失败",
+                command_summary="命令退出码 1。",
+                deliverable_text="详见 .human-agent/collab/plan_demo/board.md",
+                exit_code=1,
+            ),
+        ], [BrainReviewDecision(BrainReviewAction.DELIVER, user_reply="任务未完成")])
+        self.assertEqual(leaked[-1], "任务未完成。命令退出码 1。")
+
     def test_internal_approval_patch_stays_in_ui_not_followup_evidence(self):
         ticket = OrganTicket("task_review", "worker", "write a file")
         patch = "data/logs/task_review_changes.patch"

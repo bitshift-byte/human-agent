@@ -7,7 +7,7 @@ import shlex
 from collections.abc import Collection
 from pathlib import PurePosixPath
 
-_FILES = r"pdf|docx?|xlsx?|md|txt|csv|json|ya?ml|log|py|sh|js|ts|go|rs|java|toml"
+_FILES = r"pdf|docx?|xlsx?|md|txt|csv|json|parquet|ics|ya?ml|log|py|sh|js|ts|go|rs|java|toml|sql|sqlite|db"
 _KNOWN_PATH = rf"[\w./~-]+\.(?:{_FILES})"
 _QUALIFIED_PATH = r"[\w.~-]*/(?:[\w.-]+/)*[\w.-]+\.[a-z][a-z0-9_-]*"
 _FILE = re.compile(rf"(?<![\w:/])({_KNOWN_PATH})(?![\w.])", re.I)
@@ -15,8 +15,10 @@ _SOURCE_FILE = re.compile(rf"(?<![\w:/])({_QUALIFIED_PATH}|{_KNOWN_PATH})(?![\w.
 _QUOTED_SOURCE_FILE = re.compile(r"[\w. /~-]+\.[a-z][a-z0-9_-]*", re.I)
 _QUOTED = re.compile(r"[《「『`\"“]([^\n》」』`\"”]+)[》」』`\"”]")
 _OUTPUT = re.compile(
-    r"(?:写入|写出(?=[：: \t])|保存(?:到|为)?|输出到|存到|write to|save (?:as|to)|"
-    r"生成(?:[\u4e00-\u9fff]{0,12}(?:备忘录|报告|简报|清单|摘要))?文件(?=[：: \t]))"
+    rf"(?:写入|写出(?=[：: \t])|保存(?:到|为)?|输出到|存到|"
+    rf"(?:write|save|create|generate|output|export)\s+(?:[\w.-]+\s+){{0,5}}(?:to|in|into|at|as|called|named)\s+|"
+    rf"(?:write|save|create|generate|output|export)\s+(?:[\w.-]+\s+){{0,4}}(?=[`\"']?(?:/[\w./-]+|[\w.-]+\.(?:{_FILES})))|"
+    rf"生成(?:[\u4e00-\u9fff]{{0,12}}(?:备忘录|报告|简报|清单|摘要))?文件(?=[：: \t]))"
     r"[：: \t]*([^。；，,\n]+)", re.I,
 )
 _SOURCE_AFTER_OUTPUT = re.compile(
@@ -64,7 +66,7 @@ def path_is(candidate: str, target: str) -> bool:
 
 
 def output_paths(request: str) -> set[str]:
-    return {path for phrase in _OUTPUT.findall(request) for path in file_references(phrase)}
+    return {path for phrase in _OUTPUT.findall(request) for path in file_references(re.sub(r"\.(?=\s|$)", "", phrase))}
 
 
 def arguments(command: str) -> list[str]:
@@ -124,10 +126,17 @@ def _source_clause_after_output(match: re.Match[str]) -> str:
     return phrase[source.start():] if source else ""
 
 
+_EXAMPLE_PAREN = re.compile(
+    r"[（(]\s*(?:e\.g\.|for example|such as|like|例如|如|比如)[^）)\n]*[）)]",
+    re.I,
+)
+
+
 def required_sources(label: str, request: str) -> set[str]:
-    input_request = _OUTPUT.sub(_source_clause_after_output, request)
+    input_request = _EXAMPLE_PAREN.sub("", _OUTPUT.sub(_source_clause_after_output, request))
+    clean_label = _EXAMPLE_PAREN.sub("", label)
     explicit = file_references(input_request, include_explicit_paths=True) | web_references(request)
-    return explicit or file_references(label, include_explicit_paths=True) | web_references(label)
+    return explicit or file_references(clean_label, include_explicit_paths=True) | web_references(clean_label)
 
 
 def source_matches(source: str, target: str) -> bool:

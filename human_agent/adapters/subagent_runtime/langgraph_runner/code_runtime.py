@@ -24,28 +24,58 @@ from human_agent.core.acceptance import regression_checks
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,96}")
 
 
+_EXECUTABLE_SOURCE_EXTS = frozenset({
+    ".py", ".js", ".ts", ".tsx", ".jsx", ".go", ".rs", ".java", ".c", ".cc", ".cpp",
+    ".h", ".hpp", ".rb", ".php", ".sh", ".bash", ".zsh", ".swift", ".kt", ".cs",
+    ".scala", ".lua",
+})
+
+
+def _is_pytest_repo(root: Path) -> bool:
+    if any(
+        (root / marker).is_file()
+        for marker in ("pytest.ini", "conftest.py", "tests/conftest.py", "testing/conftest.py")
+    ):
+        return True
+    for cfg_name, needle in (("pyproject.toml", "[tool.pytest"), ("setup.cfg", "[pytest]"), ("tox.ini", "[pytest]")):
+        cfg = root / cfg_name
+        if cfg.is_file():
+            try:
+                text = cfg.read_text(encoding="utf-8", errors="ignore")
+            except OSError:
+                continue
+            if needle in text or (cfg_name in ("setup.cfg", "tox.ini") and "[tool:pytest]" in text):
+                return True
+    return False
+
+
 def _discover_test_command(worktree_path: str, changed_files: list[str]) -> str | None:
     """Deterministically discover a matching unit test command for changed Python files."""
     root = Path(worktree_path).resolve()
     py_changed = [Path(f) for f in changed_files if f.endswith(".py") and not Path(f).name.startswith(".")]
     if not py_changed:
         return None
-    seen: list[str] = []
+    use_pytest = _is_pytest_repo(root)
+    py_prefix = "PYTHONPATH=src:. " if (root / "src").is_dir() else ""
+    seen_paths: list[Path] = []
     for rel in py_changed:
         parent = rel.parent
         stem = rel.stem
+        pkg_sub = Path(*rel.parts[2:-1]) if rel.parts[:1] == ("src",) and len(rel.parts) >= 3 else Path()
         candidates = (
             parent / f"{stem}_test.py",
             parent / f"test_{stem}.py",
             Path("tests") / f"test_{stem}.py",
             Path("tests") / f"{stem}_test.py",
+            Path("tests") / pkg_sub / f"test_{stem}.py",
+            Path("testing") / f"test_{stem}.py",
+            Path("testing") / f"{stem}_test.py",
+            Path("testing") / pkg_sub / f"test_{stem}.py",
         )
         for cand in candidates:
-            if (root / cand).is_file():
-                mod = cand.with_suffix("").as_posix().replace("/", ".")
-                if mod not in seen:
-                    seen.append(mod)
-    if not seen:
+            if (root / cand).is_file() and cand not in seen_paths:
+                seen_paths.append(cand)
+    if not seen_paths:
         # Check same directory for test files when a single file/package directory was edited.
         dirs = sorted({rel.parent for rel in py_changed})
         for directory in dirs:
@@ -58,11 +88,13 @@ def _discover_test_command(worktree_path: str, changed_files: list[str]) -> str 
             )
             for match in matches[:3]:
                 rel_match = match.relative_to(root)
-                mod = rel_match.with_suffix("").as_posix().replace("/", ".")
-                if mod not in seen:
-                    seen.append(mod)
-    if seen:
-        return "python3 -m unittest " + " ".join(seen)
+                if rel_match not in seen_paths:
+                    seen_paths.append(rel_match)
+    if seen_paths:
+        if use_pytest:
+            return f"{py_prefix}python3 -m pytest -q " + " ".join(p.as_posix() for p in seen_paths)
+        mods = [p.with_suffix("").as_posix().replace("/", ".") for p in seen_paths]
+        return f"{py_prefix}python3 -m unittest " + " ".join(mods)
     return None
 
 
@@ -427,10 +459,22 @@ class BuiltinCodeRuntime:
             self._on_artifacts(ticket.task_id, outcome.artifact_paths)
         if (ticket.routing.get("delivery",{}).get("contract",{}).get("mode")=="enforce"
                 and ticket.expected_result!="file" and outcome.verification_passed is not True):
-            outcome.success=False
-            outcome.needs_input=True
-            outcome.one_line_summary="请提供测试命令。补丁已保留，尚未合并。"
-            return outcome
+            req_outs = {
+                Path(p).relative_to(self._workspace.resolve()).as_posix()
+                if Path(p).is_absolute() and Path(p).resolve().is_relative_to(self._workspace.resolve())
+                else p.lstrip("/")
+                for p in output_paths(ticket.user_request)
+            }
+            pure_data_delivery = (
+                bool(req_outs)
+                and req_outs.issubset(set(changed))
+                and not any(Path(p).suffix.lower() in _EXECUTABLE_SOURCE_EXTS for p in req_outs)
+            )
+            if not pure_data_delivery:
+                outcome.success=False
+                outcome.needs_input=True
+                outcome.one_line_summary="请提供测试命令。补丁已保留，尚未合并。"
+                return outcome
         verification = f"退出码 {outcome.verification_exit_code}" if (ticket.verify_command or verified_command) else "未指定验收命令"
         if outcome.regression_readback:
             verification="原版两次失败，目标、回归和隐藏断言通过。"+verification
@@ -452,16 +496,30 @@ class BuiltinCodeRuntime:
             reported_files = changed if ticket.expected_result == "file" else []
             outcome.artifact_paths.extend(path for path in reported_files if (self._workspace / path).is_file())
             outcome.learning_outcome = True if ticket.expected_result == "file" or outcome.verification_passed else None
-            if outcome.file_readback:
-                # The checkout is about to disappear. Pin review to the authorized merged file
-                # and its original digest, never to the generated approval patch.
-                written = outcome.file_readback()
-                outcome.file_readback = None
-                if written and reported_files == [written.path]:
-                    files = WorkspaceFiles(self._workspace, self._protected_paths)
-                    outcome.file_readback = bind_file_readback(
-                        files, Path(written.path), written.path, bytes.fromhex(written.digest),
+            if outcome.file_readback or outcome.document_readbacks:
+                # The checkout is about to disappear. Pin review to the authorized merged files
+                # and their original digests, never to the generated approval patch.
+                files = WorkspaceFiles(self._workspace, self._protected_paths)
+                pinned_docs: list[tuple[str, str]] = []
+                for cb in outcome.document_readbacks:
+                    written_doc = cb()
+                    if written_doc and written_doc.path in reported_files:
+                        pinned_docs.append((written_doc.path, written_doc.digest))
+                if pinned_docs:
+                    outcome.document_readbacks = tuple(
+                        bind_file_readback(files, Path(p), p, bytes.fromhex(d)) for p, d in pinned_docs
                     )
+                else:
+                    outcome.document_readbacks = ()
+                if outcome.file_readback:
+                    written = outcome.file_readback()
+                    outcome.file_readback = None
+                    if written and reported_files == [written.path]:
+                        outcome.file_readback = bind_file_readback(
+                            files, Path(written.path), written.path, bytes.fromhex(written.digest),
+                        )
+                elif len(outcome.document_readbacks) == 1:
+                    outcome.file_readback = outcome.document_readbacks[0]
             outcome.one_line_summary = f"已合并 {len(changed)} 个文件的改动。"
             await self._cleanup(spec)
         else:

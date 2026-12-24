@@ -3,16 +3,60 @@
 from __future__ import annotations
 
 import os
+import shutil
 import stat
+import sys
 import unicodedata
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager
+from ctypes import CDLL, c_char_p, c_int, c_uint32
 from pathlib import Path, PureWindowsPath
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 from uuid import uuid4
 
 from .file_access import PinnedDirectory, is_reparse_point, open_directory
+
+_FICLONE = 0x40049409
+_FCLONEFILEAT = None
+if sys.platform == "darwin":
+    _libc = CDLL(None, use_errno=True)
+    _candidate = getattr(_libc, "fclonefileat", None)
+    if _candidate is not None:
+        _candidate.argtypes = (c_int, c_int, c_char_p, c_uint32)
+        _candidate.restype = c_int
+        _FCLONEFILEAT = _candidate
+
+
+def clone_fd_cow(source_fd: int, destination: Path) -> bool:
+    """Create an independent Copy-on-Write clone of source_fd at destination (st_nlink == 1)."""
+    if sys.platform == "darwin" and _FCLONEFILEAT is not None:
+        try:
+            dir_fd = os.open(destination.parent, os.O_RDONLY)
+        except OSError:
+            return False
+        try:
+            return _FCLONEFILEAT(source_fd, dir_fd, os.fsencode(destination.name), 0) == 0
+        finally:
+            os.close(dir_fd)
+    if sys.platform == "linux":
+        import fcntl
+        try:
+            dst_fd = os.open(destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except OSError:
+            return False
+        try:
+            fcntl.ioctl(dst_fd, _FICLONE, source_fd)
+            return True
+        except OSError:
+            try:
+                destination.unlink(missing_ok=True)
+            except OSError:
+                return False
+            return False
+        finally:
+            os.close(dst_fd)
+    return False
 
 _PRIVATE_NAMES = {
     ".git", ".env", ".envrc", ".venv", "venv", ".ssh", ".aws", ".docker", ".netrc", ".npmrc", ".pypirc",
@@ -26,7 +70,8 @@ _PRIVATE_NAMES = {
     ".human-agent", ".human-agent-worktrees", ".cli-state",
 }
 _SNAPSHOT_EXCLUDED_DIR_NAMES = {
-    "target", "dist", "build", "out", "coverage", ".angular", "__pypackages__", "storybook-static", ".alma-snapshots",
+    "target", "dist", "build", "out", "output", "coverage", ".angular", "__pypackages__", "storybook-static",
+    ".alma-snapshots",
 }
 _SNAPSHOT_EXCLUDED_PATHS = {
     ("desktop", "src-tauri", "target"),
@@ -35,8 +80,6 @@ _SNAPSHOT_EXCLUDED_PATHS = {
 }
 _PRIVATE_LOG_DIRECTORIES = {"conversation_acceptance", "native_supervisor_acceptance"}
 _DATABASE_SUFFIXES = ("", "-wal", "-shm", "-journal")
-_MAX_SNAPSHOT_ENTRIES = 5000
-_MAX_SNAPSHOT_BYTES = 64 * 1024 * 1024
 _WRITE_TEMP_PREFIX = ".human-agent-write-"
 _SNAPSHOT_TEMP_PREFIX = "human-agent-workspace-"
 _UNCHECKED = object()
@@ -57,8 +100,10 @@ def _normalized_parts(path: Path) -> tuple[str, ...]:
 class WorkspaceFiles:
     def __init__(
         self, root: Path, protected_paths: Collection[Path] = (), *, write_roots: Collection[Path] | None = None,
+        alias_roots: Collection[Path] = (),
     ) -> None:
         self.root = root.resolve()
+        self._alias_roots = tuple(Path(p).resolve() for p in alias_roots)
         self._write_roots: set[tuple[str, ...]] | None = None
         if write_roots is not None:
             self._write_roots = set()
@@ -78,7 +123,20 @@ class WorkspaceFiles:
                         self._private_paths.add((*parts[:-1], parts[-1] + suffix))
 
     def relative_path(self, value: str) -> Path:
-        path = Path(value.lstrip("/"))
+        raw = Path(value)
+        if raw.is_absolute():
+            # Resolve symlink aliases (e.g. /var -> /private/var on macOS) and worktree/main roots.
+            resolved = raw.resolve()
+            matched_root = next((r for r in (self.root, *self._alias_roots) if resolved.is_relative_to(r)), None)
+            if matched_root is not None:
+                path = resolved.relative_to(matched_root)
+            elif len(raw.parts) == 2 and not resolved.exists():
+                # Preserve existing leading-slash workspace-root shorthand (e.g. "/周报.md").
+                path = Path(value.lstrip("/"))
+            else:
+                raise WorkspaceBoundaryError("这个工作区路径受保护或超出工作区范围。")
+        else:
+            path = raw
         if not self._allowed(path):
             raise WorkspaceBoundaryError("这个工作区路径受保护或超出工作区范围。")
         return path
@@ -199,15 +257,13 @@ class WorkspaceFiles:
         extensions: Collection[str] = (),
         max_file_bytes: int | None = None,
     ) -> Iterator[Path]:
-        """Copy permitted regular files into a private, bounded staging directory."""
+        """Copy permitted regular files into a private staging directory (preferring OS CoW clones)."""
         ext_set = {ext.lower().lstrip(".") for ext in extensions if ext}
         with TemporaryDirectory(prefix=_SNAPSHOT_TEMP_PREFIX) as temp:
             root = Path(temp).resolve() / "workspace"
             root.mkdir()
             root.chmod(0o755)
             pending = [relative]
-            entry_count = 0
-            remaining = _MAX_SNAPSHOT_BYTES
             try:
                 files = self.entries(relative)
             except NotADirectoryError:
@@ -217,7 +273,7 @@ class WorkspaceFiles:
                     and (max_file_bytes is None or self.open_stat_size(relative) <= max_file_bytes)
                 ):
                     (root / relative).parent.mkdir(parents=True, exist_ok=True)
-                    self._copy_file(relative, root / relative, remaining, preserve_mode=preserve_mode)
+                    self._copy_file(relative, root / relative, preserve_mode=preserve_mode)
                 yield root
                 return
             while pending:
@@ -225,9 +281,6 @@ class WorkspaceFiles:
                 (root / directory).mkdir(parents=True, exist_ok=True)
                 (root / directory).chmod(0o755)
                 entries = files if directory == relative else self.entries(directory)
-                entry_count += len(entries)
-                if entry_count > _MAX_SNAPSHOT_ENTRIES:
-                    raise WorkspaceBoundaryError("工作区快照包含过多文件，请缩小工作区范围。")
                 for path, info in entries:
                     if stat.S_ISDIR(info.st_mode):
                         parts = _normalized_parts(path)
@@ -242,24 +295,18 @@ class WorkspaceFiles:
                             continue
                         if max_file_bytes is not None and info.st_size > max_file_bytes:
                             continue
-                        remaining -= self._copy_file(path, root / path, remaining, preserve_mode=preserve_mode)
+                        self._copy_file(path, root / path, preserve_mode=preserve_mode)
             yield root
 
     def open_stat_size(self, relative: Path) -> int:
         with self.open_file(relative) as source:
             return os.fstat(source.fileno()).st_size
 
-    def _copy_file(self, relative: Path, destination: Path, remaining: int, *, preserve_mode: bool) -> int:
+    def _copy_file(self, relative: Path, destination: Path, *, preserve_mode: bool) -> int:
         with self.open_file(relative) as source:
             info = os.fstat(source.fileno())
-            if info.st_size > remaining:
-                raise WorkspaceBoundaryError("工作区快照超出 64 MiB，请缩小工作区范围。")
-            copied = 0
-            with destination.open("wb") as target:
-                while chunk := source.read(min(256 * 1024, remaining - copied + 1)):
-                    copied += len(chunk)
-                    if copied > remaining:
-                        raise WorkspaceBoundaryError("工作区快照超出 64 MiB，请缩小工作区范围。")
-                    target.write(chunk)
+            if not clone_fd_cow(source.fileno(), destination):
+                with destination.open("wb") as target:
+                    shutil.copyfileobj(source, target, length=1024 * 1024)
             destination.chmod((info.st_mode & 0o777) if preserve_mode else 0o644 | (info.st_mode & 0o111))
-        return copied
+            return info.st_size

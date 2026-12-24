@@ -100,6 +100,14 @@ class NativeSandboxTest(unittest.TestCase):
         self.assertEqual(evidence["exit_code"], 0, output)
         self.assertFalse((self.workspace / "fixture").exists())
 
+    def test_native_offline_curl_or_dns_failure_adds_actionable_hint(self):
+        output, evidence = self.python(
+            "import sys; print('curl: (6) Could not resolve host: ipinfo.io'); sys.exit(6)"
+        )
+        self.assertEqual(evidence["exit_code"], 6, output)
+        self.assertIn("命令沙箱默认断网", output)
+        self.assertIn("request_missing_input", output)
+
 
 class SandboxRouterTest(unittest.TestCase):
     def test_microvm_receipt_has_real_output_and_no_os_bridge(self):

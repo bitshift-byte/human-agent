@@ -691,7 +691,16 @@ class DispatchCoordinator:
         b._rejected_actions = {key for key in b._rejected_actions if key[0] != ticket.task_id}
         task.status, task.one_line_status = "running", "正在复核结果"
         if not result.success or result.spinal_violation or result.verification_passed is False or approval_rejected(result):
-            task.final_text = result.command_summary or result.one_line_summary
+            if (
+                result.command_summary
+                and result.deliverable_text
+                and not result.spinal_violation
+                and not approval_rejected(result)
+                and result.merge_approved is not True
+            ):
+                task.final_text = f"{result.command_summary}\n\n{result.deliverable_text}"
+            else:
+                task.final_text = result.command_summary or result.one_line_summary
         elif not task.final_text:
             task.final_text = result.deliverable_text or result.one_line_summary
         for feed_item in task.feed:

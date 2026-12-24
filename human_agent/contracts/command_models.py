@@ -14,6 +14,19 @@ class CommandArtifact(TypedDict):
     timed_out: NotRequired[bool]
 
 
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=[^\s;&|`$<>]*$")
+
+
+def strip_env_prefix(parts: list[str]) -> list[str]:
+    """Drop optional leading `env` and safe `VAR=VALUE` assignments."""
+    idx = 0
+    if idx < len(parts) and parts[idx] == "env":
+        idx += 1
+    while idx < len(parts) and _ENV_ASSIGN_RE.fullmatch(parts[idx]):
+        idx += 1
+    return parts[idx:]
+
+
 def is_test_command(command: str) -> bool:
     if re.search(r"[;&|<>\n`]|\$\(", command):
         return False
@@ -21,6 +34,7 @@ def is_test_command(command: str) -> bool:
         parts = shlex.split(command)
     except ValueError:
         return False
+    parts = strip_env_prefix(parts)
     if parts[:2] == ["uv", "run"]:
         parts = parts[2:]
     if not parts or any(p in {"-h", "--help", "--version", "--collect-only", "--co", "--list", "--listTests"}

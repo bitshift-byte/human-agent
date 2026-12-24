@@ -13,6 +13,7 @@ from typing import Any
 from uuid import uuid4
 
 from human_agent.adapters.sleep.consolidator import SleepConsolidator
+from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceRollbackStore
 from human_agent.channels.scheduler import HeartbeatScheduler
 from human_agent.contracts import (
     DEFAULT_SESSION_ID,
@@ -319,7 +320,17 @@ class DashboardServer:
 
     def _display_turn(self, turn: ChatTurn) -> dict[str, Any]:
         data = turn.to_dict()
-        data["tasks"] = [display_task(task, self._workspace_dir) for task in data["tasks"]]
+        rollback_store = WorkspaceRollbackStore(self._workspace_dir) if self._workspace_dir else None
+        tasks = [display_task(task, self._workspace_dir) for task in data["tasks"]]
+        if rollback_store is not None:
+            for task in tasks:
+                try:
+                    info = rollback_store.summary(task["task_id"])
+                except (OSError, ValueError):
+                    info = None
+                if info is not None:
+                    task["rollback"] = info
+        data["tasks"] = tasks
         completed = {task.task_id: task for task in turn.tasks if task.status == "completed"}
         for reply in data["replies"]:
             task = completed.get(reply["task_id"])

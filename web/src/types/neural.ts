@@ -223,6 +223,13 @@ export interface OrganAttempt {
   updated_at: string;
 }
 
+export interface TaskRollbackSummary {
+  available: boolean;
+  rolled_back: boolean;
+  rolled_back_at?: string | null;
+  files: string[];
+}
+
 export interface ActiveTaskItem {
   task_id: string;
   organ_id: string;
@@ -251,6 +258,7 @@ export interface ActiveTaskItem {
   followup_timeline?: OrganAttempt[];
   organ_status?: OrganLifecycle;
   organ_origin?: OrganOrigin;
+  rollback?: TaskRollbackSummary;
 }
 
 export interface WorkingStateDecision {

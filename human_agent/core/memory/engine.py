@@ -131,8 +131,87 @@ def _extract_entities(text: str) -> list[str]:
     return found[:14]
 
 
+_EN_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "am", "be", "been", "being",
+    "do", "does", "did", "have", "has", "had", "what", "which", "where", "when",
+    "who", "whom", "whose", "how", "why", "my", "me", "i", "you", "your", "our",
+    "we", "they", "them", "their", "it", "its", "of", "in", "on", "at", "to",
+    "for", "from", "by", "with", "about", "into", "over", "after", "before",
+    "up", "down", "out", "off", "and", "or", "but", "if", "as", "that", "this",
+    "these", "those", "there", "here", "many", "much", "some", "any", "all",
+    "can", "could", "will", "would", "should", "may", "might", "must", "shall",
+    "also", "just", "very", "too", "now", "then", "than", "so", "no", "not",
+    "only", "own", "other",
+})
+
+
 def _jaccard_tokens(text: str) -> set[str]:
-    return {t for t in conversation_keywords(text.casefold()) if len(t) >= 2}
+    raw = {t for t in conversation_keywords(text.casefold()) if len(t) >= 2}
+    filtered = raw - _EN_STOPWORDS
+    return filtered or raw
+
+
+def _compute_idf(query_terms: set[str], doc_token_sets: Collection[set[str]]) -> dict[str, float]:
+    if not query_terms:
+        return {}
+    n_docs = len(doc_token_sets)
+    if n_docs == 0:
+        return {t: 1.0 for t in query_terms}
+    df: dict[str, int] = {}
+    for tokens in doc_token_sets:
+        for term in query_terms & tokens:
+            df[term] = df.get(term, 0) + 1
+    return {t: math.log(1.0 + (n_docs + 1.0) / (df.get(t, 0) + 1.0)) for t in query_terms}
+
+
+def _weighted_overlap(query_terms: set[str], doc_tokens: set[str], idf: dict[str, float]) -> float:
+    if not query_terms:
+        return 0.0
+    total = sum(idf.get(t, 1.0) for t in query_terms)
+    if total <= 0.0:
+        return 0.0
+    hit = sum(idf.get(t, 1.0) for t in (query_terms & doc_tokens))
+    return hit / total
+
+
+def _query_focused_summary(
+    ep: MemoryEpisode,
+    query_terms: set[str],
+    max_chars: int = 420,
+    idf: dict[str, float] | None = None,
+) -> str:
+    """Return a summary snippet centered on the highest IDF-weighted query-term overlap in the episode."""
+    base = ep.summary or _one_line(ep.assistant_text or ep.user_text, 180)
+    if not query_terms:
+        return base
+    full_text = "\n".join(part for part in (ep.user_text.strip(), ep.assistant_text.strip()) if part)
+    if not full_text:
+        return base
+    weights = {t.casefold(): (idf.get(t, 1.0) if idf else 1.0) for t in query_terms}
+    lowered_terms = set(weights)
+    base_score = sum(weights.get(t, 0.0) for t in (lowered_terms & _jaccard_tokens(base)))
+    # Split into sentence-like segments and score windows of 2 adjacent segments.
+    segments = [s.strip() for s in re.split(r"(?<=[.!?。！？\n])\s+", full_text) if s.strip()]
+    if not segments:
+        return base
+    best_score = base_score
+    best_text = base
+    for i in range(len(segments)):
+        window = " ".join(segments[i : i + 2])
+        win_tokens = _jaccard_tokens(window)
+        overlap = sum(weights.get(t, 0.0) for t in (lowered_terms & win_tokens))
+        # Prefer substring hit for exact multi-char tokens when tokenization differs
+        if overlap == 0.0:
+            win_low = window.casefold()
+            overlap = sum(weights.get(t, 0.0) for t in lowered_terms if len(t) >= 3 and t in win_low)
+        if overlap > best_score + 1e-9:
+            best_score = overlap
+            best_text = window
+    if best_score > base_score + 1e-9:
+        return " ".join(best_text.split())[:max_chars]
+    if len(full_text) <= max_chars:
+        return " ".join(full_text.split())
+    return base
 
 
 def mask_large_payload(
@@ -490,9 +569,11 @@ class HippocampalMemoryEngine:
         hot_turns = list(reversed(selected_rev))
 
         # System 1: Lexical FTS5 + Recent 72h–96h project candidates + Dense Vector Similarity
-        fts_hits = self._store.search_episodes_fts(query, limit=30, namespace=namespace)
+        query_terms = _jaccard_tokens(query)
+        fts_query = " ".join(sorted(query_terms)) if query_terms else query
+        fts_hits = self._store.search_episodes_fts(fts_query, limit=30, namespace=namespace)
         recent_hits = self._store.list_recent_episodes(
-            project_key=proj, max_age_hours=96.0, limit=40, namespace=namespace,
+            project_key=proj, max_age_hours=96.0, limit=120, namespace=namespace,
         )
         excluded = set(working_state.excluded_episode_ids) | displayed_ep_ids
         fts_rank = {ep.episode_id: idx + 1 for idx, ep in enumerate(fts_hits) if ep.project_key == proj}
@@ -509,7 +590,6 @@ class HippocampalMemoryEngine:
         vec_rank = {eid: idx + 1 for idx, (eid, score) in enumerate(vec_sorted) if score > 0.25}
 
         # System 2: HippoRAG 2 PPR over active bi-temporal edges (valid_until IS NULL)
-        query_terms = _jaccard_tokens(query)
         active_edges: list[BiTemporalEdge] = []
         ppr_stats: dict[str, int] = {}
         try:
@@ -550,7 +630,7 @@ class HippocampalMemoryEngine:
             rrf = (1.0 / (20 + fts_rank[eid]) if eid in fts_rank else 0.0) + (
                 1.0 / (20 + vec_rank[eid]) if eid in vec_rank else 0.0
             )
-            ep_tokens = _jaccard_tokens(f"{ep.summary} {ep.user_text[:200]}")
+            ep_tokens = _jaccard_tokens(f"{ep.summary} {ep.user_text[:4000]}")
             lexical_overlap = len(query_terms & ep_tokens) / max(1, len(query_terms))
             semantic = ep_vec_scores[eid] if eid in vec_rank else 0.0
             rel_hybrid = min(1.0, rrf * 16.0 + lexical_overlap * 0.65 + semantic * 0.5)
@@ -594,7 +674,7 @@ class HippocampalMemoryEngine:
         for score, age_h, reason, ep in scored_episodes:
             if len(recent_episodes) >= 4:
                 break
-            summary = ep.summary or _one_line(ep.assistant_text or ep.user_text, 180)
+            summary = _query_focused_summary(ep, query_terms, max_chars=420)
             toks = _jaccard_tokens(summary)
             if any(
                 len(toks & prev) / max(1, len(toks | prev)) > 0.78
@@ -817,9 +897,11 @@ class HippocampalMemoryEngine:
                 folded_ids.append(ep.episode_id)
 
         # System 1 + System 2 recall across older topic episodes & project history
-        fts_hits = self._store.search_episodes_fts(query, limit=30, namespace=namespace)
+        query_terms = _jaccard_tokens(query)
+        fts_query = " ".join(sorted(query_terms)) if query_terms else query
+        fts_hits = self._store.search_episodes_fts(fts_query, limit=30, namespace=namespace)
         recent_hits = self._store.list_recent_episodes(
-            project_key=proj, max_age_hours=96.0, limit=40, namespace=namespace,
+            project_key=proj, max_age_hours=96.0, limit=120, namespace=namespace,
         )
         excluded_for_rank = excluded_state | tail_ep_ids
         fts_rank = {ep.episode_id: idx + 1 for idx, ep in enumerate(fts_hits) if ep.project_key == proj}
@@ -839,7 +921,6 @@ class HippocampalMemoryEngine:
         vec_sorted = sorted(ep_vec_scores.items(), key=lambda x: x[1], reverse=True)
         vec_rank = {eid: idx + 1 for idx, (eid, score) in enumerate(vec_sorted) if score > 0.25}
 
-        query_terms = _jaccard_tokens(query)
         active_edges: list[BiTemporalEdge] = []
         ppr_stats: dict[str, int] = {}
         try:
@@ -936,6 +1017,11 @@ class HippocampalMemoryEngine:
 
         # Slot 3: Weighted × Time × Relevance paired turns (borrows unused tail budget)
         ranked_budget = cfg.ranked_quota + max(0, cfg.tail_quota - used_tail_tokens)
+        ep_tokens_map = {
+            eid: _jaccard_tokens(f"{ep.summary} {ep.user_text[:4000]}")
+            for eid, ep in all_candidates.items()
+        }
+        cand_idf = _compute_idf(query_terms, ep_tokens_map.values())
         scored_episodes: list[tuple[float, float, str, MemoryEpisode]] = []
         for eid, ep in all_candidates.items():
             if not history_requested and related_technology:
@@ -946,8 +1032,8 @@ class HippocampalMemoryEngine:
             rrf = (1.0 / (20 + fts_rank[eid]) if eid in fts_rank else 0.0) + (
                 1.0 / (20 + vec_rank[eid]) if eid in vec_rank else 0.0
             )
-            ep_tokens = _jaccard_tokens(f"{ep.summary} {ep.user_text[:200]}")
-            lexical_overlap = len(query_terms & ep_tokens) / max(1, len(query_terms))
+            ep_tokens = ep_tokens_map[eid]
+            lexical_overlap = _weighted_overlap(query_terms, ep_tokens, cand_idf)
             semantic = ep_vec_scores[eid] if eid in vec_rank else 0.0
             rel_hybrid = min(1.0, rrf * 16.0 + lexical_overlap * 0.65 + semantic * 0.5)
             ppr_val = min(1.0, ppr_scores.get(f"ep:{eid}", 0.0) * 6.0)
@@ -978,7 +1064,7 @@ class HippocampalMemoryEngine:
         used_ranked_tokens = 0
         seen_token_sets: list[set[str]] = []
         for score, age_h, reason, ep in scored_episodes:
-            summary = ep.summary or _one_line(ep.assistant_text or ep.user_text, 180)
+            summary = _query_focused_summary(ep, query_terms, max_chars=420, idf=cand_idf)
             toks = _jaccard_tokens(summary)
             if toks and any(
                 len(toks & prev) / max(1, len(toks | prev)) > 0.78
@@ -1561,6 +1647,54 @@ class HippocampalMemoryEngine:
                 ranked.append((relevance, ep.created_at, summary))
 
         return list(dict.fromkeys(text for _, _, text in sorted(ranked, reverse=True) if text.strip()))[:limit]
+
+    def search_episodes(
+        self,
+        query: str,
+        *,
+        project_key: str | None = None,
+        exclude_episode_ids: Collection[str] = (),
+        limit: int = 5,
+        namespace: str = "global",
+    ) -> list[MemoryEpisode]:
+        """Search project episodes in memory.db by FTS5 and full-text lexical overlap."""
+        proj = project_key or self._project_key
+        excluded = set(exclude_episode_ids)
+        query_terms = _jaccard_tokens(query)
+        filtered_query = " ".join(sorted(query_terms)) if query_terms else query.strip()
+        fts_hits = self._store.search_episodes_fts(filtered_query, limit=30, namespace=namespace) if filtered_query else []
+        recent_hits = self._store.list_recent_episodes(
+            project_key=proj, max_age_hours=24 * 30, limit=60, namespace=namespace,
+        )
+        fts_rank = {ep.episode_id: idx + 1 for idx, ep in enumerate(fts_hits) if ep.project_key == proj}
+        candidate_ids = (set(fts_rank) | {ep.episode_id for ep in recent_hits}) - excluded
+        if not candidate_ids:
+            return []
+        candidates = self._store.get_recall_episodes(candidate_ids, project_key=proj, namespace=namespace)
+        full_tokens_map = {
+            eid: _jaccard_tokens(f"{ep.summary} {ep.user_text[:4000]} {ep.assistant_text[:2000]}")
+            for eid, ep in candidates.items()
+        }
+        cand_idf = _compute_idf(query_terms, full_tokens_map.values())
+        scored: list[tuple[float, str, MemoryEpisode]] = []
+        for eid, ep in candidates.items():
+            full_tokens = full_tokens_map[eid]
+            overlap = _weighted_overlap(query_terms, full_tokens, cand_idf)
+            if query_terms and overlap == 0.0 and eid not in fts_rank:
+                low_text = f"{ep.user_text} {ep.assistant_text}".casefold()
+                total_w = sum(cand_idf.get(t, 1.0) for t in query_terms) or 1.0
+                sub_w = sum(cand_idf.get(t, 1.0) for t in query_terms if len(t) >= 3 and t in low_text)
+                if sub_w == 0.0:
+                    continue
+                overlap = (sub_w / total_w) * 0.5
+            rank_bonus = (1.0 / (10 + fts_rank[eid])) * 10.0 if eid in fts_rank else 0.0
+            scored.append((overlap * 2.0 + rank_bonus, ep.created_at, ep))
+        scored.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [ep for _, _, ep in scored[: max(1, limit)]]
+
+    def query_focused_excerpt(self, episode: MemoryEpisode, query: str, *, max_chars: int = 560) -> str:
+        """Build a query-centered excerpt for recall notes."""
+        return _query_focused_summary(episode, _jaccard_tokens(query), max_chars=max_chars)
 
     def reconcile_organ_notes(self, namespace: str, keep_texts: Collection[str]) -> None:
         """End the validity of managed private notes removed from the organ's Markdown."""

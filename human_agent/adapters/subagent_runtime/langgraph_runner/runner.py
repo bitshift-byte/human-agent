@@ -30,7 +30,7 @@ from human_agent.adapters.mcp import build_mcp_tools, mcp_target_allowed, mcp_to
 from human_agent.adapters.memory_markdown import SpecialistMemory, fit_memory_context, render_ticket_context
 from human_agent.adapters.skills import active_skill_scope, build_skill_tools, preload_skill_markdown
 from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools, render_pinned_references
-from human_agent.adapters.subagent_runtime.command_sandbox import command_refusal
+from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceRollbackStore, command_refusal
 from human_agent.contracts import (
     DocumentReview, ModelProfileCredentials, OrganRuntimeConfig, SubAgentRunOutput, TaskContextPack, TaskTextFilter,
     display_command_summary, display_tool_path, estimate_text_tokens, format_tool_input,
@@ -69,7 +69,7 @@ def _is_bare_cd_command(command: str) -> bool:
 _REGULAR_MODEL_CALL_SECONDS = 180
 _TRANSIENT_MARKERS = ("unexpected eof", "connection lost", "server disconnected", "remote protocol", "502", "503", "504", "429", "overloaded")
 _WRAPUP_TOOLS = frozenset({
-    "write_workspace_file", "apply_patch", "run_workspace_command", "confirm_task_source",
+    "write_workspace_file", "write_binary_file", "apply_patch", "run_workspace_command", "confirm_task_source",
     "submit_document_review", "post_collab_note", "request_missing_input",
 })
 
@@ -136,6 +136,7 @@ TOOL_LABELS = {
     "view_file_outline": "查看文件提纲",
     "apply_patch": "应用补丁",
     "write_workspace_file": "写入文件",
+    "write_binary_file": "写入二进制文件",
     "fetch_webpage_text": "读取网页",
     "web_search": "联网搜索",
     "run_workspace_command": "执行命令",
@@ -159,6 +160,7 @@ TOOL_KINDS = {
     "view_file_outline": "read",
     "apply_patch": "write",
     "write_workspace_file": "write",
+    "write_binary_file": "write",
     "fetch_webpage_text": "web",
     "run_workspace_command": "command",
     "confirm_task_source": "verify",
@@ -187,6 +189,45 @@ def request_missing_input(question: str) -> str:
     return question.strip()
 
 
+_BINARY_SOURCE_EXTENSIONS = frozenset({
+    ".db", ".sqlite", ".sqlite3", ".parquet", ".xlsx", ".xls", ".pdf", ".docx",
+    ".zip", ".gz", ".tar", ".bin", ".npy", ".npz", ".pkl", ".arrow", ".feather",
+    ".png", ".jpg", ".jpeg", ".webp",
+})
+
+
+def _normalize_workspace_ref(raw: str, workspace: Path, alias_roots: Collection[Path] = ()) -> str:
+    cleaned = raw.strip()
+    if not cleaned or cleaned.startswith(("http://", "https://")):
+        return cleaned
+    candidate = Path(cleaned)
+    if candidate.is_absolute():
+        resolved = candidate.resolve()
+        for base in (workspace, *alias_roots):
+            root = Path(base).resolve()
+            if resolved.is_relative_to(root):
+                return resolved.relative_to(root).as_posix()
+    return cleaned
+
+
+def _is_binary_workspace_file(workspace: Path, rel: str, alias_roots: Collection[Path] = ()) -> bool:
+    norm = _normalize_workspace_ref(rel, workspace, alias_roots)
+    if Path(norm).suffix.lower() in _BINARY_SOURCE_EXTENSIONS:
+        return True
+    try:
+        target = (workspace / norm).resolve()
+        if not target.is_relative_to(workspace.resolve()) or not target.is_file():
+            return False
+        with target.open("rb") as fh:
+            sample = fh.read(4096)
+        if b"\x00" in sample:
+            return True
+        sample.decode("utf-8")
+        return False
+    except (OSError, UnicodeDecodeError):
+        return True
+
+
 class _TaskProgress(AsyncCallbackHandler):
     run_inline = True
 
@@ -196,14 +237,17 @@ class _TaskProgress(AsyncCallbackHandler):
         artifacts_dir: Path | None = None,
         peer_review: bool = False,
         auto_confirm_exact: bool = False,
+        alias_roots: Collection[Path] = (),
     ) -> None:
         self._workspace = workspace.resolve()
+        self._alias_roots = tuple(Path(r).resolve() for r in alias_roots)
         self._artifacts_dir = artifacts_dir
         self._emit = emit
         self._emit_stream = emit_stream
         self._has_used_tools = False
         self._writes: dict[UUID, str] = {}
         self._source_reads: dict[UUID, tuple[str, bool]] = {}
+        self._command_runs: dict[UUID, str] = {}
         self._tool_meta: dict[UUID, tuple[str, str, str]] = {}
         self._tool_started: dict[UUID, float] = {}
         self._read_excerpts: dict[str, list[str]] = {}
@@ -213,11 +257,20 @@ class _TaskProgress(AsyncCallbackHandler):
         self._draft_parts: list[str] = []
         self.artifact_paths: list[str] = []
         self._source_label = source_needed or ""
-        self._required_sources = required_sources(self._source_label, user_request) if source_needed else set()
-        self._explicit_user_sources = required_sources("", user_request) if source_needed else set()
+        self._required_sources = (
+            {_normalize_workspace_ref(s, self._workspace, self._alias_roots) for s in required_sources(self._source_label, user_request)}
+            if source_needed else set()
+        )
+        self._explicit_user_sources = (
+            {_normalize_workspace_ref(s, self._workspace, self._alias_roots) for s in required_sources("", user_request)}
+            if source_needed else set()
+        )
         self._peer_review = peer_review
         self._auto_confirm_exact = auto_confirm_exact
-        self._source_dirs = directory_references(self._source_label) if source_needed else set()
+        self._source_dirs = (
+            {_normalize_workspace_ref(d, self._workspace, self._alias_roots) for d in directory_references(self._source_label)}
+            if source_needed else set()
+        )
         self._broad_source = bool(
             source_needed and not self._required_sources and is_broad_source_scope(self._source_label)
         )
@@ -305,18 +358,20 @@ class _TaskProgress(AsyncCallbackHandler):
         title = TOOL_LABELS.get(name, "使用工具")
         tool_kind = TOOL_KINDS.get(name, "action")
         detail = ""
-        if name in {"list_workspace_dir", "rg_search", "read_file_slice", "view_file_outline", "write_workspace_file", "apply_patch"}:
+        if name in {"list_workspace_dir", "rg_search", "read_file_slice", "view_file_outline", "write_workspace_file", "write_binary_file", "apply_patch"}:
             if isinstance(path, str):
                 detail = display_tool_path(path, self._workspace)
             elif name in {"list_workspace_dir", "rg_search"}:
                 detail = "."
             if isinstance(path, str) and path not in {"", "."}:
-                if name in {"apply_patch", "write_workspace_file"} and args.get("operation") != "delete":
-                    self._writes[run_id] = path
-                if name == "read_file_slice" and Path(path).name not in {"supervisor.log", "neural_events.jsonl"}:
-                    self._source_reads[run_id] = (path, True)
+                norm_path = _normalize_workspace_ref(path, self._workspace, self._alias_roots)
+                if name in {"apply_patch", "write_workspace_file", "write_binary_file"} and args.get("operation") != "delete":
+                    self._writes[run_id] = norm_path
+                if name == "read_file_slice" and Path(norm_path).name not in {"supervisor.log", "neural_events.jsonl"}:
+                    self._source_reads[run_id] = (norm_path, True)
         elif name == "run_workspace_command" and isinstance(args.get("command"), str):
             detail = display_command_summary(args["command"])
+            self._command_runs[run_id] = args["command"]
         elif name == "fetch_webpage_text" and isinstance(args.get("url"), str):
             self._source_reads[run_id] = (args["url"], False)
 
@@ -335,6 +390,7 @@ class _TaskProgress(AsyncCallbackHandler):
     async def on_tool_end(self, output: Any, *, run_id: UUID, **kwargs: Any) -> None:
         path = self._writes.pop(run_id, None)
         read = self._source_reads.pop(run_id, None)
+        cmd_text = self._command_runs.pop(run_id, None)
         meta = self._tool_meta.pop(run_id, ("action", "使用工具", ""))
         started = self._tool_started.pop(run_id, None)
         duration_ms = max(0, int((time.monotonic() - started) * 1000)) if started is not None else None
@@ -342,16 +398,17 @@ class _TaskProgress(AsyncCallbackHandler):
         command = output.artifact if meta[0] == "command" and isinstance(output, ToolMessage) else None
         display_ok = status_ok and (not isinstance(command, dict) or (command.get("executed") and command.get("exit_code") == 0))
         content = getattr(output, "content", output)
+        if isinstance(content, list):
+            text_out = "\n".join(
+                str(block.get("text", block)) if isinstance(block, dict) else str(block)
+                for block in content
+            )
+        elif content is None:
+            text_out = ""
+        else:
+            text_out = str(content)
         if self._emit_stream is not None:
-            if isinstance(content, list):
-                raw_out = "\n".join(
-                    str(block.get("text", block)) if isinstance(block, dict) else str(block)
-                    for block in content
-                )
-            elif content is None:
-                raw_out = ""
-            else:
-                raw_out = str(content)
+            raw_out = text_out
             if isinstance(command, dict) and command.get("exit_code") is not None:
                 header = f"[退出码 {command['exit_code']}]"
                 raw_out = f"{header}\n{raw_out}" if raw_out.strip() else header
@@ -364,6 +421,23 @@ class _TaskProgress(AsyncCallbackHandler):
             })
         if not status_ok:
             return
+        if (
+            cmd_text
+            and isinstance(command, dict)
+            and command.get("executed")
+            and command.get("exit_code") == 0
+            and text_out.strip()
+            and self._required_sources
+        ):
+            for target in list(self._required_sources - self._confirmed_sources):
+                if target.startswith(("http://", "https://")):
+                    continue
+                if _is_binary_workspace_file(self._workspace, target, self._alias_roots) and (
+                    target in cmd_text or Path(target).name in cmd_text
+                ):
+                    self._read_excerpts.setdefault(target, []).append(text_out)
+                    if self._auto_confirm_exact and not self._peer_review:
+                        self._confirmed_sources.add(target)
         if read and isinstance(content, str):
             source, is_file = read
             if is_file:
@@ -398,6 +472,7 @@ class _TaskProgress(AsyncCallbackHandler):
     async def on_tool_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         self._writes.pop(run_id, None)
         self._source_reads.pop(run_id, None)
+        self._command_runs.pop(run_id, None)
         meta = self._tool_meta.pop(run_id, ("action", "使用工具", ""))
         started = self._tool_started.pop(run_id, None)
         duration_ms = max(0, int((time.monotonic() - started) * 1000)) if started is not None else None
@@ -412,20 +487,22 @@ class _TaskProgress(AsyncCallbackHandler):
         self._emit("工具遇到问题，正在检查")
 
     def confirm_source(self, source: str, excerpt: str) -> str:
+        norm_source = _normalize_workspace_ref(source, self._workspace, self._alias_roots)
         quote = excerpt.strip()
-        if len(quote) < 8 or not any(quote in text for text in self._read_excerpts.get(source, [])):
+        excerpts_for_source = self._read_excerpts.get(norm_source, []) or self._read_excerpts.get(source, [])
+        if len(quote) < 8 or not any(quote in text for text in excerpts_for_source):
             raise ToolException("请从实际读到的原文中引用一句话，并填写读取时使用的路径或网址。")
         matched: set[str] = set()
         if self._required_sources:
-            matched = {target for target in self._required_sources if source_matches(source, target)}
+            matched = {target for target in self._required_sources if source_matches(norm_source, target)}
             if not matched and self._peer_review:
-                excerpts = self._read_excerpts.get(source, ())
+                excerpts = excerpts_for_source
                 matched = {
                     target
                     for target in self._required_sources
                     if target not in self._explicit_user_sources
                     and not target.startswith(("http://", "https://"))
-                    and has_source_identity(source, Path(target).stem, excerpts)
+                    and has_source_identity(norm_source, Path(target).stem, excerpts)
                 }
             if not matched:
                 missing = ", ".join(sorted(self._required_sources - self._confirmed_sources)) or ", ".join(
@@ -433,21 +510,21 @@ class _TaskProgress(AsyncCallbackHandler):
                 )
                 raise ToolException(f"这里读到的内容和工单指定的原文不一致。请读取并核对：{missing}。")
         elif self._broad_source:
-            basename = Path(source).name.casefold()
+            basename = Path(norm_source).name.casefold()
             if basename in _BOILERPLATE_SOURCE_NAMES and not (
-                self._source_dirs and source_in_directories(source, self._source_dirs)
+                self._source_dirs and source_in_directories(norm_source, self._source_dirs)
             ):
                 raise ToolException("项目说明或运行日志不能充当所需材料。请读取实际业务或研发记录。")
             if (
                 self._source_dirs
                 and "等" not in self._source_label
-                and not source_in_directories(source, self._source_dirs)
+                and not source_in_directories(norm_source, self._source_dirs)
             ):
                 dirs = ", ".join(sorted(self._source_dirs))
                 raise ToolException(f"这里读到的内容不在工单指定目录内。请从以下目录读取并核对：{dirs}。")
-            matched.add(source)
-        elif has_source_identity(source, self._source_label, self._read_excerpts.get(source, ())):
-            matched.add(source)
+            matched.add(norm_source)
+        elif has_source_identity(norm_source, self._source_label, excerpts_for_source):
+            matched.add(norm_source)
         if not matched:
             raise ToolException("这里读到的内容和工单指定的原文不一致。请查找所需材料。")
         self._confirmed_sources.update(matched)
@@ -559,6 +636,7 @@ class LangGraphSubAgentRuntime:
                 self._on_stream(task_id, organ_id, entry)
 
         workspace = Path(workspace_override) if workspace_override else self._workspace
+        alias_roots = (self._workspace,) if workspace_override else ()
         artifacts_dir = None if workspace_override or toolset_kind == "peer" else self._artifacts_dir
         documents = toolset_kind == "documents"
         # In a staged document plan the parent request can name inputs reserved for later steps.
@@ -566,7 +644,8 @@ class LangGraphSubAgentRuntime:
         progress = _TaskProgress(workspace, emit, source_needed, source_request,
                                  emit_stream if self._on_stream else None, artifacts_dir,
                                  peer_review=(toolset_kind == "peer"),
-                                 auto_confirm_exact=(not documents and not review_paths))
+                                 auto_confirm_exact=(not documents and not review_paths),
+                                 alias_roots=alias_roots)
         if documents:
             local_tools = {"read_file_slice", "confirm_task_source", "read_collab_board", "post_collab_note"}
             if review_paths:
@@ -594,13 +673,21 @@ class LangGraphSubAgentRuntime:
                     and any(re.search(rf"(?:写入|新建|保存到)\s*[`《「]?{re.escape(path)}(?![\w./-])", user_request)
                             for path in scope_paths or ())):
                 permission_text = re.sub(r"只读(?:初稿|输入材料|输入文件)(?=[，。；,;\s]|$)", "", permission_text)
+        if not documents and output_paths(user_request):
+            permission_text = re.sub(
+                r"\b(?:treat\s+[^.,;\n]{1,60}\s+as\s+read[ -]only|(?:input|source|provided|existing)\s+[^.,;\n]{0,40}\s+(?:is|are)\s+read[ -]only)\b",
+                "", permission_text, flags=re.I,
+            )
         read_only = force_read_only or _READ_ONLY.search(permission_text) is not None
         inspect_only = force_read_only or peer_review
         verbatim_command = None if inspect_only else approved_command or requested_verbatim_command(user_request)
         code_edit = expected_result == "code_change" and not inspect_only
         if not code_edit and not documents:
             expected_result = "inspect" if inspect_only else resolve_expected_result(expected_result, user_request)
-        required_outputs = set() if inspect_only or code_edit else output_paths(user_request)
+        required_outputs = (
+            set() if inspect_only or code_edit
+            else {_normalize_workspace_ref(p, workspace, alias_roots) for p in output_paths(user_request)}
+        )
         if documents:
             required_outputs = set(scope_paths) if expected_result == "file" else set()
         if expected_result == "inspect" and required_outputs:
@@ -626,6 +713,7 @@ class LangGraphSubAgentRuntime:
                 for path in protected if not path.is_absolute() or path.is_relative_to(origin)
             ]
         write_receipts = {}
+        rollback_store = WorkspaceRollbackStore(workspace) if not workspace_override else None
         tools = build_workspace_tools(
             workspace, toolset_kind, can_write=(lambda: progress.has_source) if source_needed else None,
             allowed_web_urls=allowed_urls, protected_paths=protected, write_roots=write_roots,
@@ -633,13 +721,16 @@ class LangGraphSubAgentRuntime:
             write_receipts=write_receipts if expected_result == "file" else None,
             enable_web_search=execution.allow_web_search is not False and os.environ.get("HUMAN_AGENT_ENABLE_WEB_SEARCH", "1") != "0",
             command_timeout_s=min(15, max(1, int(execution.timeout_sec))) if execution.timeout_sec is not None else None,
+            rollback_store=rollback_store,
+            rollback_task_id=task_id if rollback_store is not None else None,
+            alias_roots=alias_roots,
         )
         disallowed = set(execution.disallowed_tools) - {request_missing_input.name}
         if allowed_tools is not None:
             allowed_tools = (set(allowed_tools) - disallowed) | {request_missing_input.name}
         hidden_tools = set(disallowed)
         if not writable or force_read_only:
-            hidden_tools.update({"write_workspace_file", "apply_patch"})
+            hidden_tools.update({"write_workspace_file", "write_binary_file", "apply_patch"})
         if force_read_only:
             hidden_tools.add("run_workspace_command")
         if code_edit:
@@ -739,7 +830,7 @@ class LangGraphSubAgentRuntime:
                         "你已经多次以相同参数调用过该工具且结果完全一致。不要重复读取相同内容，请直接基于已读材料调用 confirm_task_source / write_workspace_file 或给出结论。",
                         tool_call_id=call["id"], name=name, status="error",
                     )
-            if name in {"write_workspace_file", "apply_patch"} and (read_only or not writable):
+            if name in {"write_workspace_file", "write_binary_file", "apply_patch"} and (read_only or not writable):
                 return ToolMessage("用户要求只读，未写入文件。", tool_call_id=call["id"], name=name, status="error")
             if name == "save_organ_memory" and (
                 set(args) != {"note"} or not writable or read_only or organ_config is None
@@ -1313,15 +1404,19 @@ class LangGraphSubAgentRuntime:
                 if outcome and missing_outputs:
                     outcome = None
                     summary += "\n\n还没有生成指定文件。"
+                clean_report = sanitize_deliverable_text(result_text, limit=None)
                 if outcome is True:
-                    progress.publish_text(sanitize_deliverable_text(result_text, limit=None))
+                    progress.publish_text(clean_report)
                 return SubAgentRunOutput(
-                    outcome is True, summary, trace_path, steps_taken=step_count,
+                    outcome is True, summary, trace_path,
+                    structured_findings=clean_report[:800] if clean_report else "",
+                    steps_taken=step_count,
                     artifact_paths=progress.artifact_paths, learning_outcome=outcome,
                     verification_passed=True if execution.verified else None,
                     verification_exit_code=execution.exit_code if execution.verified else None,
                     verification_message=summary if execution.verified else "",
                     exit_code=execution.exit_code, command_summary=execution.receipt, command_digest=execution.digest,
+                    deliverable_text=sanitize_deliverable_text(result_text) if clean_report else "",
                 )
             if expected_result == "file" and (missing_outputs or not progress.artifact_paths):
                 error = next((m.text for m in reversed(messages) if isinstance(m, ToolMessage)

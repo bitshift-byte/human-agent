@@ -535,7 +535,8 @@ class ContextCoordinator:
                 else:
                     seen.add(key)
                     desktop, outcome, notice = await recall_context(
-                        b._conversations, builder, desktop, request, session_id, log=logger,
+                        b._conversations, builder, desktop, request, session_id,
+                        memory_engine=b._memory_engine, project_key=b._project_key, log=logger,
                     )
                     if outcome == "switch_topic":
                         desktop = await b._with_memory_context(desktop, session_id, route_relation="return")

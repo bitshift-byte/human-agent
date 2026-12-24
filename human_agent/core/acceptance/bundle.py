@@ -236,6 +236,12 @@ def test_evidence(command, output):
         return False
     if not argv or any(c in command for c in ";&|\n`$<>"):
         return False
+    if argv[0] == "env":
+        argv = argv[1:]
+    while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^\s;&|`$<>]*", argv[0]):
+        argv = argv[1:]
+    if not argv:
+        return False
     if re.fullmatch(r"python(?:3(?:\.\d+)?)?", argv[0]) and argv[1:2] == ["-m"]:
         argv = argv[2:]
     if not argv:

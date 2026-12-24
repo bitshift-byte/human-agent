@@ -21,7 +21,7 @@ from threading import RLock
 from human_agent.contracts import WorktreeSpec, scope_contains
 from human_agent.ports import WorktreeError
 
-from .command_sandbox import WorkspaceBoundaryError, WorkspaceFiles
+from .command_sandbox import WorkspaceBoundaryError, WorkspaceFiles, WorkspaceRollbackStore
 
 _COMPONENT = r"[A-Za-z0-9_-]{1,96}"
 _BRANCH = re.compile(rf"ha/{_COMPONENT}/{_COMPONENT}")
@@ -304,7 +304,7 @@ class SnapshotWorktreeManager:
     def _read_file(self, files: WorkspaceFiles, name: str) -> bytes | None:
         try:
             with files.open_file(files.relative_path(name)) as stream:
-                return stream.read(64 * 1024 * 1024 + 1)
+                return stream.read()
         except FileNotFoundError:
             return None
 
@@ -477,13 +477,22 @@ class SnapshotWorktreeManager:
                     return False
                 before, _ = self._read_revision(expected_target[1])
                 after, _ = self._read_revision(expected_commit)
+                changed_names = _changed(before, after)
                 # Validate pinned blobs before persisting the rollback intent.
-                for name in _changed(before, after):
+                for name in changed_names:
                     self._content(before.get(name))
                     self._content(after.get(name))
+                task_id = commit_message.removeprefix("Human Agent: ").strip()
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", task_id):
+                    task_id = checkout.spec.worktree_id
+                rollback_store = WorkspaceRollbackStore(self.workspace)
+                for name in changed_names:
+                    rollback_store.capture_before(task_id, name)
                 _write_atomic(journal, json.dumps([expected_target[1], expected_commit]).encode())
                 self._apply(self._files, before, after)
                 journal.unlink()
+                for name in changed_names:
+                    rollback_store.capture_after(task_id, name)
                 return True
             except (OSError, WorktreeError, WorkspaceBoundaryError):
                 with suppress(OSError, WorktreeError, WorkspaceBoundaryError):

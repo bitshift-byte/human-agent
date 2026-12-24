@@ -464,6 +464,10 @@ interface NeuralStoreState {
     options?: { feedback?: string; grantScope?: "once" | "session_rule" }
   ) => Promise<void>;
   cancelTask: (taskId: string) => Promise<void>;
+  rollbackTask: (
+    taskId: string,
+    force?: boolean
+  ) => Promise<{ ok: boolean; conflicts?: string[]; error?: string }>;
   cancelTurn: (requestId: string) => Promise<void>;
   uploadAttachment: (file: File) => Promise<TurnAttachment | null>;
   searchWorkspaceFiles: (query: string) => Promise<WorkspaceFileItem[]>;
@@ -1368,6 +1372,58 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         });
       } catch (err) {
         set({ errorBanner: describeError(err, "停止任务失败") });
+      }
+    },
+
+    rollbackTask: async (taskId: string, force = false) => {
+      try {
+        const res = await fetchApi(`/api/tasks/${encodeURIComponent(taskId)}/rollback`, {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ force }),
+        });
+        const data = (await res.json().catch(() => ({}))) as {
+          ok?: boolean;
+          error?: string;
+          conflicts?: string[];
+          restored?: string[];
+          deleted?: string[];
+          rollback?: ActiveTaskItem["rollback"];
+        };
+        if (!res.ok) {
+          if (res.status === 409 && Array.isArray(data.conflicts)) {
+            return { ok: false, conflicts: data.conflicts, error: data.error };
+          }
+          const message = data.error || "回滚失败";
+          get().pushToast(message, "danger");
+          return { ok: false, error: message };
+        }
+        if (data.rollback) {
+          set((state) => {
+            const current = state.tasksById[taskId];
+            const tasksById = current
+              ? { ...state.tasksById, [taskId]: { ...current, rollback: data.rollback } }
+              : state.tasksById;
+            const turns = state.turns.map((turn) =>
+              turn.tasks?.some((t) => t.task_id === taskId)
+                ? {
+                    ...turn,
+                    tasks: turn.tasks.map((t) =>
+                      t.task_id === taskId ? { ...t, rollback: data.rollback } : t
+                    ),
+                  }
+                : turn
+            );
+            return { tasksById, turns };
+          });
+        }
+        const total = (data.restored?.length ?? 0) + (data.deleted?.length ?? 0);
+        get().pushToast(total > 0 ? `已回滚 ${total} 个文件的改动` : "该任务已回滚", "ok");
+        return { ok: true };
+      } catch (err) {
+        const message = describeError(err, "回滚任务改动失败");
+        get().pushToast(message, "danger");
+        return { ok: false, error: message };
       }
     },
 

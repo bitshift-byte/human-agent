@@ -18,6 +18,7 @@ from tempfile import TemporaryDirectory
 from human_agent.contracts import WorktreeSpec, scope_contains
 from human_agent.ports import WorktreeError, WorktreeManagerPort
 
+from .command_sandbox import WorkspaceRollbackStore
 from .snapshot_worktree import SnapshotWorktreeManager
 
 _COMPONENT = r"[A-Za-z0-9_-]{1,96}"
@@ -360,8 +361,19 @@ class WorktreeManager:
                 changes = self._git(
                     self.workspace, "diff", "--no-renames", "--name-only", "-z", target[1], tip, "--",
                 ).stdout
-                self._reject_managed_changes(changes.split("\0"))
-                return self._fast_forward(target, tip, commit_message)
+                changed_files = [path for path in changes.split("\0") if path]
+                self._reject_managed_changes(changed_files)
+                task_id = commit_message.removeprefix("Human Agent: ").strip()
+                if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", task_id):
+                    task_id = branch_name.split("/")[1]
+                rollback_store = WorkspaceRollbackStore(self.workspace)
+                for rel in changed_files:
+                    rollback_store.capture_before(task_id, rel)
+                ok = self._fast_forward(target, tip, commit_message)
+                if ok:
+                    for rel in changed_files:
+                        rollback_store.capture_after(task_id, rel, git_before_sha=target[1], git_after_sha=tip)
+                return ok
             except (OSError, subprocess.SubprocessError, WorktreeError):
                 return False
 

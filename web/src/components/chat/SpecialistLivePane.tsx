@@ -12,6 +12,7 @@ import {
   Cpu,
   Eye,
   Pin,
+  RotateCcw,
   ShieldAlert,
   Square,
 } from "lucide-react";
@@ -169,7 +170,9 @@ function TaskLiveView({
   const focusedTaskId = useNeuralStore((s) => s.focusedTaskId);
   const clearFocusedArtifact = useNeuralStore((s) => s.clearFocusedArtifact);
   const cancelTask = useNeuralStore((s) => s.cancelTask);
+  const rollbackTask = useNeuralStore((s) => s.rollbackTask);
   const [cancelling, setCancelling] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
   const [pinnedStep, setPinnedStep] = useState<string | null>(null);
   const [pausedStep, setPausedStep] = useState<string | null>(null);
   const [hasNewOutput, setHasNewOutput] = useState(false);
@@ -317,6 +320,40 @@ function TaskLiveView({
               >
                 <Square className="size-3 fill-current" aria-hidden="true" />
                 <span>{cancelling ? "停止中" : "停止"}</span>
+              </Button>
+            )}
+            {task.status !== "running" && task.rollback?.rolled_back && (
+              <Badge tone="neutral">已回滚</Badge>
+            )}
+            {task.status !== "running" && task.rollback?.available && (
+              <Button
+                type="button"
+                variant="ghost"
+                size="xs"
+                disabled={rollingBack}
+                onClick={async () => {
+                  if (!task.rollback?.available) return;
+                  const files = task.rollback.files;
+                  const preview = files.slice(0, 5).join("\n") + (files.length > 5 ? `\n…等 ${files.length} 个文件` : "");
+                  if (!window.confirm(`确定回滚该任务修改的 ${files.length} 个文件？\n\n${preview}`)) return;
+                  setRollingBack(true);
+                  try {
+                    const result = await rollbackTask(task.task_id, false);
+                    if (!result.ok && result.conflicts?.length) {
+                      const conflictPreview = result.conflicts.slice(0, 5).join("\n");
+                      if (window.confirm(`以下文件在任务结束后被修改过：\n\n${conflictPreview}\n\n是否仍要强制回滚？`)) {
+                        await rollbackTask(task.task_id, true);
+                      }
+                    }
+                  } finally {
+                    setRollingBack(false);
+                  }
+                }}
+                aria-label="回滚改动"
+                title="回滚该任务修改或新建的文件"
+              >
+                <RotateCcw className="size-3" aria-hidden="true" />
+                <span>{rollingBack ? "回滚中" : "回滚改动"}</span>
               </Button>
             )}
           </div>

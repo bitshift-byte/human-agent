@@ -20,6 +20,8 @@ from human_agent.contracts import (
     OrganResult,
     OrganTicket,
     SignalLamp,
+    has_internal_collaboration_path,
+    sanitize_deliverable_text,
     utc_now_iso,
 )
 from human_agent.core.dynamic_organs import has_specialist_gap
@@ -373,6 +375,16 @@ class ReviewCoordinator:
                 message = "。".join([*facts, *([summary] if summary and not any(summary.startswith(fact) for fact in facts) else [])])
                 if not message.endswith(("。", "！", "？", ".", "!", "?")):
                     message += "。"
+                if (
+                    not result.spinal_violation
+                    and not approval_rejected(result)
+                    and result.merge_approved is not True
+                    and result.deliverable_text
+                    and not has_internal_collaboration_path(result.deliverable_text)
+                ):
+                    detail = sanitize_deliverable_text(result.deliverable_text)
+                    if detail and detail != summary:
+                        message = f"{message}\n\n{detail}"[:4000]
             elif result.success and packet.deliverable_text:
                 message = ensure_valuable_delivery(message, packet)[:4000]
         if acceptance_message:

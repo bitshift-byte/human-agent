@@ -6,11 +6,13 @@ from .backend import SandboxRouter, build_command_sandbox
 from .command_support import command_refusal
 from .docker import execute_workspace_command
 from .file_access import is_reparse_point, open_directory
-from .workspace import WorkspaceBoundaryError, WorkspaceFiles
+from .rollback import RollbackConflictError, WorkspaceRollbackStore
+from .workspace import WorkspaceBoundaryError, WorkspaceFiles, clone_fd_cow
 
 __all__ = [
-    "CommandArtifact", "SandboxRouter", "WorkspaceBoundaryError", "WorkspaceFiles",
-    "build_command_sandbox", "command_refusal", "execute_workspace_command", "is_reparse_point", "open_directory",
+    "CommandArtifact", "RollbackConflictError", "SandboxRouter", "WorkspaceBoundaryError", "WorkspaceFiles",
+    "WorkspaceRollbackStore", "build_command_sandbox", "clone_fd_cow", "command_refusal",
+    "execute_workspace_command", "is_reparse_point", "open_directory",
 ]
 
 # Fixed offline experiments share the command sandbox's local engine checks and cleanup.

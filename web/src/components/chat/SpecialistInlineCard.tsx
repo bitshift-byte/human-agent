@@ -9,6 +9,7 @@ import {
   HelpCircle,
   Loader2,
   PanelRightOpen,
+  RotateCcw,
   ShieldAlert,
   Square,
 } from "lucide-react";
@@ -157,6 +158,7 @@ export function SpecialistInlineCard({
   const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
   const openBoard = useNeuralStore((s) => s.openBoard);
   const cancelTask = useNeuralStore((s) => s.cancelTask);
+  const rollbackTask = useNeuralStore((s) => s.rollbackTask);
   const pushToast = useNeuralStore((s) => s.pushToast);
 
   const active = isTaskActive(task.status);
@@ -164,6 +166,7 @@ export function SpecialistInlineCard({
   const [expanded, setExpanded] = useState<boolean>(active);
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
+  const [rollingBack, setRollingBack] = useState(false);
   const [copiedOutput, setCopiedOutput] = useState(false);
 
   const prevStatusRef = useRef<string>(task.status);
@@ -354,6 +357,26 @@ export function SpecialistInlineCard({
     }
   };
 
+  const handleRollback = async (e: React.MouseEvent | React.KeyboardEvent) => {
+    e.stopPropagation();
+    if (rollingBack || !task.rollback?.available) return;
+    const files = task.rollback.files;
+    const preview = files.slice(0, 5).join("\n") + (files.length > 5 ? `\n…等 ${files.length} 个文件` : "");
+    if (!window.confirm(`确定回滚该任务修改的 ${files.length} 个文件？\n\n${preview}`)) return;
+    setRollingBack(true);
+    try {
+      const result = await rollbackTask(task.task_id, false);
+      if (!result.ok && result.conflicts?.length) {
+        const conflictPreview = result.conflicts.slice(0, 5).join("\n");
+        if (window.confirm(`以下文件在任务结束后被修改过：\n\n${conflictPreview}\n\n是否仍要强制回滚？`)) {
+          await rollbackTask(task.task_id, true);
+        }
+      }
+    } finally {
+      setRollingBack(false);
+    }
+  };
+
   return (
     <section
       data-specialist-task-id={task.task_id}
@@ -408,6 +431,23 @@ export function SpecialistInlineCard({
             >
               <Square className="h-2.5 w-2.5 fill-current" />
               <span>{stopping ? "停止中" : "停止"}</span>
+            </button>
+          )}
+
+          {!running && task.rollback?.rolled_back && (
+            <Badge tone="neutral" className="shrink-0">已回滚</Badge>
+          )}
+
+          {!running && task.rollback?.available && (
+            <button
+              type="button"
+              disabled={rollingBack}
+              onClick={(e) => void handleRollback(e)}
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--bg-container-high)] px-2.5 text-xs font-medium text-[var(--fg-secondary)] transition hover:text-[var(--fg-primary)] hover:brightness-95 disabled:opacity-50 dark:hover:brightness-125"
+              title="回滚该任务修改或新建的文件"
+            >
+              <RotateCcw className="size-3" aria-hidden="true" />
+              <span>{rollingBack ? "回滚中" : "回滚改动"}</span>
             </button>
           )}
 

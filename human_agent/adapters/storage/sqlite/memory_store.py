@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import sqlite3
 from collections.abc import Collection
@@ -161,8 +162,24 @@ def _logical_id(namespace: str, identifier: str) -> str:
     return identifier.removeprefix(_stored_id(namespace, ""))
 
 
+_EN_FTS_STOPWORDS = frozenset({
+    "a", "an", "the", "is", "are", "was", "were", "am", "be", "been", "being",
+    "do", "does", "did", "have", "has", "had", "what", "which", "where", "when",
+    "who", "whom", "whose", "how", "why", "my", "me", "i", "you", "your", "we",
+    "our", "they", "them", "their", "it", "its", "of", "in", "on", "at", "to",
+    "for", "from", "by", "with", "about", "into", "over", "after", "before",
+    "up", "down", "out", "off", "and", "or", "but", "if", "as", "that", "this",
+    "these", "those", "there", "here", "many", "much", "some", "any", "all",
+    "can", "could", "will", "would", "should", "may", "might", "must", "shall",
+    "also", "just", "very", "too", "now", "then", "than", "so", "no", "not",
+    "only", "own", "other",
+})
+
+
 def _query_tokens(query: str) -> list[str]:
-    return list(dict.fromkeys(cjk_fts_tokens(query.casefold())))[:16]
+    tokens = list(dict.fromkeys(cjk_fts_tokens(query.casefold())))
+    filtered = [tok for tok in tokens if tok not in _EN_FTS_STOPWORDS]
+    return (filtered or tokens)[:16]
 
 
 def _token_hits(text: str, query_tokens: str, pretokenized: bool) -> int:
@@ -498,22 +515,46 @@ class SQLiteMemoryStore:
         if not tokens:
             return []
         match_expr = " OR ".join(f'"{tok}"' for tok in tokens)
+        pool_limit = min(200, max(limit * 4, 80))
+        query_set = set(tokens)
         with self._lock:
             try:
-                # Match with FTS5, then rank by document-local term overlap.
+                total_row = self._conn.execute(
+                    "SELECT COUNT(*) AS cnt FROM visible_episodes WHERE namespace = ?",
+                    (namespace,),
+                ).fetchone()
+                total_docs = int(total_row["cnt"]) if total_row else 0
+                # Match with FTS5, then rank by namespace-local IDF-weighted overlap.
                 # FTS5 BM25 includes corpus statistics from every namespace.
                 rows = self._conn.execute(
-                    """SELECT e.* FROM memory_episodes_fts AS f
+                    """SELECT e.*, (f.title_tokens || ' ' || f.body_tokens || ' ' || f.artifact_tokens) AS fts_tokens
+                       FROM memory_episodes_fts AS f
                        JOIN visible_episodes AS e ON e.episode_id = f.episode_id
                        WHERE memory_episodes_fts MATCH ? AND e.namespace = ?
                        ORDER BY memory_token_hits(f.title_tokens || ' ' || f.body_tokens || ' ' || f.artifact_tokens, ?, 1)
                                     DESC, e.created_at DESC
                        LIMIT ?""",
-                    (match_expr, namespace, " ".join(tokens), limit),
+                    (match_expr, namespace, " ".join(tokens), pool_limit),
                 ).fetchall()
             except sqlite3.OperationalError:
                 return []
-        return [_episode_from_row(r) for r in rows]
+        if not rows:
+            return []
+        doc_matched: list[set[str]] = []
+        df: dict[str, int] = {}
+        for row in rows:
+            matched = query_set.intersection((row["fts_tokens"] or "").split())
+            doc_matched.append(matched)
+            for tok in matched:
+                df[tok] = df.get(tok, 0) + 1
+        denom_docs = max(total_docs, len(rows))
+        idf = {tok: math.log(1.0 + (denom_docs + 1.0) / (freq + 1.0)) for tok, freq in df.items()}
+        ranked = [
+            (sum(idf.get(tok, 0.0) for tok in matched), row["created_at"], row)
+            for row, matched in zip(rows, doc_matched)
+        ]
+        ranked.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        return [_episode_from_row(row) for _, _, row in ranked[: max(1, limit)]]
 
     def list_episode_embeddings(
         self, episode_ids: list[str] | None = None, limit: int = 500, *, namespace: str = "global",

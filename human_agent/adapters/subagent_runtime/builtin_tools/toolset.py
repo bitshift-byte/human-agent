@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import hashlib
 import os
 import re
@@ -22,7 +24,8 @@ from human_agent.contracts import VerifiedFile
 from human_agent.ports import CommandSandboxPort
 
 from ..command_sandbox import (
-    CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, command_refusal, execute_workspace_command,
+    CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, WorkspaceRollbackStore, command_refusal,
+    execute_workspace_command,
 )
 from ..command_sandbox.workspace import _SNAPSHOT_EXCLUDED_DIR_NAMES, _SNAPSHOT_EXCLUDED_PATHS, _normalized_parts
 from .structured_edits import PatchHunk, apply_text_patch, file_outline, read_text
@@ -30,6 +33,10 @@ from .web_reader import _parse_url, explicit_web_urls, read_public_webpage
 from .web_search import search_public_web
 
 _PACKAGED_BIN = Path(__file__).resolve().parents[3] / "bin"
+_FILE_TYPE_ALIASES = {
+    "python": "py", "typescript": "ts", "javascript": "js", "markdown": "md",
+    "rust": "rs", "golang": "go", "yaml": "yml", "shell": "sh", "bash": "sh",
+}
 _FILE_TYPES = {
     "py": ("py", "pyi"), "python": ("py", "pyi"), "ts": ("ts", "tsx", "mts", "cts"),
     "typescript": ("ts", "tsx", "mts", "cts"), "js": ("js", "jsx", "mjs", "cjs"),
@@ -160,12 +167,15 @@ def bind_file_readback(
     def readback() -> VerifiedFile | None:
         try:
             with files.open_file(relative) as stream:
-                content = stream.read(1_048_577)
-            if len(content) > 1_048_576 or hashlib.sha256(content).digest() != digest:
+                content = stream.read(4 * 1024 * 1024 + 1)
+            if len(content) > 4 * 1024 * 1024 or hashlib.sha256(content).digest() != digest:
                 return None
-            lines = content.decode("utf-8-sig").split("\n", 2000)[:2000]
-            return VerifiedFile(display, digest.hex(), tuple(line.removesuffix("\r") for line in lines))
-        except (OSError, UnicodeError, WorkspaceBoundaryError):
+            try:
+                lines = content.decode("utf-8-sig").split("\n", 2000)[:2000]
+                return VerifiedFile(display, digest.hex(), tuple(line.removesuffix("\r") for line in lines))
+            except UnicodeDecodeError:
+                return VerifiedFile(display, digest.hex(), ())
+        except (OSError, WorkspaceBoundaryError):
             return None
 
     return readback
@@ -185,9 +195,12 @@ def build_workspace_tools(
     enable_web_search: bool = True,
     command_timeout_s: int | None = None,
     write_receipts: dict[str, Callable[[], VerifiedFile | None]] | None = None,
+    rollback_store: WorkspaceRollbackStore | None = None,
+    rollback_task_id: str | None = None,
+    alias_roots: Collection[Path] = (),
 ) -> list[Any]:
     """Bind tools to a workspace and the current ticket's capability checks."""
-    workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots)
+    workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots, alias_roots=alias_roots)
     artifacts = WorkspaceFiles(artifacts_dir) if artifacts_dir is not None else None
     web_urls = set(explicit_web_urls(allowed_web_urls))
     edit_lock = Lock()
@@ -250,9 +263,11 @@ def build_workspace_tools(
         """搜索工作区文本。file_type 可填扩展名（如 py、ts、md），context 指定前后各显示 0 至 5 行。"""
         if not pattern or "\0" in pattern or len(pattern) > 4000:
             raise ToolException("搜索表达式为空、包含无效字符或超过长度限制。")
-        extension = (file_type or "").lower().lstrip(".")
-        if not 0 <= context <= 5 or (extension and not re.fullmatch(r"[a-z0-9]{1,16}", extension)):
+        raw_ext = (file_type or "").strip().lower().lstrip("*").lstrip(".")
+        extension = _FILE_TYPE_ALIASES.get(raw_ext, raw_ext)
+        if extension and not re.fullmatch(r"[a-z0-9]{1,16}", extension):
             raise ToolException("上下文行数或文件类型无效。")
+        context = max(0, min(5, int(context)))
         extensions = _FILE_TYPES.get(extension, (extension,)) if extension else ()
         try:
             relative = workspace.relative_path(rel_path)
@@ -275,7 +290,9 @@ def build_workspace_tools(
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except UnicodeDecodeError as exc:
-            raise ToolException(f"无法读取这个文件的文本。请提供可读文本或粘贴相关内容：{rel_path}") from exc
+            raise ToolException(
+                f"无法读取这个文件的文本。这是一个二进制文件，请改用 run_workspace_command（例如 Python 脚本）检查内容，或提供可读文本：{rel_path}"
+            ) from exc
         except OSError as exc:
             raise ToolException(f"无法访问文件：{rel_path}") from exc
         start = max(1, start_line)
@@ -300,10 +317,17 @@ def build_workspace_tools(
                     draft.put(destination, relative, content)
                     write_receipts[relative.as_posix()] = draft
                     return f"已暂存文件: {rel_path}，可以回读。通过验收后交付。"
+                track_rollback = destination is workspace and rollback_store is not None and bool(rollback_task_id)
+                if track_rollback:
+                    assert rollback_store is not None and rollback_task_id is not None
+                    rollback_store.capture_before(rollback_task_id, relative)
                 if toolset_kind == "documents":
                     destination.replace_file(relative, content.encode("utf-8"), expected=None)
                 else:
                     destination.write_text(relative, content)
+                if track_rollback:
+                    assert rollback_store is not None and rollback_task_id is not None
+                    rollback_store.capture_after(rollback_task_id, relative)
                 if write_receipts is not None:
                     display = ("app-artifacts/" if destination is artifacts else "") + relative.as_posix()
                     write_receipts[display] = bind_file_readback(
@@ -334,12 +358,30 @@ def build_workspace_tools(
         """用唯一的旧文本块 old_block 替换为 new_block。多块按文件顺序。创建传 content，删除须匹配完整原文。"""
         if can_write is not None and not can_write():
             raise ToolException("请先核对工单要求的原文，随后再编辑。")
-        if Path(rel_path).is_absolute():
-            raise ToolException("补丁只接受工作区相对路径。")
         try:
             relative = workspace.relative_path(rel_path)
             with edit_lock:
-                return apply_text_patch(workspace, relative, hunks or [], operation, content)
+                track_rollback = rollback_store is not None and bool(rollback_task_id)
+                if track_rollback:
+                    assert rollback_store is not None and rollback_task_id is not None
+                    rollback_store.capture_before(rollback_task_id, relative)
+                result = apply_text_patch(workspace, relative, hunks or [], operation, content)
+                if track_rollback:
+                    assert rollback_store is not None and rollback_task_id is not None
+                    rollback_store.capture_after(rollback_task_id, relative)
+                if write_receipts is not None:
+                    key = relative.as_posix()
+                    if operation == "delete":
+                        if not (workspace.root / relative).exists():
+                            write_receipts.pop(key, None)
+                    elif (workspace.root / relative).is_file():
+                        with workspace.open_file(relative) as stream:
+                            final_bytes = stream.read(1_048_577)
+                        if len(final_bytes) <= 1_048_576:
+                            write_receipts[key] = bind_file_readback(
+                                workspace, relative, key, hashlib.sha256(final_bytes).digest(),
+                            )
+                return result
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except (OSError, UnicodeError) as exc:
@@ -381,15 +423,48 @@ def build_workspace_tools(
             return command_sandbox.execute(workspace, command, timeout_s=command_timeout_s)
         return execute_workspace_command(workspace, command, timeout_s=command_timeout_s)
 
+    @tool
+    def write_binary_file(rel_path: str, content_base64: str) -> str:
+        """写入二进制文件（如 .parquet、.xlsx、.png、.db）。先用 run_workspace_command 的 Python 生成字节并 base64 编码后传入。上限 4 MiB。"""
+        if can_write is not None and not can_write():
+            raise ToolException("请先读取任务所需的原文。找不到时请告诉用户需要提供什么。")
+        try:
+            raw = base64.b64decode(content_base64.strip(), validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise ToolException("content_base64 不是有效的 Base64 编码。") from exc
+        if len(raw) > 4 * 1024 * 1024:
+            raise ToolException("二进制文件超出 4 MiB 上限。")
+        try:
+            destination, relative = location(rel_path)
+            with edit_lock:
+                track_rollback = destination is workspace and rollback_store is not None and bool(rollback_task_id)
+                if track_rollback:
+                    assert rollback_store is not None and rollback_task_id is not None
+                    rollback_store.capture_before(rollback_task_id, relative)
+                destination.replace_file(relative, raw)
+                if track_rollback:
+                    assert rollback_store is not None and rollback_task_id is not None
+                    rollback_store.capture_after(rollback_task_id, relative)
+                if write_receipts is not None:
+                    display = ("app-artifacts/" if destination is artifacts else "") + relative.as_posix()
+                    write_receipts[display] = bind_file_readback(
+                        destination, relative, display, hashlib.sha256(raw).digest(),
+                    )
+        except WorkspaceBoundaryError as exc:
+            raise ToolException(str(exc)) from exc
+        except OSError as exc:
+            raise ToolException("无法写入指定二进制文件。") from exc
+        return f"已成功写入二进制文件: {rel_path} ({len(raw)} bytes)"
+
     # A staged task has exactly one output. Return control to the verifier on that tool call.
     write_workspace_file.return_direct = draft is not None
     read_tools = [list_workspace_dir, rg_search, read_file_slice, view_file_outline]
-    for workspace_tool in [*read_tools, write_workspace_file, apply_patch, fetch_webpage_text, web_search]:
+    for workspace_tool in [*read_tools, write_workspace_file, write_binary_file, apply_patch, fetch_webpage_text, web_search]:
         workspace_tool.handle_tool_error = True
     if toolset_kind == "peer":
         return [list_workspace_dir, rg_search, read_file_slice]
     if toolset_kind == "engineering":
-        return [*read_tools, write_workspace_file, apply_patch, run_workspace_command]
+        return [*read_tools, write_workspace_file, write_binary_file, apply_patch, run_workspace_command]
     research_tools = [*read_tools, write_workspace_file, fetch_webpage_text]
     if enable_web_search:
         research_tools.append(web_search)

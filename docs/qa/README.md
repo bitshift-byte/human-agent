@@ -110,3 +110,32 @@
 - **验证命令**：
   - `cd web && npm run typecheck && npm run build`
   - `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`
+
+## 2026-12-24 无上限 CoW 快照与任务级改动回滚
+
+- **入口与责任边界**：
+  - `adapters/subagent_runtime/command_sandbox/workspace.py` 移除 `_MAX_SNAPSHOT_BYTES`（64 MiB）与 `_MAX_SNAPSHOT_ENTRIES`（5000）硬上限，新增 `output` 排除目录（与 `.gitignore` 对齐），并通过 `clone_fd_cow` 在 macOS APFS 使用 `fclonefileat`、在 Linux Btrfs/XFS 使用 `FICLONE` 创建独立写时复制快照（`st_nlink == 1`），不支持时流式回退。`snapshot_worktree.py` 同步移除 `_read_file` 的 64 MiB 读取上限。
+  - `adapters/subagent_runtime/command_sandbox/rollback.py`（通过包入口导出 `WorkspaceRollbackStore` 与 `RollbackConflictError`）将任务前/后文件快照存入受保护的 `.git/human-agent-rollbacks/`（非 Git 目录为 `.human-agent/rollbacks/`，含内容寻址 `blobs/` + `tasks/<task_id>.json`）。`builtin_tools/toolset.py`（`write_workspace_file` / `apply_patch`）、`worktree.py` 与 `snapshot_worktree.py`（`merge_to_main`）自动记录回滚检查点。
+  - `dashboard/api/server.py` 在 `_display_turn` 附带 `rollback` 摘要；`routes_sessions.py` 提供 `POST /api/tasks/<task_id>/rollback`（`404` 无记录 / `409` 人工修改冲突 / `200` 成功）。前端 `SpecialistInlineCard.tsx` 与 `SpecialistLivePane.tsx` 展示「回滚改动」按钮与「已回滚」徽章。
+- **失败行为与旧数据兼容**：任务结束后文件被手动修改时默认返回 `409` 冲突清单，仅在用户确认 `force=true` 后强制覆盖；Git 合并回滚仅当当前 `HEAD == git_after_sha` 时执行 `git reset --mixed`，避免误伤后续提交。旧任务无回滚 manifest 时 `rollback` 字段省略，不影响历史记录读取。
+
+## 2026-12-24 开源 Agent 专用基准评测（v1 → v2 → v3 演进）
+
+详见 [agent-benchmark-report.md](agent-benchmark-report.md)（评测入口 [`scripts/eval_agent_benchmarks.py`](../../scripts/eval_agent_benchmarks.py)，数据 `data/logs/eval/agent_benchmarks_latest.json`、`agent_benchmarks_v2.json`、`agent_benchmarks_v3.json`）。本轮累计完成工作区 `alias_roots` 归一化、worktree `document_readbacks` 重绑定、输入限定型英文只读豁免、`write_binary_file`（Base64 校验/覆写/回滚/SHA-256 回执）、二进制 `confirm_task_source` 解锁、macOS Seatbelt `sysctl-read`/`DEVELOPER_DIR`/`GIT_CONFIG_NOSYSTEM`/只读 `HUMAN_AGENT_SANDBOX_PYTHON`、`strip_env_prefix` 测试命令识别、以及 HCME v2 FTS5 英文停用词过滤与聚焦摘录回退（全量单测 **`1072 / 1072 OK, skipped=13`**，含 [`tests/test_agent_benchmark_fixes.py`](../../tests/test_agent_benchmark_fixes.py) 13 条回归与 `test_architecture_guardrails` `5/5 OK`）：
+
+- **BFCL v4 Memory（`customer` 30 题）**：`5/30` (`16.7%`) → `22/30` (`73.3%`) → **`24/30` (`80.0%` 严格 / `26/30 = 86.7%` 语义，中位 `17.38s → 7.14s`)**；零误派、零澄清、零误触发审批、全英文回复。
+- **Terminal-Bench 2（6 题官方测试）**：`1/6` (`16.7%`) → `2/6` (`33.3%`) → **`3/6` (`50.0%`)**（`log-summary-date-ranges` `2/2`、`regex-log` `1/1`、`constraints-scheduling` `3/3` 全部 **`status=completed`** 通过）。
+- **SWE-bench Verified（4 题 Oracle 校验）**：端到端 `0/4`（v3 已在 Seatbelt 内跑通真实 Python 3.11 `pytest`；待优化 `_discover_test_command` 优先 `pytest` 而非 `unittest`）；v2 未合并补丁 `pytest-dev__pytest-10081` 经独立 Python 3.11 验证达 **`F2P 1/1` + 归一化 `P2P 63/63`**。
+- **验证命令**：
+  - `cd web && npm run typecheck && npm run build`
+  - `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`
+
+## 2026-12-24 失败命令诊断保留与沙箱断网早停提示
+
+- **入口与责任边界**：
+  - `adapters/subagent_runtime/langgraph_runner/runner.py` 在 `expected_result in {"command", "tests"}` 且退出码非 0 时仍回传 `structured_findings` 与 `deliverable_text`（保留 `success=False` 与事实性 `command_summary`）。
+  - `core/supervisor/dispatch_coordinator.py` 与 `review_coordinator.py` 在非审批拒绝、非安全拦截、非合并失败的情况下，将事实失败头（如「任务未完成。命令退出码 1。」）与专员诊断正文一并呈现（同时拦截含内部协作路径的正文）。
+  - `adapters/subagent_runtime/command_sandbox/native_os.py` 识别 DNS / `curl` 退出码 6 断网失败后追加可操作的离线/临时 `HOME` 提示；`organs/code_hands/SKILL.md` 同步补充早停指引，避免在断网沙箱内反复重试。
+- **验证命令**：
+  - `env -u OPENAI_API_KEY .venv/bin/python -m unittest tests.test_organ_review tests.test_native_sandbox tests.test_specialist_runtime_stream tests.test_architecture_guardrails tests.test_cow_snapshot_and_rollback -v`
+  - `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`

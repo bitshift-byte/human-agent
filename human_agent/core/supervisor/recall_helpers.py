@@ -196,6 +196,8 @@ async def recall_workspace(
     limit: int,
     *,
     allow_recent_hint: bool = False,
+    memory_engine: HippocampalMemoryEngine | None = None,
+    project_key: str | None = None,
     log: logging.Logger | None = None,
 ) -> tuple[DesktopSnapshot, str, str]:
     active_logger = log or _BRAIN_LOGGER
@@ -207,6 +209,23 @@ async def recall_workspace(
             conversations.search_workspace_turns, exclude_session_id=session_id,
             target_session_id=request.session_id, query=query or None, limit=limit,
         )
+        if not turns and memory_engine is not None and query.strip():
+            # Fall back to HCME v2 episodes (memory.db) when workspace_turns is empty or misses.
+            mem_eps = await asyncio.to_thread(
+                memory_engine.search_episodes, query, project_key=project_key, limit=min(limit, 4),
+            )
+            if mem_eps:
+                for ep in reversed(mem_eps):
+                    excerpt = memory_engine.query_focused_excerpt(ep, query, max_chars=560)
+                    label = f"记忆[{ep.episode_id[:12]}]"
+                    builder.pin_recalled_note(RecalledContextItem(
+                        None,
+                        label,
+                        f"记录时间 {ep.created_at}\n{excerpt}\n指针：mem://ep/{ep.episode_id}",
+                        source_session_id=ep.session_id,
+                        artifact_paths=list(ep.artifact_paths),
+                    ))
+                return builder.refresh_topic(desktop), "pin_note", "已从跨会话记忆中检索到相关记录，摘录和指针已挂载。"
         if not turns and allow_recent_hint and not await asyncio.to_thread(
             conversations.search_session_turns, session_id, limit=1,
         ):
@@ -252,6 +271,8 @@ async def recall_context(
     request: RecallRequest,
     session_id: str | None,
     *,
+    memory_engine: HippocampalMemoryEngine | None = None,
+    project_key: str | None = None,
     log: logging.Logger | None = None,
 ) -> tuple[DesktopSnapshot, str, str]:
     active_logger = log or _BRAIN_LOGGER
@@ -266,7 +287,10 @@ async def recall_context(
     if request.scope == "session" and other_session:
         return desktop, "miss", "本会话回查范围和指定的来源会话不一致。"
     if request.scope == "workspace" or other_session:
-        return await recall_workspace(conversations, builder, desktop, session_id, request, query, limit, log=active_logger)
+        return await recall_workspace(
+            conversations, builder, desktop, session_id, request, query, limit,
+            memory_engine=memory_engine, project_key=project_key, log=active_logger,
+        )
 
     should_switch = request.mode == "switch_topic" or (request.mode == "auto" and not desktop.recent_turns)
     source, turns, label = builder.recall_local(request)
@@ -314,7 +338,7 @@ async def recall_context(
         )
         return await recall_workspace(
             conversations, builder, desktop, session_id, request, query, limit,
-            allow_recent_hint=allow_recent_hint, log=active_logger,
+            allow_recent_hint=allow_recent_hint, memory_engine=memory_engine, project_key=project_key, log=active_logger,
         )
     if not turns:
         location = "本会话的话题和持久化历史" if searched_store else "当前可查的话题"
