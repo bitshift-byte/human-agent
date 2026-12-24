@@ -721,13 +721,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         set((state) => {
           const task = state.tasksById[payload.task_id];
           if (!task || (task.status !== "running" && task.status !== "held")) return state;
-          if (payload.kind === "tool_start" || payload.kind === "tool_end") {
+          if (payload.kind === "tool_start" || payload.kind === "tool_end" || payload.kind === "note") {
             const entry = payload.feed_item;
             const feed = [...(task.feed ?? [])];
             const index = feed.findIndex((item) => item.id === entry.id);
             if (index < 0) feed.push(entry);
             else feed[index] = entry;
-            const updated = { ...task, feed: feed.slice(-40) };
+            const updated = { ...task, feed: feed.slice(-60) };
             return {
               tasksById: { ...state.tasksById, [task.task_id]: updated },
               turns: state.turns.map((turn) => turn.requestId === payload.request_id ? {

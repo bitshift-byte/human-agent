@@ -136,12 +136,12 @@ export function tokenizeCode(code: string, lang: string): CodeToken[] {
 
 export const TOKEN_CLASSES: Record<TokenKind, string> = {
   plain: "",
-  keyword: "text-violet-600 dark:text-violet-400 font-medium",
-  string: "text-emerald-700 dark:text-emerald-400",
-  comment: "text-[var(--fg-muted)] italic",
-  number: "text-amber-600 dark:text-amber-400",
-  type: "text-sky-600 dark:text-sky-400",
-  decorator: "text-pink-600 dark:text-pink-400",
-  variable: "text-cyan-700 dark:text-cyan-400",
-  key: "text-indigo-600 dark:text-indigo-300 font-medium",
+  keyword: "text-[var(--syntax-keyword)] font-medium",
+  string: "text-[var(--syntax-string)]",
+  comment: "text-[var(--syntax-comment)] italic",
+  number: "text-[var(--syntax-number)]",
+  type: "text-[var(--syntax-type)]",
+  decorator: "text-[var(--syntax-decorator)]",
+  variable: "text-[var(--syntax-variable)]",
+  key: "text-[var(--syntax-key)] font-medium",
 };

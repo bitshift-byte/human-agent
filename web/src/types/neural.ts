@@ -82,10 +82,11 @@ export interface TaskStep {
 
 export interface TaskFeedItem {
   id: string;
-  kind: "tool";
+  kind: "tool" | "note";
   tool: string;
   title: string;
   detail: string;
+  text?: string;
   status: "running" | "done" | "error";
   ts: string;
   input?: string;
@@ -101,7 +102,7 @@ export type OrganStreamPayload = {
   request_id: string;
   step_id?: string;
 } & (
-  | { kind: "tool_start" | "tool_end"; feed_item: TaskFeedItem }
+  | { kind: "tool_start" | "tool_end" | "note"; feed_item: TaskFeedItem }
   | { kind: "text_delta"; delta: string; reset?: boolean }
   | { kind: "thinking_delta"; delta: string; reset?: boolean }
   | { kind: "message"; text: string }

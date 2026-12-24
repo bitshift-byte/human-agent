@@ -190,19 +190,28 @@ def can_fast_deliver(ticket: OrganTicket, result: OrganResult, packet: OrganRepo
         or result.spinal_violation
         or approval_rejected(result)
         or result.verification_passed is False
-        or packet.deliverable_text
     ):
         return False
-    if ticket.expected_result in {"command", "tests"} and bool(result.command_summary):
+    if ticket.expected_result in {"command", "tests"} and bool(result.command_summary) and not packet.deliverable_text:
         return True
-    if packet.merge_completed and result.verification_passed is True:
+    if packet.merge_completed and result.verification_passed is True and (
+        ticket.expected_result == "code_change" or not packet.deliverable_text
+    ):
+        return True
+    if (
+        ticket.expected_result == "file"
+        and not ticket.limb_plan
+        and bool(packet.artifact_paths)
+        and result.exit_code == 0
+    ):
         return True
     return False
 
 
 def fast_delivery_decision(packet: OrganReportPacket) -> BrainReviewDecision:
-    reply = (packet.structured_findings or packet.one_line_summary).strip()
-    return BrainReviewDecision(BrainReviewAction.DELIVER, user_reply=reply, review_tokens=0)
+    parts = [part.strip() for part in (packet.structured_findings, packet.deliverable_text) if part and part.strip()]
+    reply = "\n\n".join(parts) if parts else packet.one_line_summary.strip()
+    return BrainReviewDecision(BrainReviewAction.DELIVER, user_reply=reply[:4000], review_tokens=0)
 
 
 def continuation_ticket(

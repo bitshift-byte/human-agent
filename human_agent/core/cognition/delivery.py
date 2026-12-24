@@ -23,6 +23,9 @@ from .global_growth import guidance, reconcile_global
 
 logger = logging.getLogger(__name__)
 DOCUMENT = re.compile(
+    r"(?<![\w./-])data/artifacts/[\w.\u4e00-\u9fff/-]+\.(?:md|csv|txt|tsv|json|html?|svg|py|ya?ml)(?![\w./-])", re.I
+)
+PLAIN_DOCUMENT = re.compile(
     r"(?<![\w./-])data/artifacts/[\w./-]+\.(?:md|csv|txt|tsv|json)(?![\w./-])", re.I
 )
 DOCUMENT_DIR = re.compile(
@@ -122,7 +125,7 @@ def as_document(ticket):
         or ticket.require_isolated_write
     ):
         return ticket
-    outputs = list(dict.fromkeys(DOCUMENT.findall(ticket.user_request)))
+    outputs = list(dict.fromkeys(PLAIN_DOCUMENT.findall(ticket.user_request)))
     if len(outputs) != 1 or (ticket.scope_paths and ticket.scope_paths != outputs):
         return ticket
     writer = LimbStepSpec(
@@ -430,7 +433,7 @@ class GlobalDelivery:
             ):
                 allowed_dirs = [
                     d.lstrip("/").rstrip("/") + "/"
-                    for d in (contract.get("target_dirs") or ["data/artifacts/"])
+                    for d in (contract.get("target_dirs") or ["data/artifacts/", "data/logs/"])
                     if d and d.strip("/")
                 ]
                 same = bool(allowed_dirs) and all(

@@ -95,7 +95,15 @@ def apply_text_patch(
                 new = new.replace("\r\n", "\n").replace("\n", "\r\n")
             position = updated.find(old) if old else -1
             if position < cursor or updated.find(old, position + 1) >= 0:
-                raise ToolException("补丁块缺失、顺序不一致或匹配多处。请读取文件并补充唯一的原文上下文。")
+                line_count = len(updated.splitlines())
+                match_count = updated.count(old) if old else 0
+                if match_count == 0:
+                    detail = f"未找到匹配的 old_block（当前文件共 {line_count} 行）。"
+                elif match_count > 1:
+                    detail = f"old_block 在文件中匹配了 {match_count} 处（当前文件共 {line_count} 行）。"
+                else:
+                    detail = f"补丁块顺序与文件不一致（当前文件共 {line_count} 行）。"
+                raise ToolException(f"{detail}请读取文件并补充唯一的原文上下文。")
             updated = updated[:position] + new + updated[position + len(old):]
             cursor = position + len(new)
         if updated == original:

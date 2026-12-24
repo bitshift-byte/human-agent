@@ -256,3 +256,22 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
             text_out = "".join(e["delta"] for e in stream if e["kind"] == "text_delta")
             self.assertEqual(thinking_out, "先确认目标。检查路径")
             self.assertEqual(text_out, "已开始处理")
+
+    async def test_intermediate_specialist_prose_is_flushed_as_note_before_tool_calls(self):
+        with tempfile.TemporaryDirectory() as directory:
+            workspace = Path(directory).resolve()
+            stream = []
+            progress = _TaskProgress(workspace, lambda _text: None, None, "", stream.append)
+            await progress.on_chat_model_start({}, [])
+            chunk = ChatGenerationChunk(message=AIMessageChunk("<think>hidden</think>我先查看工作区结构。"))
+            await progress.on_llm_new_token("", chunk=chunk)
+            await progress.on_tool_start({"name": "list_workspace_dir"}, "", run_id=uuid4(), inputs={"rel_path": "."})
+            await progress.on_tool_start({"name": "rg_search"}, "", run_id=uuid4(), inputs={"pattern": "abc", "rel_path": "."})
+
+            notes = [e for e in stream if e["kind"] == "note"]
+            self.assertEqual(len(notes), 1)
+            self.assertEqual(notes[0]["text"], "我先查看工作区结构。")
+            note_idx = stream.index(notes[0])
+            first_tool_idx = next(i for i, e in enumerate(stream) if e["kind"] == "tool_start")
+            self.assertLess(note_idx, first_tool_idx)
+            self.assertEqual(stream[note_idx + 1], {"kind": "text_delta", "delta": "", "reset": True})

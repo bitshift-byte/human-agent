@@ -23,9 +23,11 @@ export const TIMELINE_STATUS = {
 
 export type TimelineEntry = {
   id: string;
+  kind?: "tool" | "note";
   status: keyof typeof TIMELINE_STATUS;
   title: string;
   detail?: string;
+  text?: string;
   input?: string;
   output?: string;
   duration_ms?: number;

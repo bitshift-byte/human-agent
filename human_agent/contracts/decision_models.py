@@ -80,17 +80,20 @@ class ActiveTaskItem:
                 }
                 kept_input = entry.get("input") or previous.get("input")
                 kept_output = entry.get("output") or previous.get("output")
+                kept_text = entry.get("text") or previous.get("text")
                 kept_duration = entry.get("duration_ms") if "duration_ms" in entry else previous.get("duration_ms")
                 if kept_input:
                     merged["input"] = kept_input
                 if kept_output:
                     merged["output"] = kept_output
+                if kept_text:
+                    merged["text"] = kept_text
                 if isinstance(kept_duration, int) and not isinstance(kept_duration, bool) and kept_duration >= 0:
                     merged["duration_ms"] = kept_duration
                 self.feed[index] = merged
                 return merged
         self.feed.append(entry)
-        del self.feed[:-40]
+        del self.feed[:-60]
         return entry
 
 
@@ -555,6 +558,7 @@ class SubAgentRunOutput:
     document_review: DocumentReview | None = None
     document_readbacks: tuple[Callable[[], VerifiedFile | None], ...] = field(default=(), repr=False, compare=False)
     command_digest: str = ""
+    verified_command: str = ""
 
 
 @dataclass(slots=True)

@@ -100,7 +100,7 @@ function SupervisorThinkingBlock({
           >
             <div
               ref={scrollRef}
-              className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-2.5 leading-relaxed text-[var(--fg-secondary)] [overflow-wrap:anywhere]"
+              className="thinking-prose mt-1.5 max-h-52 overflow-y-auto whitespace-pre-wrap rounded-r-xl border-l-2 border-[var(--border-strong)]/80 bg-[var(--bg-recessed)]/70 px-3.5 py-2.5 text-[13px] leading-[1.72] text-[var(--fg-secondary)] [overflow-wrap:anywhere]"
             >
               {text}
             </div>
@@ -794,7 +794,7 @@ function UserMessageBubble({
         </button>
       </div>
       <div
-        className="bubble bubble-user max-w-[78%] whitespace-pre-wrap text-[15px] leading-[22px]"
+        className="bubble bubble-user thinking-prose max-w-[78%] whitespace-pre-wrap text-[15px] leading-[1.62]"
         title={createdAt ? formatShortTime(createdAt) : undefined}
       >
         {text}

@@ -191,6 +191,25 @@ class DispatchCoordinator:
                 **({"step_id": step_id, "organ_name": organ_name} if step_id else {}),
             }
             payload["feed_item"] = item.upsert_tool_step(feed_item)
+        elif kind == "note":
+            text = str(entry.get("text", "")).strip()[:1200]
+            if not text:
+                return
+            entry_id = entry.get("id")
+            if not isinstance(entry_id, str) or not entry_id:
+                entry_id = f"note_{uuid.uuid4().hex[:12]}"
+            feed_item = {
+                "id": entry_id,
+                "kind": "note",
+                "tool": "note",
+                "title": " ".join(text.split())[:120],
+                "detail": "",
+                "text": text,
+                "status": "done",
+                "ts": utc_now_iso(),
+                **({"step_id": step_id, "organ_name": organ_name} if step_id else {}),
+            }
+            payload["feed_item"] = item.upsert_tool_step(feed_item)
         elif kind == "message":
             text = str(entry.get("text", "")).strip()
             if not text:

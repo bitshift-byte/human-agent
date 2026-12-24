@@ -72,7 +72,8 @@ function RunningTaskPill({ task }: { task: ActiveTaskItem }) {
   const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
   const cancelTask = useNeuralStore((s) => s.cancelTask);
   const cardInView = useInView(`[data-specialist-task-id="${CSS.escape(task.task_id)}"]`);
-  const latestStep = task.feed?.at(-1)?.title || task.one_line_status;
+  const latest = task.feed?.at(-1);
+  const latestStep = (latest?.kind === "note" ? (latest.text || latest.title) : latest?.title) || task.one_line_status;
   return (
     <AnimatePresence initial={false}>
       {!cardInView && (

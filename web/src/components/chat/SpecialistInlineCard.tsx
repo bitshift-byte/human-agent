@@ -134,7 +134,7 @@ function SpecialistThinkingBlock({
           >
             <div
               ref={scrollRef}
-              className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words px-3.5 py-2.5 text-xs leading-relaxed text-[var(--fg-secondary)]"
+              className="thinking-prose my-2.5 ml-3.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words border-l-2 border-[var(--border-subtle)] pl-3 pr-3.5 text-[12.5px] leading-[1.72] text-[var(--fg-secondary)]"
             >
               {text}
             </div>
@@ -170,7 +170,19 @@ export function SpecialistInlineCard({
   const userToggledRef = useRef(false);
   const autoCloseTimerRef = useRef<number | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
+  const answerScrollRef = useRef<HTMLDivElement | null>(null);
   const [answerOpenOverride, setAnswerOpenOverride] = useState<boolean | null>(null);
+
+  const hasSeparateBelowReply = Boolean(
+    turn.extraReplies?.some(
+      (reply) =>
+        reply.task_id === task.task_id &&
+        !reply.approval_id &&
+        Boolean((reply.preview_text ?? reply.text).trim())
+    )
+  );
+  const hasSeparateBelowReplyRef = useRef(hasSeparateBelowReply);
+  hasSeparateBelowReplyRef.current = hasSeparateBelowReply;
 
   useEffect(() => {
     const prev = prevStatusRef.current;
@@ -189,13 +201,16 @@ export function SpecialistInlineCard({
       userToggledRef.current = false;
       setExpanded(true);
     } else if (wasActive && AUTO_CLOSE_STATUSES.has(task.status)) {
+      if (task.status === "completed" && !hasSeparateBelowReplyRef.current) {
+        return;
+      }
       userToggledRef.current = false;
       autoCloseTimerRef.current = window.setTimeout(() => {
         autoCloseTimerRef.current = null;
-        if (!userToggledRef.current) {
+        if (!userToggledRef.current && (task.status !== "completed" || hasSeparateBelowReplyRef.current)) {
           setExpanded(false);
         }
-      }, 850);
+      }, 1200);
     }
   }, [task.status]);
 
@@ -237,6 +252,11 @@ export function SpecialistInlineCard({
   const draftText = resultText ? "" : drafts?.[currentStep?.step_id ?? ""] ?? "";
   const displayedAnswer = resultText || draftText;
   const isAnswerStreaming = Boolean(!resultText && draftText && running);
+  const toolStepCount = useMemo(
+    () => entries.filter((entry) => entry.kind !== "note").length,
+    [entries]
+  );
+  const displayedStepCount = toolStepCount > 0 ? toolStepCount : entries.length;
   const isIdenticalToBelowReply = Boolean(
     !running &&
       !currentStep &&
@@ -249,7 +269,7 @@ export function SpecialistInlineCard({
           (reply.preview_text ?? reply.text).trim() === displayedAnswer.trim()
       )
   );
-  const answerOpen = answerOpenOverride ?? !isIdenticalToBelowReply;
+  const answerOpen = answerOpenOverride ?? true;
 
   const thinkingText = currentStep
     ? liveThinking?.[currentStep.step_id] || task.step_thinking?.[currentStep.step_id] || ""
@@ -273,9 +293,18 @@ export function SpecialistInlineCard({
     }
   }, [expanded, running, entries.length, entries.at(-1)?.status]);
 
-  const latestTool = running ? feed.at(-1) : undefined;
-  const headerSummary = latestTool
-    ? [latestTool.title, latestTool.detail].filter(Boolean).join(" · ")
+  useEffect(() => {
+    if (!expanded || !answerOpen || !isAnswerStreaming) return;
+    if (answerScrollRef.current) {
+      answerScrollRef.current.scrollTop = answerScrollRef.current.scrollHeight;
+    }
+  }, [expanded, answerOpen, isAnswerStreaming, displayedAnswer]);
+
+  const latestEntry = running ? feed.at(-1) : undefined;
+  const headerSummary = latestEntry
+    ? latestEntry.kind === "note"
+      ? summarizeLine(latestEntry.text || "") || "正在说明"
+      : [latestEntry.title, latestEntry.detail].filter(Boolean).join(" · ")
     : task.status === "completed"
     ? summarizeLine(task.one_line_status || taskResult) || "已完成"
     : summarizeLine(task.one_line_status) || statusMeta.label;
@@ -360,7 +389,7 @@ export function SpecialistInlineCard({
             <span className="flex min-w-0 items-center gap-2 text-[13px] leading-[18px] text-[var(--fg-secondary)]">
               <span className="min-w-0 truncate">{headerSummary}</span>
               {!expanded && entries.length > 0 && (
-                <span className="shrink-0 tabular-nums text-[var(--fg-muted)]">{entries.length} 步</span>
+                <span className="shrink-0 tabular-nums text-[var(--fg-muted)]">{displayedStepCount} 步</span>
               )}
               {!expanded && displayedPaths.length > 0 && (
                 <span className="shrink-0 tabular-nums text-[var(--status-ok-ink)]">{displayedPaths.length} 份产物</span>
@@ -522,7 +551,7 @@ export function SpecialistInlineCard({
                 >
                   <div
                     ref={timelineScrollRef}
-                    className="max-h-96 overflow-y-auto pr-1"
+                    className="max-h-64 overflow-y-auto pr-1"
                   >
                     <StepTimeline
                       entries={entries}
@@ -554,7 +583,7 @@ export function SpecialistInlineCard({
                           : currentStep
                           ? "步骤输出"
                           : isIdenticalToBelowReply
-                          ? "专员回答（同下方回复）"
+                          ? "专员回答（已同步至下方回复）"
                           : "专员回答"}
                       </span>
                       {isAnswerStreaming && (
@@ -589,7 +618,7 @@ export function SpecialistInlineCard({
                         transition={{ duration: 0.16, ease: "easeOut" }}
                         className="overflow-hidden border-t border-[var(--border-subtle)]"
                       >
-                        <div className="max-h-96 overflow-y-auto px-3.5 py-2.5">
+                        <div ref={answerScrollRef} className="max-h-96 overflow-y-auto px-3.5 py-2.5">
                           <MarkdownView
                             text={displayedAnswer}
                             variant="compact"

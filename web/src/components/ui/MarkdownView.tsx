@@ -167,14 +167,14 @@ function CodeBlock({
   };
 
   return (
-    <div className="not-prose my-3 overflow-hidden rounded-xl bg-[var(--bg-sidebar)] font-sans">
-      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/65 px-3 py-1.5 text-[11px] text-[var(--fg-muted)]">
+    <div className="not-prose my-3.5 overflow-hidden rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] font-sans">
+      <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] bg-[var(--bg-elevated)]/45 px-3.5 py-2 text-[11px] text-[var(--fg-muted)]">
         <div className="flex min-w-0 items-center gap-2">
-          <span className="truncate font-mono font-medium text-[var(--fg-secondary)]">
+          <span className="truncate font-mono font-medium tracking-[0.02em] text-[var(--fg-secondary)]">
             {displayLang}
           </span>
           {lineCount > 1 && (
-            <span className="shrink-0 font-mono text-[10px] text-[var(--fg-muted)]">
+            <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--fg-muted)]/85">
               {lineCount} 行
             </span>
           )}
@@ -218,7 +218,7 @@ function CodeBlock({
       <div className="relative">
         <div
           className={cn(
-            "overflow-x-auto py-2.5 font-mono text-[12.5px] leading-[1.65] text-[var(--fg-primary)]",
+            "overflow-x-auto py-3 font-mono text-[12.5px] leading-[1.7] text-[var(--fg-primary)]",
             isCollapsed ? "max-h-[400px] overflow-y-hidden" : ""
           )}
         >
@@ -227,14 +227,14 @@ function CodeBlock({
               <div
                 key={lineIdx}
                 className={cn(
-                  "flex px-3 hover:bg-[var(--bg-hover)]/45",
+                  "flex px-3.5 hover:bg-[var(--bg-hover)]/45",
                   wrapped ? "items-start" : ""
                 )}
               >
                 {showLineNumbers && (
                   <span
                     aria-hidden="true"
-                    className="mr-3.5 w-7 shrink-0 select-none text-right text-[11px] leading-[1.6] text-[var(--fg-muted)]/60"
+                    className="mr-4 w-7 shrink-0 select-none text-right text-[11px] leading-[1.7] text-[var(--fg-muted)]/50"
                   >
                     {lineIdx + 1}
                   </span>
@@ -322,10 +322,10 @@ export function MarkdownView({
           className={cn(
             "scroll-mt-6 border-b border-[var(--border-subtle)] text-[var(--fg-primary)] first:mt-0",
             isCompact
-              ? "mt-3.5 mb-2 pb-1 text-[15.5px] font-semibold tracking-tight leading-snug"
+              ? "mt-4 mb-2 pb-1 text-[15.5px] font-semibold tracking-[-0.015em] leading-[1.35]"
               : isDocument
-              ? "font-serif mt-7 mb-3.5 pb-2 text-[26px] font-medium tracking-[-0.015em] leading-tight"
-              : "mt-4 mb-2 border-b-0 text-[19px] font-semibold tracking-[-0.015em] leading-snug"
+              ? "font-serif mt-8 mb-4 pb-2 text-[26px] font-medium tracking-[-0.02em] leading-[1.28]"
+              : "mt-5 mb-2.5 border-b-0 text-[18.5px] font-semibold tracking-[-0.02em] leading-[1.35]"
           )}
         >
           {children}
@@ -337,10 +337,10 @@ export function MarkdownView({
           className={cn(
             "scroll-mt-6 border-b border-[var(--border-subtle)]/70 text-[var(--fg-primary)] first:mt-0",
             isCompact
-              ? "mt-3 mb-1.5 pb-1 text-[14px] font-semibold tracking-tight leading-snug"
+              ? "mt-3.5 mb-1.5 pb-1 text-[14.5px] font-semibold tracking-[-0.012em] leading-[1.38]"
               : isDocument
-              ? "font-serif mt-6 mb-3 pb-1.5 text-[21px] font-medium tracking-[-0.015em] leading-snug"
-              : "mt-3.5 mb-1.5 border-b-0 text-[17px] font-semibold tracking-[-0.01em] leading-snug"
+              ? "font-serif mt-7 mb-3 pb-1.5 text-[21.5px] font-medium tracking-[-0.016em] leading-[1.32]"
+              : "mt-4.5 mb-2 border-b-0 text-[16.5px] font-semibold tracking-[-0.015em] leading-[1.38]"
           )}
         >
           {children}
@@ -352,10 +352,10 @@ export function MarkdownView({
           className={cn(
             "scroll-mt-6 text-[var(--fg-primary)] first:mt-0",
             isCompact
-              ? "mt-2.5 mb-1 text-[13px] font-semibold leading-snug"
+              ? "mt-3 mb-1.5 text-[13.5px] font-semibold tracking-[-0.01em] leading-[1.4]"
               : isDocument
-              ? "font-serif mt-5 mb-2 text-[17.5px] font-medium tracking-[-0.01em] leading-snug"
-              : "mt-3 mb-1 text-[15.5px] font-semibold leading-snug"
+              ? "font-serif mt-6 mb-2.5 text-[18px] font-medium tracking-[-0.012em] leading-[1.36]"
+              : "mt-3.5 mb-1.5 text-[15px] font-semibold tracking-[-0.01em] leading-[1.42]"
           )}
         >
           {children}
@@ -386,10 +386,10 @@ export function MarkdownView({
           className={cn(
             "[overflow-wrap:anywhere] last:mb-0",
             isCompact
-              ? "mb-2 leading-[1.68]"
+              ? "mb-2.5 leading-[1.7]"
               : isDocument
-              ? "mb-3.5 leading-[1.82]"
-              : "mb-2 leading-[1.6]"
+              ? "mb-4 leading-[1.85]"
+              : "mb-3 leading-[1.72]"
           )}
         >
           {children}
@@ -406,8 +406,8 @@ export function MarkdownView({
             className={cn(
               isTaskList
                 ? "contains-task-list list-none pl-0.5 space-y-1.5"
-                : "list-disc pl-5 space-y-1",
-              isCompact ? "mb-2" : "mb-3",
+                : "list-disc pl-5.5 space-y-1.5",
+              isCompact ? "mb-2.5" : "mb-3.5",
               ulClass
             )}
           >
@@ -418,8 +418,8 @@ export function MarkdownView({
       ol: ({ children, className: olClass }) => (
         <ol
           className={cn(
-            "list-decimal pl-5 space-y-1",
-            isCompact ? "mb-2" : "mb-3",
+            "list-decimal pl-5.5 space-y-1.5",
+            isCompact ? "mb-2.5" : "mb-3.5",
             olClass
           )}
         >
@@ -431,9 +431,9 @@ export function MarkdownView({
         return (
           <li
             className={cn(
-              "[overflow-wrap:anywhere] marker:text-[var(--fg-muted)] [&>p]:mb-1 [&>p:last-child]:mb-0 [&>ul]:mt-1 [&>ul]:mb-0 [&>ol]:mt-1 [&>ol]:mb-0",
+              "[overflow-wrap:anywhere] marker:text-[var(--fg-muted)]/80 [&>p]:mb-1.5 [&>p:last-child]:mb-0 [&>ul]:mt-1.5 [&>ul]:mb-0 [&>ol]:mt-1.5 [&>ol]:mb-0",
               isTask ? "flex items-start gap-2 list-none" : "",
-              isCompact ? "leading-[1.68]" : isDocument ? "leading-[1.82]" : "leading-[1.6]",
+              isCompact ? "leading-[1.7]" : isDocument ? "leading-[1.85]" : "leading-[1.72]",
               liClass
             )}
           >
@@ -458,15 +458,15 @@ export function MarkdownView({
       blockquote: ({ children }) => (
         <blockquote
           className={cn(
-            "my-3 rounded-r-lg border-l-[3px] border-[var(--accent-neural)]/75 bg-[var(--bg-sidebar)]/80 px-3.5 py-2 text-[var(--fg-secondary)] [&>p]:mb-1.5 [&>p:last-child]:mb-0",
-            isCompact ? "my-2 py-1.5 text-xs" : ""
+            "my-3.5 rounded-r-xl border-l-2 border-[var(--border-strong)] bg-[var(--bg-sidebar)]/65 px-4 py-2.5 text-[0.95em] text-[var(--fg-secondary)] [&>p]:mb-1.5 [&>p:last-child]:mb-0",
+            isCompact ? "my-2.5 py-2 text-[12.5px]" : ""
           )}
         >
           {children}
         </blockquote>
       ),
       hr: () => (
-        <hr className="my-4 border-0 border-t border-[var(--border-subtle)]" />
+        <hr className="my-5 border-0 border-t border-[var(--border-subtle)]" />
       ),
       a: ({ href, children }) => {
         const isExternal = Boolean(href && /^https?:\/\//i.test(href));
@@ -475,7 +475,7 @@ export function MarkdownView({
             href={href}
             target={isExternal ? "_blank" : undefined}
             rel={isExternal ? "noopener noreferrer" : undefined}
-            className="inline-flex items-baseline gap-0.5 font-medium text-[var(--accent-neural)] underline decoration-[var(--accent-neural)]/40 underline-offset-2 transition-colors hover:decoration-[var(--accent-neural)] [overflow-wrap:anywhere]"
+            className="inline-flex items-baseline gap-0.5 font-medium text-[var(--accent-neural)] underline decoration-[var(--accent-neural)]/35 decoration-[1px] underline-offset-[3px] transition-colors hover:decoration-[var(--accent-neural)] [overflow-wrap:anywhere]"
           >
             <span>{children}</span>
             {isExternal && (
@@ -500,14 +500,14 @@ export function MarkdownView({
           );
         }
         return (
-          <code className="rounded-[5px] bg-[var(--bg-elevated)] px-1 py-px font-mono text-[0.88em] text-[var(--fg-primary)] break-words">
+          <code className="rounded-[6px] border border-[var(--code-inline-border)] bg-[var(--code-inline-bg)] px-[0.38em] py-[0.1em] font-mono text-[0.86em] font-[450] text-[var(--fg-primary)] break-words">
             {children}
           </code>
         );
       },
       table: ({ children }) => (
-        <div className="my-3 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-          <table className="w-full border-collapse text-left text-xs">
+        <div className="my-3.5 overflow-x-auto rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
+          <table className="w-full border-collapse text-left text-[13px] leading-[1.55] tabular-nums">
             {children}
           </table>
         </div>
@@ -528,12 +528,12 @@ export function MarkdownView({
         </tr>
       ),
       th: ({ children }) => (
-        <th className="border-b border-[var(--border-subtle)] px-3 py-2 font-semibold whitespace-nowrap text-[var(--fg-secondary)]">
+        <th className="border-b border-[var(--border-subtle)] px-3.5 py-2.5 text-[12px] font-semibold tracking-[0.01em] whitespace-nowrap text-[var(--fg-secondary)]">
           {children}
         </th>
       ),
       td: ({ children }) => (
-        <td className="px-3 py-2 align-top text-[var(--fg-primary)] [overflow-wrap:anywhere]">
+        <td className="px-3.5 py-2.5 align-top text-[var(--fg-primary)] [overflow-wrap:anywhere]">
           {children}
         </td>
       ),
@@ -563,10 +563,10 @@ export function MarkdownView({
         "md-prose min-w-0 text-[var(--fg-primary)] [overflow-wrap:anywhere] motion-reduce:[&_*]:animate-none",
         resolvedFontStyle === "serif" && "md-prose-serif",
         isCompact
-          ? "text-[13px] leading-[1.68]"
+          ? "text-[13.5px] leading-[1.7]"
           : isDocument
-          ? "text-[15.5px] leading-[1.82]"
-          : "text-[15px] leading-[1.6]",
+          ? "text-[15.5px] leading-[1.85]"
+          : "text-[15px] leading-[1.72]",
         className
       )}
       mode={streaming ? "streaming" : "static"}
@@ -574,14 +574,15 @@ export function MarkdownView({
       animated={
         streaming
           ? {
-              animation: "fadeIn",
-              duration: 160,
-              stagger: 22,
-              sep: "char",
+              animation: "museReveal",
+              duration: 240,
+              easing: "cubic-bezier(0.22, 1, 0.36, 1)",
+              stagger: 16,
+              sep: "word",
             }
           : false
       }
-      caret={streaming ? "block" : undefined}
+      caret={streaming ? "circle" : undefined}
       plugins={PLUGINS}
       controls={CONTROLS}
       components={components}

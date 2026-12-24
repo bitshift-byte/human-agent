@@ -17,6 +17,7 @@ from dataclasses import asdict, dataclass, replace
 from hashlib import sha256
 from pathlib import Path
 from typing import TextIO
+from uuid import uuid4
 
 from human_agent.core.acceptance import empty_test_run, test_evidence
 from human_agent.adapters.memory_markdown import SpecialistMemory, fit_memory_context, render_ticket_context
@@ -572,6 +573,8 @@ class CliSubAgentRuntime:
         text_filter = TaskTextFilter()
         draft_length = 0
         completed_text = ""
+        narration_parts: list[str] = []
+        last_noted_text = ""
         note_paths = (str(notes), os.path.relpath(notes, cwd)) if notes else ()
         note_tools: dict[tuple[bool, str], str] = {}
         before_handoff = ""
@@ -641,17 +644,19 @@ class CliSubAgentRuntime:
                 raise ValueError("CLI 执行超过配置的步数上限，已终止。")
 
         def handle(event: StreamEvent) -> None:
-            nonlocal finished, failed, draft_length, completed_text
+            nonlocal finished, failed, draft_length, completed_text, last_noted_text
             check_budget(event)
             finished |= event.finished
             failed |= event.failed
             if event.session_id and SESSION_ID.fullmatch(event.session_id):
                 result.cli_session_id = event.session_id
             if event.text_reset:
+                narration_parts.clear()
                 reset_draft()
             if event.text_delta:
                 delta = text_filter.feed(event.text_delta)[:_MAX_DRAFT_CHARS - draft_length]
                 if delta:
+                    narration_parts.append(delta)
                     self._stream_entry(ticket, {"kind": "text_delta", "delta": delta})
                     draft_length += len(delta)
             if event.text and not event.failed and (visible := visible_task_text(event.text)):
@@ -662,6 +667,20 @@ class CliSubAgentRuntime:
                 completed_text = visible
                 text_filter.reset()
             if event.tool:
+                if not event.tool_done:
+                    candidate = "".join(narration_parts).strip() or (
+                        completed_text if completed_text and completed_text != last_noted_text else ""
+                    )
+                    narration_parts.clear()
+                    if candidate:
+                        clean = sanitize_deliverable_text(candidate, limit=1200)
+                        if clean and clean != last_noted_text:
+                            last_noted_text = clean
+                            self._stream_entry(ticket, {
+                                "kind": "note",
+                                "id": f"note_{uuid4().hex[:12]}",
+                                "text": clean,
+                            })
                 result.steps_taken += 1
                 emit_tool(event)
             elif event.progress:

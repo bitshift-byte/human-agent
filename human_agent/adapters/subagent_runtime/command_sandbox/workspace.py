@@ -18,6 +18,7 @@ _PRIVATE_NAMES = {
     ".git", ".env", ".envrc", ".venv", "venv", ".ssh", ".aws", ".docker", ".netrc", ".npmrc", ".pypirc",
     "keychains", "brain.db", "brain.db-wal", "brain.db-shm", "brain.db-journal",
     "memory.db", "memory.db-wal", "memory.db-shm", "memory.db-journal",
+    "shadow.db", "shadow.db-wal", "shadow.db-shm", "shadow.db-journal",
     "__pycache__", "node_modules", ".pytest_cache", ".mypy_cache", ".ruff_cache",
     ".tox", ".nox", ".eggs", ".hypothesis", ".cache", ".vite", ".turbo", ".parcel-cache",
     ".next", ".nuxt", ".svelte-kit", ".gradle", "htmlcov", "pods", "deriveddata",

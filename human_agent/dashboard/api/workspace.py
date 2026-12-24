@@ -37,6 +37,20 @@ def _display_path(value: str, workspace: Path | None) -> str:
 
 
 def display_tool_step(entry: dict[str, Any], workspace: Path | None) -> dict[str, Any]:
+    if entry.get("kind") == "note":
+        note_text = sanitize_tool_preview(str(entry.get("text") or ""), limit=1200)
+        note_title = " ".join(note_text.split())[:120]
+        return {
+            "id": entry["id"],
+            "kind": "note",
+            "ts": entry.get("ts", ""),
+            "tool": "note",
+            "title": note_title,
+            "detail": "",
+            "text": note_text,
+            "status": "done",
+            **{key: entry[key] for key in ("step_id", "organ_name") if key in entry},
+        }
     tool = entry.get("tool")
     tool = tool if isinstance(tool, str) and tool in _TOOL_TYPES else "action"
     title = str(entry.get("title", "")).partition(" · ")[0]

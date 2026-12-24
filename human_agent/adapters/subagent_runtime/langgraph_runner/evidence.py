@@ -10,7 +10,7 @@ from typing import NamedTuple
 from langchain_core.messages import BaseMessage, ToolMessage
 
 from human_agent.contracts import is_test_command
-from human_agent.core.acceptance import test_evidence
+from human_agent.core.acceptance import empty_test_run, test_evidence
 
 from .targets import matches_command
 
@@ -89,3 +89,44 @@ def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request
                 return verdict
     missing = "这次没有拿到可核对的测试结果。" if expected == "tests" else "这次没有拿到可核对的命令执行结果。"
     return CommandOutcome(None, refusal[:560] or missing, missing)
+
+
+def code_change_verification(messages: Sequence[BaseMessage]) -> tuple[str, CommandOutcome | None]:
+    """Extract the latest passing verified test command executed AFTER the last successful file write."""
+    last_write_idx = -1
+    for idx, message in enumerate(messages):
+        if (
+            isinstance(message, ToolMessage)
+            and message.name in {"apply_patch", "write_workspace_file"}
+            and message.status == "success"
+        ):
+            last_write_idx = idx
+    search_start = last_write_idx + 1 if last_write_idx >= 0 else 0
+    saw_failed_test = False
+    for message in reversed(messages[search_start:]):
+        if not isinstance(message, ToolMessage) or message.name != "run_workspace_command":
+            continue
+        artifact = message.artifact
+        if not isinstance(artifact, dict) or artifact.get("executed") is not True:
+            continue
+        command = artifact.get("command")
+        if not isinstance(command, str) or not command.strip() or not is_test_command(command):
+            continue
+        code = artifact.get("exit_code")
+        stdout = message.text.partition("\n")[2].strip()
+        if code != 0:
+            saw_failed_test = True
+            continue
+        if saw_failed_test:
+            # A later test failed after this earlier pass (or same pass); keep scanning won't help since we go newest->oldest.
+            return "", None
+        if empty_test_run(stdout) or not test_evidence(command, stdout):
+            continue
+        summary = f"已运行「{command}」，退出码 0。"
+        if stdout:
+            summary += f"\n\n{stdout[:560]}"
+        receipt = CommandOutcome(
+            True, summary, "测试退出码 0。", 0, hashlib.sha256(command.strip().encode()).hexdigest(), True,
+        )
+        return command.strip(), receipt
+    return "", None

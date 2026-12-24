@@ -23,7 +23,8 @@ export const PRESENCE_DOT: Record<PresenceTone, string> = {
 };
 
 export function describeRunningTask(task: ActiveTaskItem): string {
-  const tool = task.feed?.at(-1)?.title;
+  const latest = task.feed?.at(-1);
+  const tool = latest?.kind === "note" ? (latest.text || latest.title) : latest?.title;
   const step = getAutomaticStep(task.step_details ?? [], task.feed ?? []);
   const detail = tool || step?.detail || task.one_line_status;
   const actor = step?.organ_name || task.organ_name;

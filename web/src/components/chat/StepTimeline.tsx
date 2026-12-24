@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import { Check, ChevronDown, Copy } from "lucide-react";
 import { TIMELINE_STATUS, type TimelineEntry } from "@/components/chat/specialistHelpers";
+import { MarkdownView } from "@/components/ui/MarkdownView";
 import { cn, formatShortTime } from "@/lib/utils";
 
 const AUTO_COLLAPSE_DELAY_MS = 900;
@@ -174,7 +175,11 @@ export function StepTimeline({
     };
   }, []);
 
-  const expandableEntries = entries.filter((e) => Boolean(e.input || e.output || e.status === "running"));
+  const toolCount = entries.filter((e) => e.kind !== "note").length;
+  const displayedStepCount = toolCount > 0 ? toolCount : entries.length;
+  const expandableEntries = entries.filter(
+    (e) => e.kind !== "note" && Boolean(e.input || e.output || e.status === "running")
+  );
   const allExpanded =
     expandableEntries.length > 0 &&
     expandableEntries.every((e) => openMap[e.id] ?? e.status === "running");
@@ -214,7 +219,7 @@ export function StepTimeline({
         <div className="flex items-center justify-between gap-2 pb-0.5">
           <h4 className="text-xs font-medium text-[var(--fg-secondary)]">{headerTitle}</h4>
           <div className="flex items-center gap-2 text-xs text-[var(--fg-muted)]">
-            <span className="tabular-nums">{entries.length} 步</span>
+            <span className="tabular-nums">{displayedStepCount} 步</span>
             {showBulkToggle && expandableEntries.length >= 2 && (
               <>
                 <span className="h-3 w-px bg-[var(--border-subtle)]" aria-hidden="true" />
@@ -243,10 +248,33 @@ export function StepTimeline({
         )
       )}
       <ol className="space-y-0.5">
-        {entries.map(({ id, status, title, detail, input, output, duration_ms, ts }, index) => {
-          const { label, Icon, color } = TIMELINE_STATUS[status];
+        {entries.map((entry, index) => {
+          const { id, kind, status, title, detail, text, input, output, duration_ms, ts } = entry;
           const time = formatShortTime(ts);
           const showTime = Boolean(time) && time !== formatShortTime(entries[index - 1]?.ts);
+          const noteText = text || title;
+          if (kind === "note" && noteText) {
+            return (
+              <li key={id} className="my-1.5 min-w-0">
+                <div className="flex items-start gap-2 border-l-2 border-[var(--border-strong)]/60 py-1 pl-3">
+                  <div className="min-w-0 flex-1">
+                    <MarkdownView
+                      text={noteText}
+                      variant="compact"
+                      allowImages={false}
+                      className="text-[13px] leading-[1.68] text-[var(--fg-primary)]"
+                    />
+                  </div>
+                  {hasAnyTime && showTime && (
+                    <time dateTime={ts} className="mt-0.5 w-9 shrink-0 text-right text-[11px] tabular-nums text-[var(--fg-muted)]">
+                      {time}
+                    </time>
+                  )}
+                </div>
+              </li>
+            );
+          }
+          const { label, Icon, color } = TIMELINE_STATUS[status];
           const durationText = formatDuration(duration_ms);
           const extra = detail && detail !== title ? detail : "";
           const expandable = Boolean(input || output || status === "running");

@@ -277,7 +277,7 @@ class DashboardServer:
     def _project_task_stream(self, session_id: str, payload: dict[str, Any]) -> None:
         assert self._history is not None
         task_id = payload["task_id"]
-        if payload["kind"] in ("tool_start", "tool_end"):
+        if payload["kind"] in ("tool_start", "tool_end", "note"):
             turn = self._history.get_turn(session_id, payload["request_id"])
             if turn is not None:
                 task = next((item for item in turn.tasks if item.task_id == task_id), None)

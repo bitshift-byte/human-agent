@@ -11,7 +11,7 @@ import time
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
 from typing import Any, Literal
-from uuid import UUID
+from uuid import UUID, uuid4
 
 import httpx
 from langchain.agents import create_agent
@@ -19,10 +19,11 @@ from langchain.agents.middleware import ModelCallLimitMiddleware, wrap_model_cal
 from human_agent.core.goals import BudgetStop, metered, model_call
 from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededError
 from langchain_core.callbacks import AsyncCallbackHandler
-from langchain_core.messages import AIMessage, ToolMessage
+from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException, tool
 from langchain_openai import ChatOpenAI
 from langgraph.errors import GraphRecursionError
+from openai import APIConnectionError, APIError, InternalServerError, RateLimitError
 
 from human_agent.adapters.verified_delivery import active_draft
 from human_agent.adapters.mcp import build_mcp_tools, mcp_target_allowed, mcp_tool_is_read_only
@@ -39,7 +40,7 @@ from human_agent.core.dynamic_organs import effective_scope_paths
 
 from human_agent.ports import CommandSandboxPort, MCPRegistryPort, SkillRegistryPort
 
-from .evidence import command_outcome, resolve_expected_result
+from .evidence import code_change_verification, command_outcome, resolve_expected_result
 from .targets import (
     directory_references, has_source_identity, is_broad_source_scope, output_paths, path_is,
     requested_verbatim_command, required_sources, source_in_directories, source_matches, web_references,
@@ -66,6 +67,41 @@ def _is_bare_cd_command(command: str) -> bool:
 
 
 _REGULAR_MODEL_CALL_SECONDS = 180
+_TRANSIENT_MARKERS = ("unexpected eof", "connection lost", "server disconnected", "remote protocol", "502", "503", "504", "429", "overloaded")
+_WRAPUP_TOOLS = frozenset({
+    "write_workspace_file", "apply_patch", "run_workspace_command", "confirm_task_source",
+    "submit_document_review", "post_collab_note", "request_missing_input",
+})
+
+
+def _is_transient_llm_error(exc: BaseException) -> bool:
+    if isinstance(exc, (BudgetStop, asyncio.CancelledError, TimeoutError)):
+        return False
+    if isinstance(exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError,
+                        APIConnectionError, RateLimitError, InternalServerError)):
+        return True
+    if isinstance(exc, APIError):
+        status = getattr(exc, "status_code", None)
+        if status in {429, 500, 502, 503, 504}:
+            return True
+        text = str(exc).casefold()
+        return any(marker in text for marker in _TRANSIENT_MARKERS)
+    return False
+
+
+def _make_transient_retry(max_retries: int = 2):
+    @wrap_model_call
+    async def _retry_model_call(request, handler):
+        delays = (0.8, 2.0)
+        for attempt in range(max_retries + 1):
+            try:
+                return await handler(request)
+            except BaseException as exc:
+                if attempt >= max_retries or not _is_transient_llm_error(exc):
+                    raise
+                await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
+
+    return _retry_model_call
 
 
 def _make_model_call_timeout(timeout_s: float):
@@ -159,6 +195,7 @@ class _TaskProgress(AsyncCallbackHandler):
         emit_stream: Callable[[dict[str, Any]], None] | None = None,
         artifacts_dir: Path | None = None,
         peer_review: bool = False,
+        auto_confirm_exact: bool = False,
     ) -> None:
         self._workspace = workspace.resolve()
         self._artifacts_dir = artifacts_dir
@@ -173,11 +210,13 @@ class _TaskProgress(AsyncCallbackHandler):
         self._think = TaskTextFilter()
         self._saw_tool_chunk = False
         self._has_draft = False
+        self._draft_parts: list[str] = []
         self.artifact_paths: list[str] = []
         self._source_label = source_needed or ""
         self._required_sources = required_sources(self._source_label, user_request) if source_needed else set()
         self._explicit_user_sources = required_sources("", user_request) if source_needed else set()
         self._peer_review = peer_review
+        self._auto_confirm_exact = auto_confirm_exact
         self._source_dirs = directory_references(self._source_label) if source_needed else set()
         self._broad_source = bool(
             source_needed and not self._required_sources and is_broad_source_scope(self._source_label)
@@ -229,10 +268,22 @@ class _TaskProgress(AsyncCallbackHandler):
                 self._emit_stream({"kind": "thinking_delta", "delta": inline_thinking})
             if visible:
                 self._has_draft = True
+                self._draft_parts.append(visible)
                 self._emit_stream({"kind": "text_delta", "delta": visible})
+
+    def _flush_narration_note(self) -> None:
+        text = "".join(self._draft_parts).strip()
+        self._draft_parts.clear()
+        if not text or self._emit_stream is None:
+            return
+        clean = sanitize_deliverable_text(text, limit=1200)
+        if clean:
+            self._emit_stream({"kind": "note", "id": f"note_{uuid4().hex[:12]}", "text": clean})
+        self.reset_draft()
 
     def reset_draft(self) -> None:
         self._think.reset()
+        self._draft_parts.clear()
         if self._has_draft and self._emit_stream is not None:
             self._emit_stream({"kind": "text_delta", "delta": "", "reset": True})
         self._has_draft = False
@@ -246,6 +297,7 @@ class _TaskProgress(AsyncCallbackHandler):
         self, serialized: dict[str, Any] | None, input_str: str, *, run_id: UUID,
         inputs: dict[str, Any] | None = None, **kwargs: Any,
     ) -> None:
+        self._flush_narration_note()
         self._has_used_tools = True
         name = (serialized or {}).get("name", "")
         args = inputs if isinstance(inputs, dict) else {}
@@ -318,6 +370,16 @@ class _TaskProgress(AsyncCallbackHandler):
                 # File reads prefix each line and add a header that is not part of the source.
                 content = "\n".join(line.partition(": ")[2] for line in content.splitlines()[1:])
             self._read_excerpts.setdefault(source, []).append(content)
+            if (
+                is_file
+                and content.strip()
+                and self._auto_confirm_exact
+                and self._required_sources
+                and not self._peer_review
+            ):
+                matched = {target for target in self._required_sources if source_matches(source, target)}
+                if matched:
+                    self._confirmed_sources.update(matched)
         if path:
             relative = Path(path.lstrip("/"))
             target = self._workspace
@@ -503,7 +565,8 @@ class LangGraphSubAgentRuntime:
         source_request = "" if documents else user_request
         progress = _TaskProgress(workspace, emit, source_needed, source_request,
                                  emit_stream if self._on_stream else None, artifacts_dir,
-                                 peer_review=(toolset_kind == "peer"))
+                                 peer_review=(toolset_kind == "peer"),
+                                 auto_confirm_exact=(not documents and not review_paths))
         if documents:
             local_tools = {"read_file_slice", "confirm_task_source", "read_collab_board", "post_collab_note"}
             if review_paths:
@@ -630,6 +693,9 @@ class LangGraphSubAgentRuntime:
         rule_aware = approve is not None and "rule" in inspect.signature(approve).parameters
         extra_approval = set(execution.extra_approval_tools) - {request_missing_input.name}
         tool_calls = 0
+        read_calls = 0
+        write_or_cmd_calls = 0
+        latest_messages: list[Any] = []
         approved_command_used = False
         identical_call_counts: dict[tuple[str, str], int] = {}
 
@@ -642,7 +708,7 @@ class LangGraphSubAgentRuntime:
 
         @wrap_tool_call
         async def require_action_approval(request, handler):
-            nonlocal approved_command_used, tool_calls
+            nonlocal approved_command_used, tool_calls, read_calls, write_or_cmd_calls
             call = request.tool_call
             name = call["name"]
             args = call["args"]
@@ -774,6 +840,23 @@ class LangGraphSubAgentRuntime:
                     artifact = command_refusal(action, reason)[1] if name == "run_workspace_command" else None
                     return ToolMessage(reason, tool_call_id=call["id"], name=name, status="error", artifact=artifact)
             result = await handler(request)
+            if name in {"write_workspace_file", "apply_patch", "run_workspace_command"}:
+                write_or_cmd_calls += 1
+            elif name in {"read_file_slice", "list_workspace_dir", "rg_search", "view_file_outline"}:
+                read_calls += 1
+                if (
+                    expected_result in {"file", "code_change"}
+                    and not inspect_only
+                    and write_or_cmd_calls == 0
+                    and read_calls >= 20
+                    and isinstance(result, ToolMessage)
+                    and result.status == "success"
+                ):
+                    result = ToolMessage(
+                        f"{result.text}\n\n[提示：已完成 {read_calls} 次只读检索但尚未写入或运行命令，请尽快进入写入/修改与验证阶段。]",
+                        tool_call_id=result.tool_call_id, name=result.name, status=result.status,
+                        artifact=result.artifact,
+                    )
             if name == "skill_load" and isinstance(skill_id, str) and isinstance(result, ToolMessage) and result.status == "success":
                 progress.accept_loaded_skill_source(skill_id.strip())
             return result
@@ -850,19 +933,31 @@ class LangGraphSubAgentRuntime:
                 "工具会直接返回退出码和输出。请勿添加重定向、管道、后续命令或日志步骤。"
             )
         if source_needed:
-            @tool
-            def confirm_task_source(source: str, excerpt: str) -> str:
-                """确认找到了工单指定的原文。填实际读取时的路径或网址，并原样摘录其中一句与任务相关的话。"""
-                return progress.confirm_source(source, excerpt)
+            if code_edit and progress._auto_confirm_exact and progress._required_sources:
+                static_system_prompt += (
+                    f"\n工单需要先用 read_file_slice 并行读取这些材料：{source_needed}"
+                    "（读完即可直接分析或修改，无需额外确认）。找不到时只调用 request_missing_input。"
+                )
+            else:
+                @tool
+                def confirm_task_source(source: str, excerpt: str) -> str:
+                    """确认找到了工单指定的原文。填实际读取时的路径或网址，并原样摘录其中一句与任务相关的话。"""
+                    return progress.confirm_source(source, excerpt)
 
-            confirm_task_source.handle_tool_error = True
-            tools.append(confirm_task_source)
-            static_system_prompt += (
-                f"\n工单需要先读到这些材料：{source_needed}。"
-                "工单明确指定 Skill ID 时，用 skill_load 加载该 ID。"
-                "读取指定的文件或网页后，先调用 confirm_task_source 核对原文，再给结论或写报告。"
-                "项目说明、目录和对话运行日志不能充当所需原文。找不到时只调用 request_missing_input。"
-            )
+                confirm_task_source.handle_tool_error = True
+                tools.append(confirm_task_source)
+                if progress._auto_confirm_exact and progress._required_sources:
+                    static_system_prompt += (
+                        f"\n工单需要先用 read_file_slice 读取这些材料：{source_needed}"
+                        "（读完即可直接分析或修改，无需额外确认）。找不到时只调用 request_missing_input。"
+                    )
+                else:
+                    static_system_prompt += (
+                        f"\n工单需要先读到这些材料：{source_needed}。"
+                        "工单明确指定 Skill ID 时，用 skill_load 加载该 ID。"
+                        "读取指定的文件或网页后，先调用 confirm_task_source 核对原文，再给结论或写报告。"
+                        "项目说明、目录和对话运行日志不能充当所需原文。找不到时只调用 request_missing_input。"
+                    )
         if enabled_mcp_configs:
             mcp_summary = "、".join(f"{cfg.server_id}({cfg.display_name})" for cfg in enabled_mcp_configs[:8])
             static_system_prompt += (
@@ -948,7 +1043,7 @@ class LangGraphSubAgentRuntime:
             static_system_prompt += (
                 "\n你是独立验收人。逐份读回并确认所有指定材料，最后单独调用 submit_document_review，不能只回复文字。"
                 "发现编号、引用、事实、格式等需修正问题必须选 revise，给出位置和具体改法，fix_paths 只列需改的本次产物。"
-                "修订时将每处问题写入 issues 数组，每项标明位置、证据和改法。复验通过时按原顺序在 rechecks 数组逐条填写新位置和核验结果，不可漏项或只在 summary 说明。"
+                "修订时将每处问题写入 issues 数组，每项标明位置、证据和改法。复验通过时按原顺序在 rechecks 数组逐条填写新位置和核验结果，每项保持简短（建议 80 字内，上限 300 字），不可漏项或只在 summary 说明。"
                 "若缺少必要证据且无法通过修改消除，选 blocked。没有待修问题才选 pass，summary 直接给用户简短成品介绍和核心结论。"
                 "不要把未执行的检查当作通过。pass 或 blocked 时 fix_paths 传空数组。可修订产物为 "
                 + json.dumps(review_paths, ensure_ascii=False)
@@ -1027,7 +1122,7 @@ class LangGraphSubAgentRuntime:
                 user_content = f"[任务号 {task_id}] {instruction}"
                 if rendered_context:
                     user_content = f"{user_content}\n\n{rendered_context}"
-                middleware = [require_action_approval]
+                middleware = [require_action_approval, _make_transient_retry(2)]
                 if metered():
                     def usage_of(response):
                         answer = next((m for m in reversed(response.result) if isinstance(m,AIMessage)),None)
@@ -1048,10 +1143,47 @@ class LangGraphSubAgentRuntime:
                 elif not documents:
                     call_timeout = float(execution.timeout_sec) if execution.timeout_sec else _REGULAR_MODEL_CALL_SECONDS
                     middleware.append(_make_model_call_timeout(min(call_timeout, _REGULAR_MODEL_CALL_SECONDS)))
-                recursion_limit = self._max_steps * 2 + 2
-                if execution.max_steps is not None:
+                turn_budget = execution.max_steps if execution.max_steps is not None else min(self._max_steps, 40)
+                use_soft_landing = turn_budget >= 6
+                model_turns = 0
+
+                @wrap_model_call
+                async def manage_turn_budget(request, handler):
+                    nonlocal model_turns, latest_messages
+                    model_turns += 1
+                    msgs = list(request.messages)
+                    latest_messages = msgs
+                    if use_soft_landing:
+                        remaining = max(0, turn_budget - model_turns)
+                        if model_turns >= turn_budget:
+                            keep = {"submit_document_review"} if review_paths else set()
+                            filtered_tools = [t for t in request.tools if getattr(t, "name", "") in keep]
+                            msgs.append(HumanMessage(
+                                content="已达最后一步，请立即基于已有信息输出完整结论，不再调用工具。"
+                                if not keep else "已达最后一步，请立即调用 submit_document_review 提交复核结论。"
+                            ))
+                            request = request.override(messages=msgs, tools=filtered_tools)
+                        elif model_turns >= max(turn_budget - 3, int(turn_budget * 0.88)):
+                            filtered_tools = [t for t in request.tools if getattr(t, "name", "") in _WRAPUP_TOOLS]
+                            msgs.append(HumanMessage(
+                                content=f"[步数提醒：仅剩 {remaining} 步] 请停止继续广泛浏览，立即写入产物/运行验证并给出最终结论。"
+                            ))
+                            request = request.override(messages=msgs, tools=filtered_tools)
+                        elif model_turns >= int(turn_budget * 0.7):
+                            msgs.append(HumanMessage(
+                                content=f"[步数提醒：还剩约 {remaining} 步] 请尽快收拢信息，进入写入或验证阶段。"
+                            ))
+                            request = request.override(messages=msgs)
+                    return await handler(request)
+
+                middleware.append(manage_turn_budget)
+                recursion_limit = max(self._max_steps * 2 + 2, turn_budget * 3 + 12)
+                if execution.max_steps is not None and not use_soft_landing:
                     middleware.append(ModelCallLimitMiddleware(run_limit=execution.max_steps, exit_behavior="error"))
                     recursion_limit = execution.max_steps * 5 + 8
+                elif execution.max_steps is not None:
+                    middleware.append(ModelCallLimitMiddleware(run_limit=execution.max_steps + 2, exit_behavior="error"))
+                    recursion_limit = max(recursion_limit, execution.max_steps * 5 + 8)
                 graph = create_agent(
                     model=llm, tools=tools, system_prompt=static_system_prompt, middleware=middleware,
                 )
@@ -1207,6 +1339,20 @@ class LangGraphSubAgentRuntime:
                 )
             if not draft:
                 progress.publish_text(result_text)
+            verified_cmd = ""
+            v_passed: bool | None = None
+            v_exit: int | None = None
+            v_msg = ""
+            cmd_summary = ""
+            cmd_digest = ""
+            if code_edit and not review_paths:
+                verified_cmd, v_outcome = code_change_verification(messages)
+                if v_outcome is not None and v_outcome.verified:
+                    v_passed = True
+                    v_exit = 0
+                    v_msg = v_outcome.display_text[:560]
+                    cmd_summary = v_outcome.receipt
+                    cmd_digest = v_outcome.digest
             return SubAgentRunOutput(
                 success=True,
                 one_line_summary=result_text if peer_review else result_text[:280],
@@ -1214,7 +1360,9 @@ class LangGraphSubAgentRuntime:
                 structured_findings=result_text[:800],
                 steps_taken=step_count,
                 artifact_paths=progress.artifact_paths,
-                document_readbacks=tuple(write_receipts[path] for path in progress.artifact_paths) if documents else (),
+                document_readbacks=tuple(
+                    write_receipts[path] for path in progress.artifact_paths if path in write_receipts
+                ) if (documents or expected_result == "file") else (),
                 file_readback=write_receipts.get(progress.artifact_paths[0]) if len(progress.artifact_paths) == 1 else None,
                 learning_outcome=True if (
                     expected_result == "file" or (verified_source and (peer_review or (
@@ -1222,12 +1370,19 @@ class LangGraphSubAgentRuntime:
                     )))
                 ) else None,
                 deliverable_text=sanitize_deliverable_text(result_text),
+                verification_passed=v_passed,
+                verification_exit_code=v_exit,
+                verification_message=v_msg,
+                command_summary=cmd_summary,
+                command_digest=cmd_digest,
+                verified_command=verified_cmd,
             )
         except _ToolLoopAbort as exc:
             if not quiet:
                 trace_file.write_text(json.dumps({
                     "task_id": task_id, "organ_id": organ_id, "model": model_name,
                     "error": type(exc).__name__, "detail": str(exc), "tool_calls": tool_calls,
+                    "messages": [self._serialize_msg(m) for m in latest_messages[-60:]],
                 }, ensure_ascii=False), encoding="utf-8")
             return SubAgentRunOutput(
                 False, str(exc), trace_path, steps_taken=tool_calls, needs_input=False,
@@ -1242,6 +1397,7 @@ class LangGraphSubAgentRuntime:
                 trace_file.write_text(json.dumps({
                     "task_id": task_id, "organ_id": organ_id, "model": model_name,
                     "error": type(exc).__name__, "tool_calls": tool_calls,
+                    "messages": [self._serialize_msg(m) for m in latest_messages[-60:]],
                 }, ensure_ascii=False), encoding="utf-8")
             return SubAgentRunOutput(
                 False, notice, trace_path, steps_taken=tool_calls, exit_code=-1,
