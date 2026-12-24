@@ -21,6 +21,7 @@ ROOT = SCRIPTS.parents[1]
 TAURI = SCRIPTS.parent / "src-tauri"
 ENGINE = TAURI / "engine"
 MARKER = ".human-agent-staged.json"
+CARGO_TEST_MARKER = ".human-agent-cargo-test-fixture"
 LOCK = SCRIPTS / "requirements.lock"
 PYTHON_VERSION = "3.13.18"
 RIPGREP_VERSION = "16.0.0"
@@ -171,6 +172,33 @@ def make_launcher(target: str, staging: Path) -> None:
     os.replace(binary, output / filename)
 
 
+def is_cargo_test_engine(path: Path) -> bool:
+    return path.is_dir() and (path / CARGO_TEST_MARKER).is_file() and not (path / MARKER).is_file()
+
+
+def stage_cargo_test_fixtures(target: str) -> None:
+    """Satisfy tauri-build path checks for `cargo test` without a full engine stage.
+
+    `cargo test` compiles the desktop shell through `build.rs`, which requires the
+    configured externalBin, resources, and frontendDist paths to exist. Full
+    packaging still uses the default prepare flow after a real web build.
+    """
+    with tempfile.TemporaryDirectory(prefix=".stage-cargo-test-", dir=TAURI) as temporary:
+        make_launcher(target, Path(temporary))
+    if ENGINE.is_symlink():
+        raise ValueError(f"不覆盖符号链接 {ENGINE}")
+    if not (ENGINE / MARKER).is_file():
+        if ENGINE.exists() and not is_cargo_test_engine(ENGINE) and any(ENGINE.iterdir()):
+            raise ValueError(f"不覆盖未由脚本生成的目录 {ENGINE}")
+        ENGINE.mkdir(exist_ok=True)
+        (ENGINE / CARGO_TEST_MARKER).write_text("cargo-test\n", encoding="utf-8")
+    frontend = ROOT / "web" / "dist"
+    frontend.mkdir(parents=True, exist_ok=True)
+    index = frontend / "index.html"
+    if not index.is_file():
+        index.write_text("<!doctype html><title>desktop-rust-checks</title>\n", encoding="utf-8")
+
+
 def smoke(engine: Path, target: str, staging: Path) -> None:
     windows = target.endswith("windows-msvc")
     python = executable(engine / "python", windows)
@@ -226,11 +254,27 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--uv", default="uv", help="uv executable (0.6.13 or newer)")
     parser.add_argument("--refresh-app", action="store_true", help="Refresh application sources after an initial stage")
+    parser.add_argument(
+        "--for-cargo-test",
+        action="store_true",
+        help="Only stage the sidecar launcher and path fixtures required by cargo test / tauri-build",
+    )
     args = parser.parse_args()
     target = rust_host()
+    if args.for_cargo_test:
+        if args.refresh_app:
+            raise ValueError("--for-cargo-test 不能与 --refresh-app 同时使用")
+        stage_cargo_test_fixtures(target)
+        print(f"已准备 {target} cargo test 夹具", flush=True)
+        return 0
     identity = {"target": target, "requirements": digest(LOCK), "python_downloads": digest(SCRIPTS / "python-downloads.json")}
-    if ENGINE.is_symlink() or (ENGINE.exists() and not (ENGINE / MARKER).is_file()):
+    if ENGINE.is_symlink():
         raise ValueError(f"不覆盖未由脚本生成的目录 {ENGINE}")
+    if ENGINE.exists() and not (ENGINE / MARKER).is_file():
+        if is_cargo_test_engine(ENGINE):
+            shutil.rmtree(ENGINE)
+        else:
+            raise ValueError(f"不覆盖未由脚本生成的目录 {ENGINE}")
     with tempfile.TemporaryDirectory(prefix=".stage-", dir=TAURI) as temporary:
         staging = Path(temporary)
         if args.refresh_app:
