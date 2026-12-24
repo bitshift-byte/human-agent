@@ -59,5 +59,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - name: Prepare placeholder bundle inputs for Rust unit tests
+        run: |
+          host="$(rustc -vV | awk '/^host: / {print $2}')"
+          mkdir -p web/dist desktop/src-tauri/binaries desktop/src-tauri/engine
+          printf '<!doctype html><title>test</title>\n' > web/dist/index.html
+          touch "desktop/src-tauri/binaries/human-agent-engine-${host}"
+          chmod +x "desktop/src-tauri/binaries/human-agent-engine-${host}"
+          touch desktop/src-tauri/engine/.ci-placeholder
       - name: Run desktop shell Rust tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml
