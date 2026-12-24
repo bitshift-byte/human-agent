@@ -73,12 +73,27 @@ class ActiveTaskItem:
     def upsert_tool_step(self, entry: dict[str, Any]) -> dict[str, Any]:
         for index, previous in enumerate(self.feed):
             if previous["id"] == entry["id"]:
-                entry = {**entry, "ts": previous["ts"], "detail": entry["detail"] or previous["detail"]}
-                self.feed[index] = entry
-                break
-        else:
-            self.feed.append(entry)
-            del self.feed[:-40]
+                merged = {
+                    **entry,
+                    "ts": previous["ts"],
+                    "detail": entry["detail"] or previous["detail"],
+                }
+                kept_input = entry.get("input") or previous.get("input")
+                kept_output = entry.get("output") or previous.get("output")
+                kept_text = entry.get("text") or previous.get("text")
+                kept_duration = entry.get("duration_ms") if "duration_ms" in entry else previous.get("duration_ms")
+                if kept_input:
+                    merged["input"] = kept_input
+                if kept_output:
+                    merged["output"] = kept_output
+                if kept_text:
+                    merged["text"] = kept_text
+                if isinstance(kept_duration, int) and not isinstance(kept_duration, bool) and kept_duration >= 0:
+                    merged["duration_ms"] = kept_duration
+                self.feed[index] = merged
+                return merged
+        self.feed.append(entry)
+        del self.feed[:-60]
         return entry
 
 
@@ -249,6 +264,8 @@ class BrainDecision:
     memory_uri: str | None = None
     schedule_action: ScheduleActionRequest | None = None
     prospective_intention: ProspectiveIntention | None = None
+    # The model's own line for a dispatch. Empty when reply_text uses the fixed wording.
+    dispatch_note: str = ""
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -269,6 +286,7 @@ class BrainDecision:
             "applied_habit_ids": list(self.applied_habit_ids),
             "spawn_specialist": self.spawn_specialist is not None,
             "create_specialist": self.create_specialist is not None,
+            **({"dispatch_note": self.dispatch_note} if self.dispatch_note else {}),
             **({"memory_uri": self.memory_uri} if self.memory_uri is not None else {}),
             **({"schedule_action": asdict(self.schedule_action)} if self.schedule_action is not None else {}),
         }
@@ -540,6 +558,7 @@ class SubAgentRunOutput:
     document_review: DocumentReview | None = None
     document_readbacks: tuple[Callable[[], VerifiedFile | None], ...] = field(default=(), repr=False, compare=False)
     command_digest: str = ""
+    verified_command: str = ""
 
 
 @dataclass(slots=True)

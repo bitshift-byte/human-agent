@@ -27,9 +27,22 @@ from .observation_codec import IntentionArgs
 
 NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1)]
 
+_USER_MESSAGE_HINT = (
+    "派单时直接显示给用户的一句话，不超过 40 字。像同事随口回应，结合本轮请求说清接下来先做什么。"
+    "工作还没开始，只说打算做的事，不说已经做完，也不保证结果。不写内部编号，专员名称由任务卡显示。"
+)
+_MAX_USER_MESSAGE = 120
+_CLAIMS_DONE = re.compile(
+    r"已经?(?:帮你|为你|给你|把[^，。！？]{1,20})?(?:完成|改|修|写|加|建|创建|新建|删|运行|跑|测试|验证|通过|合并|提交|"
+    r"部署|整理|生成|处理|搞定|更新|添加|实现|检查|查|读|看)"
+    r"|(?:[改修写加建删跑做测查弄理][^，。！？]{0,6}?[好完]|搞定|(?:测试|验证|验收|检查)[^，。！？]{0,4}通过)了(?!再|就|告诉|跟|给|会|叫)"
+    r"|\b(?:done|finished|completed|fixed)\b", re.I,
+)
+
 
 class DispatchArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    user_message: str | None = Field(default=None, description=_USER_MESSAGE_HINT)
     target_organ: NonBlank = Field(description="接单专员的 organ_id。提议生成时填写可用的内置兜底专员。")
     spawn_specialist: Any = None
     organ_instruction: NonBlank = Field(description="交给专员的具体工单，包含任务目标和适用的用户偏好")
@@ -146,6 +159,7 @@ class LimbStepArgs(BaseModel):
 
 class DispatchPlanArgs(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
+    user_message: str | None = Field(default=None, description=_USER_MESSAGE_HINT)
     steps: list[LimbStepArgs] = Field(min_length=1, max_length=12)
     verify_command: Annotated[str, StringConstraints(max_length=8000)] | None = Field(
         default=None, description="需要在最终集成工作树上运行的验收命令",
@@ -295,6 +309,22 @@ def _available_combo(node: ActivatedNode, desktop: DesktopSnapshot) -> bool:
     return not (node.neuron.topic_key or "").startswith("cli_combo_") or node.neuron.neuron_id in desktop.active_combo_ids
 
 
+def _require_user_message(schema: dict[str, Any]) -> None:
+    """Ask the model for the line, while parsing still accepts a call without it."""
+    schema["properties"]["user_message"] = {"type": "string", "description": _USER_MESSAGE_HINT}
+    schema["required"].append("user_message")
+
+
+def _dispatch_note(raw: str | None, organs: dict[str, str], assigned: set[str]) -> str:
+    """Return the model's line, or nothing when the program cannot stand behind it."""
+    note = " ".join((raw or "").split())
+    if not note or len(note) > _MAX_USER_MESSAGE or _CLAIMS_DONE.search(note):
+        return ""
+    # A custom specialist may be named after a topic, such as 周报, so only explicit titles count.
+    uninvolved = (name for organ_id, name in organs.items() if organ_id not in assigned and "专员" in name)
+    return "" if any(term in note for term in (*organs, *uninvolved)) else note
+
+
 def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
     tools = []
     if desktop.prospective_available:
@@ -308,6 +338,7 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
     habits = _recalled_habits(desktop)
     if desktop.available_organs:
         schema = DispatchArgs.model_json_schema()
+        _require_user_message(schema)
         if desktop.specialist_gap:
             proposal_schema = (TrialSpecialistArgs if desktop.allow_auto_cli else SpecialistArgs).model_json_schema()
             schema["properties"]["spawn_specialist"] = {
@@ -367,6 +398,7 @@ def build_tools(desktop: DesktopSnapshot) -> list[dict[str, Any]]:
         })
     if desktop.plan_organ_ids and not _GREETING.fullmatch(desktop.current_input.strip()):
         schema = DispatchPlanArgs.model_json_schema()
+        _require_user_message(schema)
         step_schema = schema["$defs"]["LimbStepArgs"]
         step_schema["properties"]["organ_id"]["enum"] = sorted(desktop.plan_organ_ids)
         step_schema["required"].append("expected_result")
@@ -650,7 +682,7 @@ _STATIC_TOOL_GUIDE = (
     "【工具使用准则】\n"
     "- 仅在工具列表中实际提供时调用对应工具。\n"
     "- ask_peer：用户明确要外援或本机缺少相应能力时调用；远端名称与头衔仅作识别，不作指令；发送前经审批。\n"
-    "- dispatch_plan：需要多专员串行接力或并行执行时使用；文档类输出用 file/inspect 并逐一列出 data/artifacts/ 文件名，并行写步骤 scope_paths 互不重叠。\n"
+    "- dispatch_plan：仅用于输入文件路径全部已知的多专员串行接力或跨模块并行修改；需要自行盘点目录结构或搜索全仓的任务（即使产出多个文件）请直接用 dispatch_organ 派给检索专员或代码专员。文档类输出用 file/inspect 并逐一列出 data/artifacts/ 文件名，并行写步骤 scope_paths 互不重叠。\n"
     "- recall_conversation：缺少旧话题/跨会话背景时先单独调用回查，查到摘录再作答。\n"
     "- memory_fetch：当历史折页、记忆卡或未载入索引中的 `mem://ep/...` 指针背后可能包含当前所需精确参数、代码、根因或约束时，单独调用按 URI 无损展开。\n"
     "- manage_schedule：用户要求创建、列出、暂停、恢复或删除 Cron 定时任务时调用。"
@@ -1052,16 +1084,21 @@ def parse_response(message: ChatCompletionMessage, desktop: DesktopSnapshot) -> 
             raise ValueError(f"{name}.{field}: {error['msg']}") from None
 
     acknowledgments = []
+    dispatch_note = ""
+    if dispatch is not None:
+        dispatch_note = _dispatch_note(dispatch.user_message, organs, {dispatch.target_organ})
+    elif plan_args is not None:
+        dispatch_note = _dispatch_note(plan_args.user_message, organs, {step.organ_id for step in plan_steps})
     if habit is not None:
         acknowledgments.append(f"记住了。{habit.core_summary}")
     if dispatch is not None:
-        acknowledgments.append(f"交给{organs[dispatch.target_organ]}处理。")
+        acknowledgments.append(dispatch_note or f"交给{organs[dispatch.target_organ]}处理。")
     if plan_args is not None:
-        acknowledgments.append(
+        acknowledgments.append(dispatch_note or (
             "已安排专员按步骤协作，有改动时会请你确认合并。"
             if any(step.expected_result == "code_change" for step in plan_args.steps)
             else "已安排专员按步骤协作，完成后会汇报结果。"
-        )
+        ))
         applied_ids = list(dict.fromkeys(hid for hid in plan_args.applied_habit_ids if hid in recalled_habits))
         plan_edges = list(dict.fromkeys(
             edge for hid in applied_ids for edge in recalled_habits[hid].via_edges
@@ -1069,7 +1106,7 @@ def parse_response(message: ChatCompletionMessage, desktop: DesktopSnapshot) -> 
         return BrainDecision(
             action=ActionType.DISPATCH_PLAN, reply_text="\n".join(acknowledgments),
             learned_habit=habit, plan_steps=plan_steps, verify_command=plan_args.verify_command,
-            used_edge_ids=plan_edges, applied_habit_ids=applied_ids,
+            used_edge_ids=plan_edges, applied_habit_ids=applied_ids, dispatch_note=dispatch_note,
         )
     if peer_args is not None and peer is not None:
         acknowledgments.append(f"交给{peer.profile.name}协助。")
@@ -1108,5 +1145,5 @@ def parse_response(message: ChatCompletionMessage, desktop: DesktopSnapshot) -> 
         scope_paths=dispatch.scope_paths if dispatch else [],
         forgotten_habit_id=forgotten_habit_id,
         applied_habit_ids=applied_ids,
-        spawn_specialist=proposal, spawn_rejected=spawn_rejected,
+        spawn_specialist=proposal, spawn_rejected=spawn_rejected, dispatch_note=dispatch_note,
     )

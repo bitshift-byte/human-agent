@@ -9,7 +9,7 @@ from typing import Any
 
 from human_agent.contracts import (
     ActiveTaskItem, ChatApproval, ChatReply, ChatTurn, EventKind, NeuralEvent,
-    display_command_summary, display_tool_path, restore_legacy_plan_feedback,
+    display_command_summary, display_tool_path, restore_legacy_plan_feedback, sanitize_tool_preview,
 )
 from human_agent.ports import GraphStore
 
@@ -37,6 +37,20 @@ def _display_path(value: str, workspace: Path | None) -> str:
 
 
 def display_tool_step(entry: dict[str, Any], workspace: Path | None) -> dict[str, Any]:
+    if entry.get("kind") == "note":
+        note_text = sanitize_tool_preview(str(entry.get("text") or ""), limit=1200)
+        note_title = " ".join(note_text.split())[:120]
+        return {
+            "id": entry["id"],
+            "kind": "note",
+            "ts": entry.get("ts", ""),
+            "tool": "note",
+            "title": note_title,
+            "detail": "",
+            "text": note_text,
+            "status": "done",
+            **{key: entry[key] for key in ("step_id", "organ_name") if key in entry},
+        }
     tool = entry.get("tool")
     tool = tool if isinstance(tool, str) and tool in _TOOL_TYPES else "action"
     title = str(entry.get("title", "")).partition(" · ")[0]
@@ -54,12 +68,20 @@ def display_tool_step(entry: dict[str, Any], workspace: Path | None) -> dict[str
     else:
         detail = ""
     status = entry.get("status")
-    return {
+    projected: dict[str, Any] = {
         "id": entry["id"], "kind": "tool", "ts": entry.get("ts", ""),
         "tool": tool, "title": title, "detail": detail[:240],
         "status": "error" if status in ("error", "failed") else "running" if status == "running" else "done",
         **{key: entry[key] for key in ("step_id", "organ_name") if key in entry},
     }
+    if isinstance(entry.get("input"), str) and entry["input"].strip():
+        projected["input"] = sanitize_tool_preview(entry["input"], limit=1500)
+    if isinstance(entry.get("output"), str) and entry["output"].strip():
+        projected["output"] = sanitize_tool_preview(entry["output"], limit=3000)
+    duration = entry.get("duration_ms")
+    if isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0:
+        projected["duration_ms"] = duration
+    return projected
 
 
 def _display_activity(text: str, workspace: Path | None) -> str:
@@ -162,6 +184,7 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
             turn.replies.append(ChatReply(
                 event.event_id, payload["text"], event.created_at, event.lamp.name.lower(),
                 task_id=payload.get("task_id"), approval_id=payload.get("held_task_id"),
+                dispatched_task_id=payload.get("dispatched_task_id"),
             ))
             if turn.status == "pending" and payload.get("reply_to") == turn.request_id:
                 if payload.get("interrupted"):

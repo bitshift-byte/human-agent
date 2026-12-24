@@ -465,6 +465,55 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
             release.set()
             await self.stop(bundle, client)
 
+    async def test_specialist_note_persists_and_replays_in_feed(self) -> None:
+        bundle, client = await self.start()
+        release = asyncio.Event()
+
+        async def decide(_desktop):
+            return BrainDecision(ActionType.DISPATCH_ORGAN, "正在查看", "organ_search_eyes", "读取 sprint.md")
+
+        async def execute(ticket):
+            def emit(entry):
+                bundle.brain.report_task_stream(ticket.task_id, ticket.organ_id, entry)
+
+            emit({"kind": "note", "id": "note-1", "text": "先核对工作区文件。"})
+            emit({"id": "read-1", "tool": "read", "title": "读取文件", "detail": "sprint.md", "kind": "tool_start"})
+            await release.wait()
+            emit({"id": "read-1", "tool": "read", "title": "读取文件", "detail": "sprint.md", "kind": "tool_end", "status": "done"})
+            return OrganResult(ticket.task_id, ticket.organ_id, True, "已核对完成")
+
+        try:
+            bundle.brain._llm.decide = decide
+            bundle.brain._organs["organ_search_eyes"].execute = execute
+            await self.create(client, "notes")
+            async with AsyncExitStack() as stack:
+                response = await stack.enter_async_context(client.stream("GET", "/api/workspace/events", params={
+                    "session_id": "notes",
+                }))
+                response.raise_for_status()
+                lines = response.aiter_lines()
+                await next_event(lines, "snapshot")
+                await self.send(client, "notes", "读取 sprint.md")
+                note_ev = (await next_event(lines, "organ_stream"))["payload"]
+                self.assertEqual(note_ev["kind"], "note")
+                self.assertEqual(note_ev["feed_item"]["kind"], "note")
+                self.assertEqual(note_ev["feed_item"]["title"], "先核对工作区文件。")
+                self.assertEqual(note_ev["feed_item"]["text"], "先核对工作区文件。")
+                release.set()
+                while True:
+                    completed = await next_event(lines, "turn")
+                    if completed["tasks"] and completed["tasks"][0]["status"] == "completed":
+                        break
+            turn, = await self.turns(client, "notes")
+            feed = turn["tasks"][0]["feed"]
+            self.assertEqual([(item["kind"], item.get("text", item["title"])) for item in feed], [
+                ("note", "先核对工作区文件。"),
+                ("tool", "读取文件"),
+            ])
+        finally:
+            release.set()
+            await self.stop(bundle, client)
+
     async def test_legacy_specialist_replay_projects_safe_display_values(self) -> None:
         bundle, client = await self.start()
         try:

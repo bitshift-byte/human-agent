@@ -198,7 +198,7 @@ def assemble_system(
     brain = SupervisorBrain(
         bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records,
         memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store, learning_scope=learning_scope,
-        fast_review_skip=os.getenv("HUMAN_AGENT_FAST_REVIEW", "").strip().lower() in {"1", "true", "yes", "on"},
+        fast_review_skip=os.getenv("HUMAN_AGENT_FAST_REVIEW", "1").strip().lower() in {"1", "true", "yes", "on"},
         shadow_store=shadow_store,
         context_epoch_mode=context_epoch_mode,
         context_window_policy=window_policy,
@@ -269,9 +269,12 @@ def assemble_system(
         logs_dir=logs,
         project_key=workspace.name,
     )
+    all_db_paths = tuple(
+        p.resolve() for p in (*database_paths, memory_db_path, shadow_db_path)
+        if isinstance(p, Path) and str(p) != ":memory:"
+    )
     protected_paths = (
-        *database_paths, *identity_paths, *app_paths, organ_dir, mcp_config_path, drafts_path,
-        *((memory_db_path,) if isinstance(memory_db_path, Path) else ()),
+        *all_db_paths, *identity_paths, *app_paths, organ_dir, mcp_config_path, drafts_path,
         im_config_path, md_dir / "USER.md", md_dir / "MEMORY.md",
         *workspace_run_lock_paths(workspace, resolved_db),
     )
@@ -327,7 +330,7 @@ def assemble_system(
         resolve_model_profile=system_settings.resolve_model_profile, skill_roots=skill_registry.source_roots,
     )
 
-    db_sidecars = tuple(Path(f"{path}{suffix}") for path in database_paths for suffix in ("-wal", "-shm", "-journal"))
+    db_sidecars = tuple(Path(f"{path}{suffix}") for path in all_db_paths for suffix in ("-wal", "-shm", "-journal"))
     worktrees = build_worktree_manager(
         workspace, managed_paths=(logs, artifacts, workspace / ".human-agent", *protected_paths, *db_sidecars),
         backend=os.environ.get("HUMAN_AGENT_WORKTREE_BACKEND", "snapshot" if desktop_paths else "auto"),

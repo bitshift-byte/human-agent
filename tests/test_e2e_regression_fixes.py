@@ -17,16 +17,20 @@ from human_agent.adapters.subagent_runtime.langgraph_runner.runner import (
 from human_agent.adapters.subagent_runtime.langgraph_runner.targets import has_source_identity
 from human_agent.channels.scheduler import HeartbeatScheduler
 from human_agent.contracts import (
+    ActiveTaskItem,
     ChatTurn,
     EventKind,
     NeuralEvent,
     OrganTicket,
     SignalLamp,
     SubAgentRunOutput,
+    format_tool_input,
+    sanitize_tool_preview,
 )
 from human_agent.core.acceptance import records as records_mod
 from human_agent.core.bus import NerveBus
 from human_agent.dashboard.api import DashboardServer
+from human_agent.dashboard.api.workspace import display_tool_step
 
 
 def _sales_spec() -> dict:
@@ -255,6 +259,47 @@ class TestE2ERegressionFixes(unittest.TestCase):
         )
         asyncio.run(code.run_ticket(ticket_src, ""))
         worktrees.create_worktree.assert_called_once()
+
+    def test_tool_preview_sanitization_and_feed_merge(self) -> None:
+        raw = (
+            "GET https://example.com/a?api_key=supersecret123&ok=1\n"
+            "Authorization: Bearer abcdef1234567890\n"
+            "OPENAI_API_KEY=sk-1234567890abcdef1234\n"
+            "line=" + ("x" * 120)
+        )
+        cleaned = sanitize_tool_preview(raw, limit=180)
+        self.assertNotIn("supersecret123", cleaned)
+        self.assertNotIn("abcdef1234567890", cleaned)
+        self.assertNotIn("sk-1234567890abcdef1234", cleaned)
+        self.assertIn("[已脱敏]", cleaned)
+        self.assertIn("已截断", cleaned)
+
+        formatted = format_tool_input(
+            "read_file_slice",
+            {"rel_path": "/etc/passwd", "start_line": 1, "end_line": 10},
+            Path("/tmp/ws"),
+        )
+        self.assertIn("[工作区外路径已隐藏]", formatted)
+        self.assertIn("start_line: 1", formatted)
+
+        item = ActiveTaskItem(task_id="t1", organ_id="o1", organ_name="检索专员", one_line_status="运行中")
+        item.upsert_tool_step({
+            "id": "call-1", "kind": "tool", "tool": "search", "title": "查看目录",
+            "detail": "human_agent/core/bus", "status": "running", "ts": "2026-01-01T00:00:00Z",
+            "input": "rel_path: human_agent/core/bus",
+        })
+        merged = item.upsert_tool_step({
+            "id": "call-1", "kind": "tool", "tool": "search", "title": "查看目录",
+            "detail": "", "status": "done", "ts": "2026-01-01T00:00:01Z",
+            "output": "__init__.py\nnerve_bus.py", "duration_ms": 42,
+        })
+        self.assertEqual(merged["input"], "rel_path: human_agent/core/bus")
+        self.assertEqual(merged["output"], "__init__.py\nnerve_bus.py")
+        self.assertEqual(merged["duration_ms"], 42)
+        projected = display_tool_step(merged, Path("/tmp/ws"))
+        self.assertEqual(projected["input"], "rel_path: human_agent/core/bus")
+        self.assertEqual(projected["output"], "__init__.py\nnerve_bus.py")
+        self.assertEqual(projected["duration_ms"], 42)
 
 
 if __name__ == "__main__":

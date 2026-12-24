@@ -1,8 +1,9 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useRef, useState, type ReactNode } from "react";
 import { AnimatePresence, motion } from "motion/react";
 import {
   BookmarkCheck,
   BookmarkPlus,
+  Brain,
   Check,
   ChevronDown,
   CircleSlash,
@@ -38,26 +39,51 @@ function SupervisorThinkingBlock({
   streaming: boolean;
 }) {
   const [open, setOpen] = useState(streaming);
-  const prevStreaming = useRef(streaming);
+  const userToggledRef = useRef(false);
+  const prevStreamingRef = useRef(streaming);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
-    if (prevStreaming.current && !streaming) {
-      setOpen(false);
-    } else if (!prevStreaming.current && streaming) {
+    const prev = prevStreamingRef.current;
+    prevStreamingRef.current = streaming;
+    if (!prev && streaming) {
+      userToggledRef.current = false;
       setOpen(true);
+    } else if (prev && !streaming && !userToggledRef.current) {
+      setOpen(false);
     }
-    prevStreaming.current = streaming;
   }, [streaming]);
 
+  useEffect(() => {
+    if (streaming && open && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [streaming, open, text]);
+
   return (
-    <div className="max-w-[86%] text-xs">
+    <div className="max-w-[86%] text-[13px]">
       <button
         type="button"
         aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-        className="-ml-1 inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+        onClick={() => {
+          userToggledRef.current = true;
+          setOpen((v) => !v);
+        }}
+        className="-ml-1 inline-flex cursor-pointer items-center gap-1.5 rounded-full px-2 py-1 text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
       >
-        <span className={cn(streaming && "text-shimmer")}>{streaming ? "正在思考…" : "已思考"}</span>
+        <Brain
+          className={cn(
+            "size-3.5 shrink-0 text-[var(--accent-primary)]",
+            streaming && "motion-safe:animate-pulse"
+          )}
+          aria-hidden="true"
+        />
+        <span className={cn(streaming && "text-shimmer")}>
+          {streaming ? "正在思考…" : "已思考"}
+        </span>
+        <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]/85">
+          · {text.length} 字
+        </span>
         <ChevronDown
           className={cn("size-3.5 transition-transform duration-200", open && "rotate-180")}
           aria-hidden="true"
@@ -72,7 +98,10 @@ function SupervisorThinkingBlock({
             transition={{ duration: 0.18, ease: "easeOut" }}
             className="overflow-hidden"
           >
-            <div className="mt-1 max-h-48 overflow-y-auto whitespace-pre-wrap rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-2.5 leading-relaxed text-[var(--fg-secondary)] [overflow-wrap:anywhere]">
+            <div
+              ref={scrollRef}
+              className="thinking-prose mt-1.5 max-h-52 overflow-y-auto whitespace-pre-wrap rounded-r-xl border-l-2 border-[var(--border-strong)]/80 bg-[var(--bg-recessed)]/70 px-3.5 py-2.5 text-[13px] leading-[1.72] text-[var(--fg-secondary)] [overflow-wrap:anywhere]"
+            >
               {text}
             </div>
           </motion.div>
@@ -315,13 +344,83 @@ function parseBaselineInstruction(raw: string): ParsedBaselineInfo | null {
   return { branch, directory, scope, samples };
 }
 
+/** Everyday tool calls held by policy. Any other rule, including an unknown one, keeps the red warning style. */
+const ROUTINE_RULES = new Set(["shell_command", "workspace_write", "organ_extra_tool_approval"]);
+
+const APPROVAL_ROW =
+  "flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-full px-1 py-1 text-left text-[13px] text-[var(--fg-secondary)] transition-colors hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]";
+
+function isMergeApproval(approval: HeldApproval): boolean {
+  return (
+    approval.approval_kind === "merge" ||
+    approval.matched_rule === "merge_worktree_changes" ||
+    (approval.reason || "").includes("合并到工单的目标分支") ||
+    /^(?:统一合并编排改动|合并\s+\S+\s+的改动)/.test(approval.instruction || "")
+  );
+}
+
+function isBaselineApproval(approval: HeldApproval): boolean {
+  return (
+    approval.approval_kind === "git_baseline" ||
+    approval.matched_rule === "init_git_baseline" ||
+    (approval.reason || "").includes("建立初始基线提交") ||
+    /^(?:初始化 Git 仓库并建立初始基线提交|建立 Git 初始基线提交)/.test(approval.instruction || "")
+  );
+}
+
+function getApprovalStatus(approval: HeldApproval): string {
+  return approval.status ?? approval.resolved ?? "pending";
+}
+
+function describeDecision(approval: HeldApproval): string {
+  const status = getApprovalStatus(approval);
+  if (status === "interrupted") return "已中断";
+  if (status === "approved") {
+    return isMergeApproval(approval) ? "已批准" : isBaselineApproval(approval) ? "已建立基线" : "已允许";
+  }
+  if (status === "rejected") {
+    return isMergeApproval(approval) ? "未合并" : isBaselineApproval(approval) ? "未初始化" : "已取消";
+  }
+  return "待确认";
+}
+
+/** Decided approvals of one turn: a single line, or one disclosure that counts each outcome. */
+function DecidedApprovals({ approvals, renderCard }: { approvals: HeldApproval[]; renderCard: (approval: HeldApproval) => ReactNode }) {
+  if (approvals.length < 2) return <>{approvals.map(renderCard)}</>;
+  const outcomes = new Map<string, number>();
+  for (const approval of approvals) {
+    const outcome = describeDecision(approval);
+    outcomes.set(outcome, (outcomes.get(outcome) ?? 0) + 1);
+  }
+  const allApproved = approvals.every((approval) => getApprovalStatus(approval) === "approved");
+  const SummaryIcon = allApproved ? Check : ShieldAlert;
+  return (
+    <details className="group/decided">
+      <summary className={cn(APPROVAL_ROW, "list-none [&::-webkit-details-marker]:hidden")}>
+        <SummaryIcon className={cn("size-3.5 shrink-0", allApproved && "text-[var(--status-ok)]")} aria-hidden="true" />
+        <span className="tabular-nums">
+          {[...outcomes].map(([outcome, count]) => `${outcome} ${count} 项操作`).join("，")}
+        </span>
+        <ChevronDown
+          className="size-3.5 shrink-0 text-[var(--fg-muted)] transition-transform duration-200 group-open/decided:rotate-180"
+          aria-hidden="true"
+        />
+      </summary>
+      <div className="space-y-0.5 pl-[22px] pt-0.5">{approvals.map(renderCard)}</div>
+    </details>
+  );
+}
+
 export function ApprovalGateCard({
   approval,
+  showRequest,
   onResolve,
   onViewPatch,
   hasPatch,
 }: {
   approval: HeldApproval;
+  /** False when the thread already shows the request. A follow-up joins earlier messages and ends with the latest one. */
+  showRequest: boolean;
   onResolve: (
     taskId: string,
     approved: boolean,
@@ -334,24 +433,17 @@ export function ApprovalGateCard({
   const [showFeedback, setShowFeedback] = useState(false);
   const [feedbackText, setFeedbackText] = useState("");
   const [expanded, setExpanded] = useState(false);
-  const status = approval.status ?? (approval.resolved ?? "pending");
+  const status = getApprovalStatus(approval);
   const isPending = status === "pending";
 
-  const isMerge =
-    approval.approval_kind === "merge" ||
-    approval.matched_rule === "merge_worktree_changes" ||
-    (approval.reason || "").includes("合并到工单的目标分支") ||
-    /^(?:统一合并编排改动|合并\s+\S+\s+的改动)/.test(approval.instruction || "");
-  const isBaseline =
-    approval.approval_kind === "git_baseline" ||
-    approval.matched_rule === "init_git_baseline" ||
-    (approval.reason || "").includes("建立初始基线提交") ||
-    /^(?:初始化 Git 仓库并建立初始基线提交|建立 Git 初始基线提交)/.test(approval.instruction || "");
+  const isMerge = isMergeApproval(approval);
+  const isBaseline = isBaselineApproval(approval);
   const isPeer =
     approval.approval_kind === "peer" ||
     approval.matched_rule === "peer_consultation" ||
     (approval.reason || "").includes("共享空间里的同伴");
   const isNeuralGate = isMerge || isBaseline;
+  const isRoutine = ROUTINE_RULES.has(approval.matched_rule ?? "");
   const showPatch = Boolean(hasPatch && isMerge && onViewPatch);
 
   const mergeInfo = isMerge ? parseMergeInstruction(approval.instruction) : null;
@@ -378,42 +470,25 @@ export function ApprovalGateCard({
     ? "工作区尚未建立 Git 基线，确认初始化"
     : isPeer
     ? "确认向共享空间同伴发送请求"
+    : isRoutine
+    ? `${approval.organ_name || "专员"}想执行一项操作`
     : "敏感操作需要你的确认";
 
-  const badgeText =
-    status === "approved"
-      ? isMerge
-        ? "已批准"
-        : isBaseline
-        ? "已建立基线"
-        : "已允许"
-      : status === "rejected"
-      ? isMerge
-        ? "未合并"
-        : isBaseline
-        ? "未初始化"
-        : "已取消"
-      : status === "interrupted"
-      ? "已中断"
-      : "待确认";
+  const badgeText = describeDecision(approval);
 
   if (!isPending && !expanded) {
-    const summary = (approval.instruction || title).trim().split("\n")[0];
     return (
-      <button
-        type="button"
-        aria-expanded={false}
-        onClick={() => setExpanded(true)}
-        className="flex w-full min-w-0 cursor-pointer items-center gap-2 rounded-full px-1 py-1 text-left text-[13px] text-[var(--fg-secondary)] transition-colors hover:text-[var(--fg-primary)]"
-      >
+      <button type="button" aria-expanded={false} onClick={() => setExpanded(true)} className={APPROVAL_ROW}>
         {status === "approved" ? (
-          <Check className="size-4 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />
+          <Check className="size-3.5 shrink-0 text-[var(--status-ok)]" aria-hidden="true" />
         ) : (
-          <CircleSlash className="size-4 shrink-0" aria-hidden="true" />
+          <CircleSlash className="size-3.5 shrink-0" aria-hidden="true" />
         )}
         <span className="shrink-0">{badgeText}</span>
-        <span className="min-w-0 truncate text-[var(--fg-muted)]">{summary}</span>
-        <ChevronDown className="size-3.5 shrink-0" aria-hidden="true" />
+        <span className="min-w-0 truncate text-[var(--fg-muted)]">
+          {(approval.instruction || title).trim().split("\n")[0]}
+        </span>
+        <ChevronDown className="size-3.5 shrink-0 text-[var(--fg-muted)]" aria-hidden="true" />
       </button>
     );
   }
@@ -430,7 +505,7 @@ export function ApprovalGateCard({
         <div
           className={cn(
             "flex items-center gap-2 text-[15px] font-medium",
-            isNeuralGate ? "text-[var(--fg-primary)]" : "text-[var(--status-danger-ink)]"
+            isNeuralGate || isRoutine ? "text-[var(--fg-primary)]" : "text-[var(--status-danger-ink)]"
           )}
         >
           {isMerge ? (
@@ -440,30 +515,18 @@ export function ApprovalGateCard({
           ) : isPeer ? (
             <Users className="h-4 w-4 shrink-0 text-[var(--accent-neural)]" />
           ) : (
-            <ShieldAlert className="h-4 w-4 shrink-0" />
+            <ShieldAlert className={cn("h-4 w-4 shrink-0", isRoutine && "text-[var(--status-warn)]")} />
           )}
           <span>{title}</span>
         </div>
-        <div className="flex items-center gap-1.5">
-          <Badge
-            tone={
-              status === "approved"
-                ? "ok"
-                : status === "interrupted" || status === "rejected"
-                ? "neutral"
-                : isNeuralGate
-                ? "neural"
-                : "danger"
-            }
-          >
-            {badgeText}
-          </Badge>
-          {!isPending && (
+        {!isPending && (
+          <div className="flex items-center gap-1.5">
+            <Badge tone={status === "approved" ? "ok" : "neutral"}>{badgeText}</Badge>
             <Button type="button" variant="ghost" size="xs" aria-expanded onClick={() => setExpanded(false)}>
               收起
             </Button>
-          )}
-        </div>
+          </div>
+        )}
       </div>
 
       {approval.reason && (
@@ -542,20 +605,19 @@ export function ApprovalGateCard({
           )}
         </div>
       ) : (
-        <div className="grid grid-cols-1 gap-2 sm:grid-cols-2">
-          <div className="rounded-2xl bg-[var(--bg-sidebar)] p-3 space-y-1">
-            <div className="text-[11px] text-[var(--fg-muted)]">你的需求</div>
-            <div className="whitespace-pre-wrap leading-relaxed text-[var(--fg-primary)]">
-              {approval.user_request}
+        <div className="space-y-2">
+          {showRequest && (
+            <div className="space-y-1 rounded-2xl bg-[var(--bg-sidebar)] px-3.5 py-3">
+              <div className="text-xs text-[var(--fg-muted)]">你的需求</div>
+              <div className="whitespace-pre-wrap leading-relaxed">{approval.user_request}</div>
             </div>
-          </div>
-          <div className="rounded-2xl bg-[var(--bg-sidebar)] p-3 space-y-1">
-            <div className="text-[11px] text-[var(--fg-muted)]">
-              即将执行的操作 ({approval.organ_name || approval.organ_id || "专员"})
-            </div>
-            <div className="whitespace-pre-wrap font-mono text-[11px] leading-relaxed text-[var(--fg-primary)]">
-              {approval.instruction}
-            </div>
+          )}
+          <div
+            role="group"
+            aria-label={`即将执行的操作（${approval.organ_name || approval.organ_id || "专员"}）`}
+            className="whitespace-pre-wrap rounded-2xl bg-[var(--bg-sidebar)] px-3.5 py-3 font-mono text-[13px] leading-relaxed [overflow-wrap:anywhere]"
+          >
+            {approval.instruction}
           </div>
         </div>
       )}
@@ -667,7 +729,7 @@ export function ApprovalGateCard({
                 </Button>
               )}
               <Button
-                variant={isNeuralGate ? "primary" : "danger"}
+                variant={isNeuralGate || isRoutine ? "primary" : "danger"}
                 size="sm"
                 disabled={submitting}
                 onClick={() => void handleDecision(true, { grantScope: "once" })}
@@ -686,6 +748,57 @@ export function ApprovalGateCard({
           </div>
         </div>
       )}
+    </div>
+  );
+}
+
+function UserMessageBubble({
+  text,
+  createdAt,
+}: {
+  text: string;
+  createdAt?: string;
+}) {
+  const [copied, setCopied] = useState(false);
+  const pushToast = useNeuralStore((s) => s.pushToast);
+
+  const copyMessage = async () => {
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopied(true);
+      pushToast("已复制消息", "ok");
+      window.setTimeout(() => setCopied(false), 1500);
+    } catch {
+      // Ignore clipboard error
+    }
+  };
+
+  return (
+    <div className="group/user flex w-full items-end justify-end gap-1">
+      <div
+        className={cn(
+          "flex shrink-0 items-center transition-opacity duration-150 pointer-coarse:opacity-100",
+          copied
+            ? "opacity-100"
+            : "opacity-0 group-focus-within/user:opacity-100 group-hover/user:opacity-100"
+        )}
+      >
+        <button
+          type="button"
+          onClick={() => void copyMessage()}
+          aria-label={copied ? "已复制" : "复制消息"}
+          title={createdAt ? `复制消息 · ${formatShortTime(createdAt)}` : "复制消息"}
+          className={BUBBLE_ACTION}
+        >
+          {copied ? <Check className="size-3.5 text-[var(--status-ok)]" /> : <Copy className="size-3.5" />}
+        </button>
+      </div>
+      <div
+        className="bubble bubble-user thinking-prose max-w-[78%] whitespace-pre-wrap text-[15px] leading-[1.62]"
+        title={createdAt ? formatShortTime(createdAt) : undefined}
+      >
+        {text}
+      </div>
     </div>
   );
 }
@@ -731,6 +844,23 @@ export function TurnItem({
     (r) => !(r.approval_id && approvalIds.has(r.approval_id)) && !failedTaskTexts.has((r.preview_text ?? r.text).trim())
   );
 
+  const renderApproval = (approval: HeldApproval) => {
+    const ownerId = approval.parent_task_id ?? approval.task_id;
+    const owner = taskList.find((item) => item.task_id === ownerId);
+    const patchIndex = owner?.artifact_paths?.findIndex((path) => path.split("/").at(-1) === `${ownerId}_changes.patch`) ?? -1;
+    return (
+      <div key={approval.task_id} id={`task-approval-${approval.task_id}`} tabIndex={-1} className="rounded-[22px]">
+        <ApprovalGateCard
+          approval={approval}
+          showRequest={!turn.userText?.trim() || !approval.user_request.trim().endsWith(turn.userText.trim())}
+          onResolve={resolveApproval}
+          hasPatch={patchIndex >= 0}
+          onViewPatch={patchIndex >= 0 ? () => openSpecialistTask(ownerId, patchIndex) : undefined}
+        />
+      </div>
+    );
+  };
+
   const hasAgentContent =
     recalledHabits.length > 0 ||
     Boolean(turn.plasticity?.length) ||
@@ -751,12 +881,7 @@ export function TurnItem({
     >
       {turn.userText && (
         <div className="flex flex-col items-end gap-1.5">
-          <div
-            className="bubble bubble-user max-w-[78%] whitespace-pre-wrap text-[15px] leading-[22px]"
-            title={turn.userCreatedAt ? formatShortTime(turn.userCreatedAt) : undefined}
-          >
-            {turn.userText}
-          </div>
+          <UserMessageBubble text={turn.userText} createdAt={turn.userCreatedAt} />
           {turn.attachments && turn.attachments.length > 0 && (
             <div className="flex max-w-[78%] flex-wrap justify-end gap-1.5">
               {turn.attachments.map((att, idx) => (
@@ -841,7 +966,7 @@ export function TurnItem({
           {(turn.thinkingText || turn.streamingThinking) && (
             <SupervisorThinkingBlock
               text={turn.thinkingText || turn.streamingThinking || ""}
-              streaming={Boolean(turn.pending && !displayedText)}
+              streaming={Boolean(turn.pending)}
             />
           )}
 
@@ -854,7 +979,7 @@ export function TurnItem({
               createdAt={turn.replyCreatedAt}
               metrics={turn.metrics}
             />
-          ) : turn.pending ? (
+          ) : turn.pending && !turn.thinkingText && !turn.streamingThinking ? (
             <div className="bubble bubble-agent inline-flex items-center" role="status" aria-label="正在思考">
               <span className="typing-dots" aria-hidden="true"><span /><span /><span /></span>
             </div>
@@ -864,21 +989,26 @@ export function TurnItem({
             <SpecialistInlineCard key={item.task_id} task={item} turn={turn} />
           ))}
 
-          {approvalList.map((approval) => {
-            const ownerId = approval.parent_task_id ?? approval.task_id;
-            const owner = taskList.find((item) => item.task_id === ownerId);
-            const patchIndex = owner?.artifact_paths?.findIndex((path) => path.split("/").at(-1) === `${ownerId}_changes.patch`) ?? -1;
-            return (
-              <div key={approval.task_id} id={`task-approval-${approval.task_id}`} tabIndex={-1}>
-                <ApprovalGateCard
-                  approval={approval}
-                  onResolve={resolveApproval}
-                  hasPatch={patchIndex >= 0}
-                  onViewPatch={patchIndex >= 0 ? () => openSpecialistTask(ownerId, patchIndex) : undefined}
-                />
-              </div>
-            );
-          })}
+          <DecidedApprovals
+            approvals={approvalList.filter((item) => getApprovalStatus(item) !== "pending")}
+            renderCard={renderApproval}
+          />
+          <AnimatePresence initial={false}>
+            {approvalList
+              .filter((item) => getApprovalStatus(item) === "pending")
+              .map((approval) => (
+                <motion.div
+                  key={approval.task_id}
+                  initial={{ height: 0, opacity: 0 }}
+                  animate={{ height: "auto", opacity: 1, transitionEnd: { overflow: "visible" } }}
+                  exit={{ height: 0, opacity: 0, overflow: "hidden", pointerEvents: "none" }}
+                  transition={{ duration: 0.24, ease: [0.4, 0, 0.2, 1] }}
+                  style={{ overflow: "hidden" }}
+                >
+                  {renderApproval(approval)}
+                </motion.div>
+              ))}
+          </AnimatePresence>
 
           {visibleExtraReplies.map((reply) => (
             <MarkdownReplyBlock

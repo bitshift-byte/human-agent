@@ -16,14 +16,14 @@ import { ArtifactGallery } from "@/components/chat/ArtifactGallery";
 import {
   ElapsedTime,
   STATUS,
-  TIMELINE_STATUS,
   getAutomaticStep,
   getLegacyTimeline,
   getTaskResult,
 } from "@/components/chat/specialistHelpers";
+import { StepTimeline } from "@/components/chat/StepTimeline";
 import { MarkdownView } from "@/components/ui/MarkdownView";
-import { Badge, Button } from "@/components/ui/primitives";
-import { cn, formatShortTime } from "@/lib/utils";
+import { ActionTooltip, Badge, Button } from "@/components/ui/primitives";
+import { cn } from "@/lib/utils";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import type { ActiveTaskItem, ConversationTurn, TaskFeedItem, TaskStep } from "@/types/neural";
 
@@ -31,14 +31,118 @@ const NO_STEPS: TaskStep[] = [];
 const NO_FEED: TaskFeedItem[] = [];
 const NO_ARTIFACTS: string[] = [];
 
-const AUTO_CLOSE_STATUSES = new Set(["completed", "cancelled", "rejected", "interrupted"]);
+const AUTO_CLOSE_STATUSES = new Set(["completed", "cancelled", "rejected", "interrupted", "needs_input"]);
 
 function isTaskActive(status: string): boolean {
-  return status === "running" || status === "held" || status === "needs_input";
+  return status === "running" || status === "held";
 }
 
 function summarizeLine(text: string): string {
-  return text.split(/\r?\n/, 1)[0].replace(/^\s*#{1,6}\s+/, "").trim();
+  const lines = text
+    .split(/\r?\n/)
+    .map((line) =>
+      line
+        .replace(/^\s*(?:#{1,6}\s+|[-*•]\s+)/, "")
+        .replace(/!\[([^\]]*)\]\([^)]*\)/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/`([^`]+)`/g, "$1")
+        .replace(/(\*\*|__|~~|\*)/g, "")
+        .trim()
+    )
+    .filter(Boolean);
+  if (!lines.length) return "";
+  const first = lines[0];
+  if (first.endsWith("：") && lines.length > 1) {
+    return `${first}${lines[1]}`;
+  }
+  if (first.endsWith(":") && lines.length > 1) {
+    return `${first} ${lines[1]}`;
+  }
+  return first;
+}
+
+function SpecialistThinkingBlock({
+  text,
+  active,
+}: {
+  text: string;
+  active: boolean;
+}) {
+  const [open, setOpen] = useState(active);
+  const userToggledRef = useRef(false);
+  const prevActiveRef = useRef(active);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const prev = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (!prev && active && !userToggledRef.current) {
+      setOpen(true);
+    } else if (prev && !active && !userToggledRef.current) {
+      setOpen(false);
+    }
+  }, [active]);
+
+  useEffect(() => {
+    if (active && open && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [active, open, text]);
+
+  return (
+    <section
+      aria-label="思考过程"
+      className="overflow-hidden rounded-2xl bg-[var(--bg-surface)]"
+    >
+      <button
+        type="button"
+        aria-expanded={open}
+        onClick={() => {
+          userToggledRef.current = true;
+          setOpen((v) => !v);
+        }}
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
+      >
+        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
+          <Brain
+            className={cn(
+              "size-3.5 text-[var(--accent-primary)]",
+              active && "motion-safe:animate-pulse"
+            )}
+            aria-hidden="true"
+          />
+          <span className={cn(active && "text-shimmer")}>
+            {active ? "正在思考…" : "思考过程"}
+          </span>
+          <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+            · {text.length} 字
+          </span>
+        </span>
+        <ChevronDown
+          className={cn("size-3.5 text-[var(--fg-muted)] transition-transform duration-150", open && "rotate-180")}
+          aria-hidden="true"
+        />
+      </button>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.16, ease: "easeOut" }}
+            className="overflow-hidden border-t border-[var(--border-subtle)]"
+          >
+            <div
+              ref={scrollRef}
+              className="thinking-prose my-2.5 ml-3.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words border-l-2 border-[var(--border-subtle)] pl-3 pr-3.5 text-[12.5px] leading-[1.72] text-[var(--fg-secondary)]"
+            >
+              {text}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </section>
+  );
 }
 
 export function SpecialistInlineCard({
@@ -66,7 +170,19 @@ export function SpecialistInlineCard({
   const userToggledRef = useRef(false);
   const autoCloseTimerRef = useRef<number | null>(null);
   const timelineScrollRef = useRef<HTMLDivElement | null>(null);
-  const thinkingScrollRef = useRef<HTMLDivElement | null>(null);
+  const answerScrollRef = useRef<HTMLDivElement | null>(null);
+  const [answerOpenOverride, setAnswerOpenOverride] = useState<boolean | null>(null);
+
+  const hasSeparateBelowReply = Boolean(
+    turn.extraReplies?.some(
+      (reply) =>
+        reply.task_id === task.task_id &&
+        !reply.approval_id &&
+        Boolean((reply.preview_text ?? reply.text).trim())
+    )
+  );
+  const hasSeparateBelowReplyRef = useRef(hasSeparateBelowReply);
+  hasSeparateBelowReplyRef.current = hasSeparateBelowReply;
 
   useEffect(() => {
     const prev = prevStatusRef.current;
@@ -85,13 +201,16 @@ export function SpecialistInlineCard({
       userToggledRef.current = false;
       setExpanded(true);
     } else if (wasActive && AUTO_CLOSE_STATUSES.has(task.status)) {
+      if (task.status === "completed" && !hasSeparateBelowReplyRef.current) {
+        return;
+      }
       userToggledRef.current = false;
       autoCloseTimerRef.current = window.setTimeout(() => {
         autoCloseTimerRef.current = null;
-        if (!userToggledRef.current) {
+        if (!userToggledRef.current && (task.status !== "completed" || hasSeparateBelowReplyRef.current)) {
           setExpanded(false);
         }
-      }, 350);
+      }, 1200);
     }
   }, [task.status]);
 
@@ -133,7 +252,12 @@ export function SpecialistInlineCard({
   const draftText = resultText ? "" : drafts?.[currentStep?.step_id ?? ""] ?? "";
   const displayedAnswer = resultText || draftText;
   const isAnswerStreaming = Boolean(!resultText && draftText && running);
-  const replyAlreadyShownBelow = Boolean(
+  const toolStepCount = useMemo(
+    () => entries.filter((entry) => entry.kind !== "note").length,
+    [entries]
+  );
+  const displayedStepCount = toolStepCount > 0 ? toolStepCount : entries.length;
+  const isIdenticalToBelowReply = Boolean(
     !running &&
       !currentStep &&
       task.status !== "failed" &&
@@ -145,6 +269,7 @@ export function SpecialistInlineCard({
           (reply.preview_text ?? reply.text).trim() === displayedAnswer.trim()
       )
   );
+  const answerOpen = answerOpenOverride ?? true;
 
   const thinkingText = currentStep
     ? liveThinking?.[currentStep.step_id] || task.step_thinking?.[currentStep.step_id] || ""
@@ -169,15 +294,17 @@ export function SpecialistInlineCard({
   }, [expanded, running, entries.length, entries.at(-1)?.status]);
 
   useEffect(() => {
-    if (!expanded || !running || !thinkingText) return;
-    if (thinkingScrollRef.current) {
-      thinkingScrollRef.current.scrollTop = thinkingScrollRef.current.scrollHeight;
+    if (!expanded || !answerOpen || !isAnswerStreaming) return;
+    if (answerScrollRef.current) {
+      answerScrollRef.current.scrollTop = answerScrollRef.current.scrollHeight;
     }
-  }, [expanded, running, thinkingText]);
+  }, [expanded, answerOpen, isAnswerStreaming, displayedAnswer]);
 
-  const latestTool = running ? feed.at(-1) : undefined;
-  const headerSummary = latestTool
-    ? [latestTool.title, latestTool.detail].filter(Boolean).join(" · ")
+  const latestEntry = running ? feed.at(-1) : undefined;
+  const headerSummary = latestEntry
+    ? latestEntry.kind === "note"
+      ? summarizeLine(latestEntry.text || "") || "正在说明"
+      : [latestEntry.title, latestEntry.detail].filter(Boolean).join(" · ")
     : task.status === "completed"
     ? summarizeLine(task.one_line_status || taskResult) || "已完成"
     : summarizeLine(task.one_line_status) || statusMeta.label;
@@ -227,9 +354,6 @@ export function SpecialistInlineCard({
     }
   };
 
-  const hasThinkingFallback =
-    !thinkingText && running && !displayedAnswer && Boolean(task.one_line_status);
-
   return (
     <section
       data-specialist-task-id={task.task_id}
@@ -240,12 +364,12 @@ export function SpecialistInlineCard({
       )}
     >
       {/* Actions sit outside the toggle: a button cannot contain buttons. */}
-      <div className="flex w-full min-w-0 items-center gap-1 pr-3 transition-colors hover:bg-[var(--bg-hover)]">
+      <div className="flex w-full min-w-0 items-center gap-1 pr-3">
         <button
           type="button"
           aria-expanded={expanded}
           onClick={toggleExpanded}
-          className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 py-2.5 pl-3 pr-1 text-left focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-3 rounded-l-[22px] py-2.5 pl-3 pr-2 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
         >
           <span className="grid size-10 shrink-0 place-items-center rounded-[10px] bg-[var(--bg-container-high)]">
             {statusIcon}
@@ -264,6 +388,9 @@ export function SpecialistInlineCard({
             </span>
             <span className="flex min-w-0 items-center gap-2 text-[13px] leading-[18px] text-[var(--fg-secondary)]">
               <span className="min-w-0 truncate">{headerSummary}</span>
+              {!expanded && entries.length > 0 && (
+                <span className="shrink-0 tabular-nums text-[var(--fg-muted)]">{displayedStepCount} 步</span>
+              )}
               {!expanded && displayedPaths.length > 0 && (
                 <span className="shrink-0 tabular-nums text-[var(--status-ok-ink)]">{displayedPaths.length} 份产物</span>
               )}
@@ -277,7 +404,7 @@ export function SpecialistInlineCard({
               type="button"
               aria-label="停止任务"
               onClick={(e) => void stopTask(e)}
-              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--status-danger-soft)] px-3 text-xs font-medium text-[var(--status-danger-ink)] transition hover:brightness-95"
+              className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1.5 rounded-full bg-[var(--bg-container-high)] px-3 text-xs font-medium transition hover:brightness-95 dark:hover:brightness-125"
             >
               <Square className="h-2.5 w-2.5 fill-current" />
               <span>{stopping ? "停止中" : "停止"}</span>
@@ -294,15 +421,16 @@ export function SpecialistInlineCard({
             </button>
           )}
 
-          <button
-            type="button"
-            title="在右侧工作台展开"
-            aria-label="在右侧工作台展开"
-            onClick={() => openSpecialistTask(task.task_id)}
-            className="hidden size-7 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] sm:grid"
-          >
-            <PanelRightOpen className="size-3.5" aria-hidden="true" />
-          </button>
+          <ActionTooltip label="在右侧工作台展开" side="top">
+            <button
+              type="button"
+              aria-label="在右侧工作台展开"
+              onClick={() => openSpecialistTask(task.task_id)}
+              className="hidden size-7 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] sm:grid"
+            >
+              <PanelRightOpen className="size-3.5" aria-hidden="true" />
+            </button>
+          </ActionTooltip>
 
           <button
             type="button"
@@ -381,35 +509,11 @@ export function SpecialistInlineCard({
               )}
 
               {/* Thinking / Reasoning Block */}
-              {(thinkingText || hasThinkingFallback) && (
-                <section
-                  aria-label="思考过程"
-                  className="rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3 space-y-1.5"
-                >
-                  <div className="flex items-center justify-between gap-2 text-[11px]">
-                    <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
-                      <Brain
-                        className={cn(
-                          "size-3.5 text-[var(--accent-primary)]",
-                          running && !displayedAnswer && "motion-safe:animate-pulse"
-                        )}
-                        aria-hidden="true"
-                      />
-                      <span>{running && !displayedAnswer ? "正在思考…" : "思考过程"}</span>
-                    </span>
-                    {thinkingText && (
-                      <span className="font-mono text-[10px] text-[var(--fg-muted)] tabular-nums">
-                        {thinkingText.length} 字
-                      </span>
-                    )}
-                  </div>
-                  <div
-                    ref={thinkingScrollRef}
-                    className="max-h-44 overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--fg-secondary)]"
-                  >
-                    {thinkingText || task.one_line_status}
-                  </div>
-                </section>
+              {thinkingText && (
+                <SpecialistThinkingBlock
+                  text={thinkingText}
+                  active={running && !displayedAnswer}
+                />
               )}
 
               {/* Follow-up & Supervisor review timeline */}
@@ -443,91 +547,53 @@ export function SpecialistInlineCard({
               {entries.length > 0 && (
                 <section
                   aria-label="执行步骤"
-                  className="rounded-2xl bg-[var(--bg-surface)] px-3.5 py-3 space-y-2"
+                  className="rounded-2xl bg-[var(--bg-surface)] px-3.5 py-2.5"
                 >
-                  <div className="flex items-center justify-between text-[11px]">
-                    <h4 className="font-semibold text-[var(--fg-primary)]">
-                      {feed.length > 0 ? "执行步骤" : "执行记录"}
-                    </h4>
-                    <span className="font-mono text-[10px] tabular-nums text-[var(--fg-muted)]">
-                      {entries.length} 步
-                    </span>
-                  </div>
                   <div
                     ref={timelineScrollRef}
-                    className="max-h-60 overflow-y-auto pr-1"
+                    className="max-h-64 overflow-y-auto pr-1"
                   >
-                    <ol className="space-y-0">
-                      {entries.map(({ id, status, title, detail, ts }, index) => {
-                        const { label, Icon, color } = TIMELINE_STATUS[status];
-                        const time = formatShortTime(ts);
-                        return (
-                          <li key={id} className="relative flex min-w-0 gap-2.5 pb-2.5 last:pb-0">
-                            <div className="flex flex-col items-center">
-                              <span
-                                className={cn(
-                                  "relative z-10 flex size-5 shrink-0 items-center justify-center rounded-full border font-mono text-[10px] tabular-nums",
-                                  status === "running"
-                                    ? "border-[var(--accent-primary-container)] bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
-                                    : status === "done"
-                                    ? "border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)]"
-                                    : status === "error"
-                                    ? "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)]"
-                                    : "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-secondary)]"
-                                )}
-                              >
-                                {status === "running" || status === "error" ? (
-                                  <Icon className={cn("size-3", color)} aria-hidden="true" />
-                                ) : (
-                                  <span>{index + 1}</span>
-                                )}
-                              </span>
-                              {index < entries.length - 1 && (
-                                <div className="my-0.5 w-px flex-1 bg-[var(--border-subtle)]" aria-hidden="true" />
-                              )}
-                            </div>
-                            <div className="min-w-0 flex-1 space-y-0.5 pt-0.5 [overflow-wrap:anywhere]">
-                              <div className="flex items-baseline justify-between gap-2">
-                                <p className="min-w-0 text-[11.5px] font-medium leading-snug text-[var(--fg-primary)]">
-                                  <span className="sr-only">{label}，</span>
-                                  {title}
-                                </p>
-                                {time && (
-                                  <time
-                                    dateTime={ts}
-                                    className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--fg-muted)]"
-                                  >
-                                    {time}
-                                  </time>
-                                )}
-                              </div>
-                              {detail && detail !== title && (
-                                <div className="rounded-md bg-[var(--bg-sidebar)] px-2 py-1 font-mono text-[10.5px] leading-relaxed text-[var(--fg-secondary)] whitespace-pre-wrap">
-                                  {detail}
-                                </div>
-                              )}
-                            </div>
-                          </li>
-                        );
-                      })}
-                    </ol>
+                    <StepTimeline
+                      entries={entries}
+                      headerTitle={feed.length > 0 ? "执行步骤" : "执行记录"}
+                    />
                   </div>
                 </section>
               )}
 
-              {/* Model Live Streaming / Final Output */}
-              {displayedAnswer && !replyAlreadyShownBelow && (
+              {/* Model Live Streaming / Final Output inside the specialist card */}
+              {displayedAnswer && (
                 <section
-                  aria-label="模型回答"
+                  aria-label="专员回答"
                   className="overflow-hidden rounded-2xl bg-[var(--bg-surface)]"
                 >
-                  <div className="flex items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3 py-1.5 text-[11px]">
-                    <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--fg-primary)]">
-                      <span>{isAnswerStreaming ? "模型回答（生成中）" : currentStep ? "步骤输出" : "模型回答"}</span>
+                  <div className="flex items-center justify-between gap-2 px-3.5 py-2.5 text-xs">
+                    <button
+                      type="button"
+                      aria-expanded={answerOpen}
+                      onClick={() => setAnswerOpenOverride(!answerOpen)}
+                      className={cn(
+                        "flex min-w-0 flex-1 cursor-pointer items-center gap-1.5 text-left font-medium focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]",
+                        isAnswerStreaming ? "text-[var(--fg-primary)]" : "text-[var(--fg-secondary)]"
+                      )}
+                    >
+                      <span>
+                        {isAnswerStreaming
+                          ? "专员回答（生成中）"
+                          : currentStep
+                          ? "步骤输出"
+                          : isIdenticalToBelowReply
+                          ? "专员回答（已同步至下方回复）"
+                          : "专员回答"}
+                      </span>
                       {isAnswerStreaming && (
                         <span className="h-1.5 w-1.5 rounded-full bg-[var(--accent-primary)] motion-safe:animate-pulse" aria-hidden="true" />
                       )}
-                    </span>
+                      <ChevronDown
+                        className={cn("size-3.5 text-[var(--fg-muted)] transition-transform duration-150", answerOpen && "rotate-180")}
+                        aria-hidden="true"
+                      />
+                    </button>
                     <Button
                       type="button"
                       variant="ghost"
@@ -543,14 +609,26 @@ export function SpecialistInlineCard({
                       <span>{copiedOutput ? "已复制" : "复制"}</span>
                     </Button>
                   </div>
-                  <div className="max-h-96 overflow-y-auto px-3.5 py-2.5">
-                    <MarkdownView
-                      text={displayedAnswer}
-                      variant="compact"
-                      streaming={isAnswerStreaming}
-                      allowImages={false}
-                    />
-                  </div>
+                  <AnimatePresence initial={false}>
+                    {answerOpen && (
+                      <motion.div
+                        initial={{ height: 0, opacity: 0 }}
+                        animate={{ height: "auto", opacity: 1 }}
+                        exit={{ height: 0, opacity: 0 }}
+                        transition={{ duration: 0.16, ease: "easeOut" }}
+                        className="overflow-hidden border-t border-[var(--border-subtle)]"
+                      >
+                        <div ref={answerScrollRef} className="max-h-96 overflow-y-auto px-3.5 py-2.5">
+                          <MarkdownView
+                            text={displayedAnswer}
+                            variant="compact"
+                            streaming={isAnswerStreaming}
+                            allowImages={false}
+                          />
+                        </div>
+                      </motion.div>
+                    )}
+                  </AnimatePresence>
                 </section>
               )}
 
@@ -570,7 +648,7 @@ export function SpecialistInlineCard({
               )}
 
               {/* Minimal waiting placeholder when no steps/thinking/output yet */}
-              {!entries.length && !displayedAnswer && !thinkingText && !hasThinkingFallback && !displayedPaths.length && (
+              {!entries.length && !displayedAnswer && !thinkingText && !displayedPaths.length && (
                 <p className="py-1 text-[11.5px] text-[var(--fg-muted)]">
                   {task.one_line_status || (running ? "专员正在准备执行…" : "暂无详细执行记录")}
                 </p>

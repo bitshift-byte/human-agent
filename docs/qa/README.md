@@ -82,3 +82,31 @@
 当前功能和设计目标都按各自唯一 ID 汇总。两组分别满足 `总数 = PASS + FAIL + BLOCKED + GAP + NA + NOT_RUN`。当前功能组 GAP 应为 0。执行率按 `(PASS + FAIL) ÷ (总数 − NA)`，已执行通过率按 `PASS ÷ (PASS + FAIL)`。分母为 0 时填“无可计算样本”。同时展示阻塞、未实现、未执行的绝对数量。457 条自动化方法和模型评测场景分别列出，不与上述分母相加，不把重复跑算作新增通过。
 
 建议按测试证据给出结论。存在未关闭 S0、S1 或核心审批/数据隔离失败时建议暂缓。关键 P0 或目标平台证据缺失时写“证据不足”，分别说明哪些环境已验证。其余可按实际覆盖写“限定范围通过”或“通过”，注明依据和未关闭事项。这是测试包的建议口径，未替项目设立发布政策。
+
+## 2026-12-23 开源基准修复与跨模块架构说明
+
+详见 [oss-benchmark-report.md](oss-benchmark-report.md)（24 题全通过，同模型对比 Claude Code / OpenCode / Codex）。本轮跨模块变更边界如下：
+
+- **入口与责任边界**：
+  - `bootstrap/app.py` 统一将 `brain.db`、`memory.db`、`shadow.db` 及其 `-wal/-shm/-journal` 纳入 `protected_paths` 与 `WorktreeManager.managed_paths`；默认开启 `HUMAN_AGENT_FAST_REVIEW=1`（设 `0` 可关闭）。
+  - `adapters/subagent_runtime/command_sandbox/native_os.py` 与 `workspace.py` 负责 OS 级命令隔离与受保护文件边界；Linux 按线程（`ps -eLo ruid=`）计算 `RLIMIT_NPROC`，macOS Seatbelt 保持 `(deny process-fork)` 仅追加提示。
+  - `adapters/subagent_runtime/langgraph_runner/`（`runner.py`、`evidence.py`、`code_runtime.py`）负责精确 `source_needed` 自动确认（`code_change` 免冗余 `confirm_task_source`）、瞬态 EOF 重试、步数预算软着陆与错误轨迹保留、`code_change_verification`（写入后有效通过测试提取）、不可变快照复验与 1 次工作树内自修复。
+  - `adapters/subagent_runtime/builtin_tools/`（`toolset.py`、`structured_edits.py`）提供 `max_depth=1..3` 目录树、进程内零拷贝 `rg_search`、`1~250` 行 / `12000` 字符切片与带行号/匹配次数的补丁失败提示。
+  - `core/cognition/delivery.py` 与 `core/supervisor/organ_review.py` 保持既有验收与快速直出契约，支持 `.html/.svg/.py/.yaml` 与多文件 `document_readbacks`；`adapters/llm/openai_compat/prompt_codec.py` 区分已知文件接力（`dispatch_plan`）与开放式目录盘点（`dispatch_organ`）。
+- **失败行为与旧数据兼容**：所有修复均为向后兼容的增量调整，不改动 SQLite 表结构，不放宽 AST 架构门禁及安全测试；Linux `bwrap` 线程预算已在单测覆盖，Linux 实机复验仍待补跑。
+- **验证命令**：
+  - `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`
+  - `env -u OPENAI_API_KEY .venv/bin/python scripts/eval_harness.py --mode offline`
+  - `.venv/bin/python scripts/eval_oss_benchmarks.py --agent human_agent --suite all24`
+
+## 2026-12-24 专员过程说明持久化与回答可见性
+
+- **入口与责任边界**：
+  - `adapters/subagent_runtime/langgraph_runner/runner.py` 与 `adapters/subagent_runtime/cli_runner/runtime.py` 在发起工具调用前将已流式生成的可见中间说明（剔除 `<think>` 并经 `sanitize_deliverable_text` 脱敏，上限 1200 字）发出为 `kind: "note"`；LangGraph 侧随后调用 `reset_draft()` 避免与实时草稿框重复，CLI 侧仅维护内部缓冲不额外发送 `text_delta` reset。
+  - `core/supervisor/dispatch_coordinator.py` 将 `note` 写入 `ActiveTaskItem.feed`（`contracts/decision_models.py` 保留上限从 40 提升至 60，并在合并更新时保留 `text`）。
+  - `dashboard/api/workspace.py`（`display_tool_step`）对 `note` 单独做 `sanitize_tool_preview` 投影；`dashboard/api/server.py`（`_project_task_stream`）将其持久化到 SQLite `workspace_turns`，刷新/重放可完整恢复。
+  - `web/src/components/chat/StepTimeline.tsx` 与 `SpecialistInlineCard.tsx` 在执行时间线中交错渲染 `kind: "note"` 的专员说明（不计入工具步数），压缩步骤列表高度（`max-h-64`），默认展开「专员回答」并在流式输出时自动滚到底部；无独立下方回复时完成态保持卡片展开。
+- **失败行为与旧数据兼容**：不含 `kind: "note"` 的旧 SQLite 记录继续走原 `tool` 分支渲染；`note` 文本为空时直接丢弃。
+- **验证命令**：
+  - `cd web && npm run typecheck && npm run build`
+  - `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`

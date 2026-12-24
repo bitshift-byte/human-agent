@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -10,7 +11,7 @@ import time
 from typing import Any, Callable
 
 import httpx
-from openai import APIError, AsyncOpenAI
+from openai import APIConnectionError, APIError, AsyncOpenAI, InternalServerError, RateLimitError
 from openai.types.chat import ChatCompletion, ChatCompletionMessage
 from openai.types.chat.chat_completion import Choice
 from pydantic import ValidationError
@@ -435,61 +436,81 @@ class OpenAICompatClient:
 
     async def _complete(self, messages: list[dict], tools: list[dict], draft: _DraftStream | None) -> ChatCompletion:
         assert self._client is not None
-        params = {"model": self._model, "messages": messages, "temperature": 0.2}
+        params: dict[str, Any] = {"model": self._model, "messages": messages, "temperature": 0.2}
+        effort = os.getenv("HUMAN_AGENT_DECIDE_REASONING_EFFORT", "").strip().lower()
+        if effort in {"minimal", "low", "medium", "high"}:
+            params["reasoning_effort"] = effort
         if tools:
             params.update(tools=tools, tool_choice="auto")
         if metered():
             return await self._client.with_options(max_retries=0).chat.completions.create(**params)
         if draft is None:
             return await self._client.chat.completions.create(**params)
-        texts: list[str] = []
-        calls: dict[int, dict] = {}
-        finish: str | None = None
-        refusal: str | None = None
-        usage_dict: dict[str, Any] | None = None
-        think_filter = TaskTextFilter()
-        stream = await self._client.chat.completions.create(**params, stream=True)
-        async for chunk in stream:
-            if getattr(chunk, "usage", None) is not None:
-                usage_dict = _extract_usage(chunk)
-            if not chunk.choices:
-                continue
-            choice = chunk.choices[0]
-            delta = choice.delta
-            if choice.finish_reason:
-                finish = choice.finish_reason
-            if getattr(delta, "refusal", None):
-                refusal = (refusal or "") + delta.refusal
-            reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
-            if isinstance(reasoning, str) and reasoning:
-                draft.thinking(reasoning)
-            if delta.tool_calls:
-                if not calls:
-                    # Text sent beside a tool call is never shown as the reply; drop the draft.
-                    texts.clear()
-                    think_filter.reset()
-                    draft.reset()
-                for part in delta.tool_calls:
-                    slot = calls.setdefault(
-                        part.index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
-                    )
-                    slot["id"] = part.id or slot["id"]
-                    if part.function:
-                        slot["function"]["name"] += part.function.name or ""
-                        slot["function"]["arguments"] += part.function.arguments or ""
-            elif delta.content and not calls:
-                visible, inline_thinking = think_filter.feed_parts(delta.content)
-                if inline_thinking:
-                    draft.thinking(inline_thinking)
-                if visible:
-                    texts.append(visible)
-                    draft.text(visible)
-        if not calls and (tail := think_filter.finish()):
-            texts.append(tail)
-            draft.text(tail)
-        draft.flush_thinking()
-        draft.flush()
-        return _assemble_completion(texts, calls, finish, refusal, usage_dict)
+        delays = (0.8, 2.0)
+        for attempt in range(3):
+            texts: list[str] = []
+            calls: dict[int, dict] = {}
+            finish: str | None = None
+            refusal: str | None = None
+            usage_dict: dict[str, Any] | None = None
+            think_filter = TaskTextFilter()
+            try:
+                stream = await self._client.chat.completions.create(**params, stream=True)
+                async for chunk in stream:
+                    if getattr(chunk, "usage", None) is not None:
+                        usage_dict = _extract_usage(chunk)
+                    if not chunk.choices:
+                        continue
+                    choice = chunk.choices[0]
+                    delta = choice.delta
+                    if choice.finish_reason:
+                        finish = choice.finish_reason
+                    if getattr(delta, "refusal", None):
+                        refusal = (refusal or "") + delta.refusal
+                    reasoning = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+                    if isinstance(reasoning, str) and reasoning:
+                        draft.thinking(reasoning)
+                    if delta.tool_calls:
+                        if not calls:
+                            # Text sent beside a tool call is never shown as the reply; drop the draft.
+                            texts.clear()
+                            think_filter.reset()
+                            draft.reset()
+                        for part in delta.tool_calls:
+                            slot = calls.setdefault(
+                                part.index, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}},
+                            )
+                            slot["id"] = part.id or slot["id"]
+                            if part.function:
+                                slot["function"]["name"] += part.function.name or ""
+                                slot["function"]["arguments"] += part.function.arguments or ""
+                    elif delta.content and not calls:
+                        visible, inline_thinking = think_filter.feed_parts(delta.content)
+                        if inline_thinking:
+                            draft.thinking(inline_thinking)
+                        if visible:
+                            texts.append(visible)
+                            draft.text(visible)
+                if not calls and (tail := think_filter.finish()):
+                    texts.append(tail)
+                    draft.text(tail)
+                draft.flush_thinking()
+                draft.flush()
+                return _assemble_completion(texts, calls, finish, refusal, usage_dict)
+            except (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError,
+                    APIConnectionError, RateLimitError, InternalServerError, APIError) as exc:
+                msg = str(exc).casefold()
+                status = getattr(exc, "status_code", None)
+                transient = isinstance(
+                    exc, (httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectError,
+                          APIConnectionError, RateLimitError, InternalServerError)
+                ) or status in {429, 500, 502, 503, 504} or any(
+                    m in msg for m in ("unexpected eof", "connection lost", "server disconnected")
+                )
+                if attempt >= 2 or not transient or texts or calls:
+                    raise
+                draft.reset()
+                await asyncio.sleep(delays[min(attempt, len(delays) - 1)])
 
     async def decide(self, desktop: DesktopSnapshot) -> BrainDecision:
         scope = (

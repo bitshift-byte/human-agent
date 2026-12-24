@@ -572,6 +572,16 @@ class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.history.search_workspace_turns(query="KJ-5087")[0]["artifact_paths"], ["data/logs/audit.md"])
         self.assertIn("KJ-5087", self.history.list_recent_session_summaries()[0].last_summary)
 
+    async def test_free_form_dispatch_line_is_not_recalled_as_an_answer(self):
+        await self.start(Model(lambda _: reply()))
+        turn = self.saved_turn("worded", "work", "审计项目", "我先翻一遍依赖清单，再核对许可证。")
+        turn.replies[0].dispatched_task_id = "audit"
+        turn.tasks = [ActiveTaskItem("audit", "overview", "检索专员", "检查完成", status="completed", final_text="验收号是 KJ-5087。")]
+        self.history.save_turn(turn)
+        hit = self.history.search_workspace_turns(query="审计")[0]
+        self.assertEqual(hit["assistant_reply_summary"], "验收号是 KJ-5087。")
+        self.assertEqual(self.history.search_workspace_turns(query="许可证"), [])
+
     async def test_interrupted_task_ack_is_not_indexed_after_restart(self):
         await self.start(Model(lambda _: reply()))
         turn = self.saved_turn("unfinished", "work", "扫描项目", "交给检索专员处理。")

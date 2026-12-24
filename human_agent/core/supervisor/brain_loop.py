@@ -181,7 +181,7 @@ class SupervisorBrain:
         if persisted_mode is not None:
             initial_mode = ApprovalMode(persisted_mode)
         else:
-            env_mode = os.getenv("HUMAN_AGENT_APPROVAL_MODE", "").strip().lower()
+            env_mode = os.getenv("HUMAN_AGENT_APPROVAL_MODE", "").strip().lower().replace("_", "-")
             if env_mode:
                 try:
                     initial_mode = ApprovalMode(env_mode)

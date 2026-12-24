@@ -1,6 +1,9 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { AnimatePresence, motion } from "motion/react";
 import {
   ArrowUp,
+  Check,
+  ChevronDown,
   Cpu,
   FileCode2,
   HelpCircle,
@@ -14,7 +17,8 @@ import {
 } from "lucide-react";
 import { useNeuralStore } from "@/store/useNeuralStore";
 import { cn, formatModelLabel } from "@/lib/utils";
-import type { ApprovalMode, TurnAttachment, WorkspaceFileItem } from "@/types/neural";
+import { useInView } from "@/lib/useInView";
+import type { ActiveTaskItem, ApprovalMode, TurnAttachment, WorkspaceFileItem } from "@/types/neural";
 
 const APPROVAL_MODE_OPTIONS: { value: ApprovalMode; label: string; hint: string }[] = [
   { value: "untrusted", label: "严格审批", hint: "写入、命令、合并、外联和高危操作全部需要人工批准" },
@@ -49,6 +53,58 @@ function formatFileSize(bytes: number): string {
   return `${(bytes / (1024 * 1024)).toFixed(1)} MB`;
 }
 
+function FloatingPill({ children }: { children: ReactNode }) {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 6 }}
+      animate={{ opacity: 1, y: 0 }}
+      exit={{ opacity: 0, y: 6 }}
+      transition={{ duration: 0.16, ease: [0.4, 0, 0.2, 1] }}
+      className="glass pointer-events-auto inline-flex max-w-full items-center rounded-full text-xs"
+    >
+      {children}
+    </motion.div>
+  );
+}
+
+/** Stands in for the task card only while that card is scrolled out of view. */
+function RunningTaskPill({ task }: { task: ActiveTaskItem }) {
+  const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
+  const cancelTask = useNeuralStore((s) => s.cancelTask);
+  const cardInView = useInView(`[data-specialist-task-id="${CSS.escape(task.task_id)}"]`);
+  const latest = task.feed?.at(-1);
+  const latestStep = (latest?.kind === "note" ? (latest.text || latest.title) : latest?.title) || task.one_line_status;
+  return (
+    <AnimatePresence initial={false}>
+      {!cardInView && (
+        <FloatingPill key="pill">
+          <button
+            type="button"
+            onClick={() => openSpecialistTask(task.task_id)}
+            className="inline-flex h-8 min-w-0 cursor-pointer items-center gap-1.5 pl-3"
+            title="查看专员实况"
+          >
+            <Loader2 className="size-3 shrink-0 text-[var(--accent-primary)] motion-safe:animate-spin" aria-hidden="true" />
+            <span className="max-w-[120px] truncate font-medium">{task.organ_name}</span>
+            {latestStep && (
+              <span className="hidden max-w-[180px] truncate text-[var(--fg-muted)] sm:inline">{latestStep}</span>
+            )}
+          </button>
+          <button
+            type="button"
+            onClick={() => void cancelTask(task.task_id)}
+            aria-label={`停止 ${task.organ_name}`}
+            title="停止此任务"
+            className="mx-1.5 grid size-6 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]"
+          >
+            <Square className="size-2.5 fill-current" aria-hidden="true" />
+          </button>
+        </FloatingPill>
+      )}
+    </AnimatePresence>
+  );
+}
+
 export function Composer() {
   const [input, setInput] = useState("");
   const [attachments, setAttachments] = useState<TurnAttachment[]>([]);
@@ -57,16 +113,36 @@ export function Composer() {
   const [mentionQuery, setMentionQuery] = useState<string | null>(null);
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileItem[]>([]);
   const [selectedPopupIdx, setSelectedPopupIdx] = useState(0);
+  const [approvalMenuOpen, setApprovalMenuOpen] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const approvalMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!approvalMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (approvalMenuRef.current && !approvalMenuRef.current.contains(e.target as Node)) {
+        setApprovalMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setApprovalMenuOpen(false);
+      }
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [approvalMenuOpen]);
 
   const sendMessage = useNeuralStore((s) => s.sendMessage);
   const cancelTurn = useNeuralStore((s) => s.cancelTurn);
-  const cancelTask = useNeuralStore((s) => s.cancelTask);
   const uploadAttachment = useNeuralStore((s) => s.uploadAttachment);
   const searchWorkspaceFiles = useNeuralStore((s) => s.searchWorkspaceFiles);
-  const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
   const runSleepCycle = useNeuralStore((s) => s.runSleepCycle);
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
@@ -85,9 +161,11 @@ export function Composer() {
     (t) => t.status === "running"
   );
   const pendingApprovalsCount = heldApprovals.length;
+  const nextApprovalSelector = pendingApprovalsCount > 0 ? `#${CSS.escape(`task-approval-${heldApprovals[0].task_id}`)}` : null;
+  const approvalInView = useInView(nextApprovalSelector);
 
   const jumpToApproval = () => {
-    const first = document.querySelector<HTMLElement>('[data-approval-pending="true"]');
+    const first = nextApprovalSelector ? document.querySelector<HTMLElement>(nextApprovalSelector) : null;
     first?.scrollIntoView({ behavior: "smooth", block: "center" });
     first?.querySelector("button")?.focus({ preventScroll: true });
   };
@@ -302,57 +380,27 @@ export function Composer() {
   return (
     <div className="px-3 pb-2.5 sm:px-6">
       <div className="pointer-events-auto relative mx-auto max-w-3xl space-y-2">
-        {(runningTasks.length > 0 || pendingApprovalsCount > 0) && (
-          <div className="flex flex-wrap items-center gap-1.5 px-0.5">
-            {pendingApprovalsCount > 0 && (
-              <button
-                type="button"
-                onClick={jumpToApproval}
-                className="glass inline-flex h-8 cursor-pointer items-center gap-1.5 rounded-full px-3 text-xs font-medium text-[var(--status-danger-ink)] transition hover:brightness-95"
-              >
-                <ShieldAlert className="size-3 shrink-0" aria-hidden="true" />
-                <span>{pendingApprovalsCount} 项待确认 · 点击定位</span>
-              </button>
-            )}
-            {runningTasks.map((task) => {
-              const latestStep = task.feed?.at(-1)?.title || task.one_line_status;
-              return (
-                <div
-                  key={task.task_id}
-                  className="glass inline-flex h-8 max-w-full items-center gap-1.5 rounded-full pl-3 pr-1.5 text-xs text-[var(--fg-secondary)]"
+        <div className="pointer-events-none absolute inset-x-0 bottom-full z-10 mb-2 flex flex-wrap items-center gap-1.5 px-0.5">
+          <AnimatePresence initial={false}>
+            {pendingApprovalsCount > 0 && !approvalInView && (
+              <FloatingPill key="approval">
+                <button
+                  type="button"
+                  onClick={jumpToApproval}
+                  className="inline-flex h-8 cursor-pointer items-center gap-1.5 px-3 font-medium text-[var(--fg-primary)]"
                 >
-                  <button
-                    type="button"
-                    onClick={() => openSpecialistTask(task.task_id)}
-                    className="inline-flex min-w-0 items-center gap-1.5 hover:text-[var(--fg-primary)] cursor-pointer"
-                    title="查看专员实况"
-                  >
-                    <Loader2 className="h-3 w-3 shrink-0 animate-spin text-[var(--accent-primary)]" />
-                    <span className="max-w-[120px] truncate font-medium text-[var(--fg-primary)]">
-                      {task.organ_name}
-                    </span>
-                    {latestStep && (
-                      <span className="hidden max-w-[180px] truncate text-[var(--fg-muted)] sm:inline">
-                        {latestStep}
-                      </span>
-                    )}
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => void cancelTask(task.task_id)}
-                    aria-label={`停止 ${task.organ_name}`}
-                    title="停止此任务"
-                    className="grid size-6 shrink-0 place-items-center rounded-full text-[var(--fg-muted)] hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)] cursor-pointer"
-                  >
-                    <Square className="h-2.5 w-2.5 fill-current" />
-                  </button>
-                </div>
-              );
-            })}
-          </div>
-        )}
+                  <ShieldAlert className="size-3.5 shrink-0 text-[var(--status-warn)]" aria-hidden="true" />
+                  <span>{pendingApprovalsCount} 项等你确认</span>
+                </button>
+              </FloatingPill>
+            )}
+          </AnimatePresence>
+          {runningTasks.map((task) => (
+            <RunningTaskPill key={task.task_id} task={task} />
+          ))}
+        </div>
 
-                {activePopup && (
+        {activePopup && (
           <div className="absolute bottom-full left-0 right-0 z-30 glass mb-2 max-h-64 overflow-y-auto rounded-[22px] p-2">
             <div className="px-2 py-1 text-[10px] font-medium text-[var(--fg-muted)]">
               {activePopup === "slash" ? "快捷命令（↑↓ 选择 · Enter 确认）" : "引用工作区文件或专员（↑↓ 选择 · Enter 插入）"}
@@ -432,12 +480,12 @@ export function Composer() {
             if (e.target === e.currentTarget) textareaRef.current?.focus();
           }}
           className={cn(
-            "glass relative cursor-text overflow-hidden rounded-[30px] border border-transparent p-2.5 transition-[border-color,box-shadow] duration-150",
+            "glass relative cursor-text overflow-hidden rounded-[30px] p-2.5 transition-shadow duration-150 focus-within:shadow-[var(--shadow-composer-focus)]",
             dragging
-              ? "border-[var(--accent-primary)]"
+              ? "border border-[var(--accent-primary)]"
               : waitingInputTask
-              ? "border-[var(--status-warn)]/60"
-              : "focus-within:border-[var(--border-subtle)]"
+              ? "border border-[var(--border-strong)]"
+              : "border border-transparent"
           )}
         >
           {dragging && (
@@ -565,32 +613,85 @@ export function Composer() {
         </form>
 
         <div className="flex min-h-7 items-center justify-between gap-2 px-2 text-xs text-[var(--fg-muted)]">
-          <div
-            className={cn(
-              "relative inline-flex h-7 items-center rounded-full transition-colors hover:bg-[var(--bg-hover)]",
-              approvalMode === "never"
-                ? "text-[var(--status-danger-ink)]"
-                : approvalMode === "workspace-auto"
-                ? "text-[var(--status-warn-ink)]"
-                : "hover:text-[var(--fg-primary)]"
-            )}
-            title={APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.hint}
-          >
-            <Shield className="pointer-events-none ml-2 size-3 shrink-0 opacity-80" aria-hidden="true" />
-            <select
+          <div ref={approvalMenuRef} className="relative">
+            <button
+              type="button"
               aria-label="审批粒度"
+              aria-haspopup="listbox"
+              aria-expanded={approvalMenuOpen}
               data-testid="approval-mode-select"
-              value={approvalMode}
-              onChange={(e) => void setApprovalMode(e.target.value as ApprovalMode)}
-              className="h-full appearance-none bg-transparent rounded-full pl-1.5 pr-2.5 text-xs cursor-pointer focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
-              style={{ WebkitAppearance: "none", MozAppearance: "none", appearance: "none" }}
+              onClick={() => setApprovalMenuOpen((v) => !v)}
+              title={APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.hint}
+              className={cn(
+                "inline-flex h-7 cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]",
+                approvalMode === "never"
+                  ? "text-[var(--status-danger-ink)]"
+                  : approvalMode === "workspace-auto"
+                  ? "text-[var(--status-warn-ink)]"
+                  : "hover:text-[var(--fg-primary)]"
+              )}
             >
-              {APPROVAL_MODE_OPTIONS.map((opt) => (
-                <option key={opt.value} value={opt.value}>
-                  {opt.label}
-                </option>
-              ))}
-            </select>
+              <Shield className="size-3 shrink-0 opacity-80" aria-hidden="true" />
+              <span>{APPROVAL_MODE_OPTIONS.find((opt) => opt.value === approvalMode)?.label}</span>
+              <ChevronDown
+                className={cn("size-3 shrink-0 opacity-70 transition-transform duration-150", approvalMenuOpen && "rotate-180")}
+                aria-hidden="true"
+              />
+            </button>
+            <AnimatePresence>
+              {approvalMenuOpen && (
+                <motion.div
+                  role="listbox"
+                  aria-label="选择审批粒度"
+                  initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                  animate={{ opacity: 1, y: 0, scale: 1 }}
+                  exit={{ opacity: 0, y: 6, scale: 0.98 }}
+                  transition={{ duration: 0.14, ease: [0.4, 0, 0.2, 1] }}
+                  className="absolute bottom-full left-0 z-30 mb-2 w-72 rounded-[20px] bg-[var(--bg-surface)]/95 p-1.5 backdrop-blur-xl ring-1 ring-inset ring-[var(--glass-border)] shadow-[var(--shadow-dock)]"
+                >
+                  {APPROVAL_MODE_OPTIONS.map((opt) => {
+                    const selected = opt.value === approvalMode;
+                    return (
+                      <button
+                        key={opt.value}
+                        type="button"
+                        role="option"
+                        aria-selected={selected}
+                        onClick={() => {
+                          setApprovalMenuOpen(false);
+                          void setApprovalMode(opt.value);
+                        }}
+                        className={cn(
+                          "flex w-full cursor-pointer items-start justify-between gap-2.5 rounded-2xl px-3 py-2 text-left transition-colors hover:bg-[var(--bg-hover)]",
+                          selected && "bg-[var(--bg-hover)]"
+                        )}
+                      >
+                        <span className="min-w-0 space-y-0.5">
+                          <span
+                            className={cn(
+                              "block text-[13px] font-medium leading-tight",
+                              opt.value === "never"
+                                ? "text-[var(--status-danger-ink)]"
+                                : opt.value === "workspace-auto"
+                                ? "text-[var(--status-warn-ink)]"
+                                : "text-[var(--fg-primary)]"
+                            )}
+                          >
+                            {opt.label}
+                          </span>
+                          <span className="block text-[11px] leading-snug text-[var(--fg-muted)]">
+                            {opt.hint}
+                          </span>
+                        </span>
+                        {selected && (
+                          <Check className="mt-0.5 size-3.5 shrink-0 text-[var(--accent-primary)]" aria-hidden="true" />
+                        )}
+                      </button>
+                    );
+                  })}
+                </motion.div>
+              )}
+            </AnimatePresence>
           </div>
           <span className="flex min-w-0 items-center gap-1.5 pr-1" title={modelInfo.detail}>
             <span className="truncate">{modelInfo.short}</span>

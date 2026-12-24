@@ -62,10 +62,13 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
-      - name: Stage Tauri path fixtures for shell tests
-        # cargo test runs build.rs / tauri-build, which requires externalBin, resources, and
-        # frontendDist paths. Full packaging still uses prepare_sidecar.py without --for-cargo-test
-        # after a real web build (see build-desktop.yml).
-        run: python desktop/scripts/prepare_sidecar.py --for-cargo-test
+      - name: Prepare placeholder bundle inputs for Rust unit tests
+        run: |
+          host="$(rustc -vV | awk '/^host: / {print $2}')"
+          mkdir -p web/dist desktop/src-tauri/binaries desktop/src-tauri/engine
+          printf '<!doctype html><title>test</title>\n' > web/dist/index.html
+          touch "desktop/src-tauri/binaries/human-agent-engine-${host}"
+          chmod +x "desktop/src-tauri/binaries/human-agent-engine-${host}"
+          touch desktop/src-tauri/engine/.ci-placeholder
       - name: Run desktop shell Rust tests
         run: cargo test --locked --manifest-path desktop/src-tauri/Cargo.toml

@@ -1,5 +1,5 @@
 import { Fragment, useCallback, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
-import { motion } from "motion/react";
+import { AnimatePresence, motion } from "motion/react";
 import * as Dialog from "@radix-ui/react-dialog";
 import { Panel, PanelGroup, PanelResizeHandle } from "react-resizable-panels";
 import {
@@ -110,6 +110,7 @@ export function ChatWorkspace({
   const contentRef = useRef<HTMLDivElement | null>(null);
   const prependHeightRef = useRef<number | null>(null);
   const isNearBottomRef = useRef(true);
+  const lastScrollTopRef = useRef(0);
   const prevTurnsCountRef = useRef(turns.length);
   const drawerReturnFocus = useRef<HTMLElement | null>(null);
   const approvalJump = useRef<string | null>(null);
@@ -135,9 +136,12 @@ export function ChatWorkspace({
     const el = scrollerRef.current;
     if (!el) return;
     const distance = el.scrollHeight - el.scrollTop - el.clientHeight;
-    const near = distance <= 96;
-    isNearBottomRef.current = near;
-    setShowJumpBottom(!near && el.scrollHeight > el.clientHeight + 160);
+    // Growing content and our own smooth scroll also move away from the end. Only scrolling up stops following.
+    const scrolledUp = el.scrollTop < lastScrollTopRef.current - 1;
+    lastScrollTopRef.current = el.scrollTop;
+    if (distance <= 96) isNearBottomRef.current = true;
+    else if (scrolledUp) isNearBottomRef.current = false;
+    setShowJumpBottom(!isNearBottomRef.current && el.scrollHeight > el.clientHeight + 160);
   }, []);
 
   const scrollToBottom = useCallback((smooth = false) => {
@@ -415,23 +419,31 @@ export function ChatWorkspace({
               </div>
             </div>
 
-            {showJumpBottom && (
-              <div className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ bottom: composerHeight + 12 }}>
-                <button
-                  type="button"
-                  onClick={() => scrollToBottom(true)}
-                  aria-label="回到最新"
-                  title="回到最新"
-                  className="glass pointer-events-auto grid size-9 cursor-pointer place-items-center rounded-full transition hover:brightness-95"
-                >
-                  <ArrowDown className="size-[18px]" aria-hidden="true" />
-                </button>
-              </div>
-            )}
+            <AnimatePresence>
+              {showJumpBottom && (
+                <div className="pointer-events-none absolute inset-x-0 z-20 px-3 sm:px-6" style={{ bottom: composerHeight + 14 }}>
+                  <div className="mx-auto flex max-w-3xl justify-end pr-1">
+                    <motion.button
+                      type="button"
+                      initial={{ opacity: 0, y: 6, scale: 0.92 }}
+                      animate={{ opacity: 1, y: 0, scale: 1 }}
+                      exit={{ opacity: 0, y: 6, scale: 0.92 }}
+                      transition={{ duration: 0.16, ease: [0.4, 0, 0.2, 1] }}
+                      onClick={() => scrollToBottom(true)}
+                      aria-label="回到最新"
+                      title="回到最新"
+                      className="glass pointer-events-auto grid size-9 cursor-pointer place-items-center rounded-full transition hover:brightness-95"
+                    >
+                      <ArrowDown className="size-[18px]" aria-hidden="true" />
+                    </motion.button>
+                  </div>
+                </div>
+              )}
+            </AnimatePresence>
 
             <div
               ref={composerRef}
-              className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-[var(--bg-app)] from-35% to-transparent pt-2"
+              className="pointer-events-none absolute inset-x-0 bottom-0 z-20 bg-gradient-to-t from-[var(--bg-app)] from-45% via-[var(--bg-app)]/85 via-75% to-transparent pt-6"
             >
               <Composer />
             </div>

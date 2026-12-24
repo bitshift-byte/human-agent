@@ -15,15 +15,11 @@ import { DesktopRuntimeGate } from "@/components/desktop/RuntimeSettings";
 import { DESKTOP_QUERY, useMediaQuery } from "@/lib/useMediaQuery";
 import { isDesktopRuntime, readDesktopApprovalLink } from "@/lib/desktop";
 
-const NeuronsPage = lazy(() =>
-  import("@/components/neurons/NeuronsPage").then((m) => ({
-    default: m.NeuronsPage,
-  }))
-);
+const loadNeuronsPage = () => import("@/components/neurons/NeuronsPage").then((m) => ({ default: m.NeuronsPage }));
+const NeuronsPage = lazy(loadNeuronsPage);
 
-const SettingsPage = lazy(() =>
-  import("@/components/settings/SettingsPage").then((m) => ({ default: m.SettingsPage }))
-);
+const loadSettingsPage = () => import("@/components/settings/SettingsPage").then((m) => ({ default: m.SettingsPage }));
+const SettingsPage = lazy(loadSettingsPage);
 
 function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => void }) {
   const connectSSE = useNeuralStore((s) => s.connectSSE);
@@ -62,6 +58,15 @@ function Workbench({ onOpenRuntimeSettings }: { onOpenRuntimeSettings?: () => vo
     const disconnect = connectSSE();
     return disconnect;
   }, [connectSSE]);
+
+  // Fetch the other pages once the chat has settled, so opening them does not flash a loading screen.
+  useEffect(() => {
+    const timer = window.setTimeout(() => {
+      void loadNeuronsPage().catch(() => {});
+      void loadSettingsPage().catch(() => {});
+    }, 1500);
+    return () => window.clearTimeout(timer);
+  }, []);
 
   useEffect(() => {
     const onPopState = () => {

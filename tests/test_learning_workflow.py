@@ -155,6 +155,18 @@ class LearningWorkflowTests(unittest.IsolatedAsyncioTestCase):
                 self.assertEqual(issued.skill_doc_path, organ.skill_doc_path)
                 self.assertEqual(issued.routing["organ_id"], expected)
                 await self.brain.wait_for_memory_writes()
+        for note, shown in (("我先跑一遍前端单测。", "我先跑一遍前端单测。"), ("", "交给界面质量专员处理。"),
+                            ("让代码专员先跑一遍。", "交给界面质量专员处理。")):
+            decision = BrainDecision(ActionType.DISPATCH_ORGAN, note or "交给代码专员处理。", "organ_code_hands", "运行前端单测",
+                                     expected_result="tests", dispatch_note=note)
+            with (patch.object(self.brain._llm, "decide", AsyncMock(return_value=decision)),
+                  patch.object(self.brain, "_dispatch_or_hold") as dispatch):
+                await self.brain._process_user_message(NeuralEvent(
+                    EventKind.USER_MESSAGE, SignalLamp.YELLOW, "test",
+                    {"text": "运行前端单测", "session_id": "alpha", "request_id": f"note_{note}"},
+                ))
+                self.assertEqual((dispatch.call_args.args[0].organ_id, dispatch.call_args.args[2]), (other.organ_id, shown))
+                await self.brain.wait_for_memory_writes()
 
     async def test_infrastructure_failure_and_unrelated_workflows_are_neutral(self):
         unavailable = OrganResult("task_a", self.ticket.organ_id, False, "隔离不可用", exit_code=-1,

@@ -179,6 +179,34 @@ class DispatchCoordinator:
                 "detail": str(entry.get("detail", ""))[:240],
                 "status": "running" if kind == "tool_start" else "error" if entry.get("status") == "error" else "done",
                 "ts": utc_now_iso(),
+                **({"input": str(entry["input"])[:1600]} if entry.get("input") else {}),
+                **({"output": str(entry["output"])[:3200]} if entry.get("output") else {}),
+                **(
+                    {"duration_ms": entry["duration_ms"]}
+                    if isinstance(entry.get("duration_ms"), int)
+                    and not isinstance(entry.get("duration_ms"), bool)
+                    and entry["duration_ms"] >= 0
+                    else {}
+                ),
+                **({"step_id": step_id, "organ_name": organ_name} if step_id else {}),
+            }
+            payload["feed_item"] = item.upsert_tool_step(feed_item)
+        elif kind == "note":
+            text = str(entry.get("text", "")).strip()[:1200]
+            if not text:
+                return
+            entry_id = entry.get("id")
+            if not isinstance(entry_id, str) or not entry_id:
+                entry_id = f"note_{uuid.uuid4().hex[:12]}"
+            feed_item = {
+                "id": entry_id,
+                "kind": "note",
+                "tool": "note",
+                "title": " ".join(text.split())[:120],
+                "detail": "",
+                "text": text,
+                "status": "done",
+                "ts": utc_now_iso(),
                 **({"step_id": step_id, "organ_name": organ_name} if step_id else {}),
             }
             payload["feed_item"] = item.upsert_tool_step(feed_item)

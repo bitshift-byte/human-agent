@@ -24,6 +24,48 @@ from human_agent.core.acceptance import regression_checks
 _KEY = re.compile(r"[A-Za-z0-9_-]{1,96}")
 
 
+def _discover_test_command(worktree_path: str, changed_files: list[str]) -> str | None:
+    """Deterministically discover a matching unit test command for changed Python files."""
+    root = Path(worktree_path).resolve()
+    py_changed = [Path(f) for f in changed_files if f.endswith(".py") and not Path(f).name.startswith(".")]
+    if not py_changed:
+        return None
+    seen: list[str] = []
+    for rel in py_changed:
+        parent = rel.parent
+        stem = rel.stem
+        candidates = (
+            parent / f"{stem}_test.py",
+            parent / f"test_{stem}.py",
+            Path("tests") / f"test_{stem}.py",
+            Path("tests") / f"{stem}_test.py",
+        )
+        for cand in candidates:
+            if (root / cand).is_file():
+                mod = cand.with_suffix("").as_posix().replace("/", ".")
+                if mod not in seen:
+                    seen.append(mod)
+    if not seen:
+        # Check same directory for test files when a single file/package directory was edited.
+        dirs = sorted({rel.parent for rel in py_changed})
+        for directory in dirs:
+            target_dir = root / directory
+            if not target_dir.is_dir():
+                continue
+            matches = sorted(
+                p for p in target_dir.iterdir()
+                if p.is_file() and (p.name.endswith("_test.py") or p.name.startswith("test_")) and p.suffix == ".py"
+            )
+            for match in matches[:3]:
+                rel_match = match.relative_to(root)
+                mod = rel_match.with_suffix("").as_posix().replace("/", ".")
+                if mod not in seen:
+                    seen.append(mod)
+    if seen:
+        return "python3 -m unittest " + " ".join(seen)
+    return None
+
+
 class BuiltinCodeRuntime:
     def __init__(
         self, runtime: SubAgentRuntime, worktrees: WorktreeManagerPort, workspace: Path, logs: Path, *,
@@ -218,15 +260,59 @@ class BuiltinCodeRuntime:
                     self._worktrees.inspect_changes,spec,scope_paths=scope)
                 if commit==outcome.commit_sha:
                     raise ValueError("候选没有改变，停止重复验证。")
-        if ticket.verify_command:
-            await self._verify_revision(ticket, outcome, outcome.commit_sha)
+        verify_cmd = ticket.verify_command
+        if not verify_cmd and not suite and ticket.expected_result == "code_change":
+            if outcome.verified_command:
+                verify_cmd = outcome.verified_command
+            elif ticket.routing.get("delivery", {}).get("contract", {}).get("mode") == "enforce":
+                verify_cmd = _discover_test_command(spec.worktree_path, outcome.changed_files)
+        if verify_cmd:
+            verify_ticket = ticket if ticket.verify_command else replace(ticket, verify_command=verify_cmd)
+            await self._verify_revision(verify_ticket, outcome, outcome.commit_sha)
+            if (
+                outcome.verification_passed is not True
+                and not suite
+                and not outcome.approval_denied
+                and not outcome.needs_input
+                and outcome.verification_exit_code not in (None, 0)
+            ):
+                prev_commit = outcome.commit_sha
+                retry_instruction = (
+                    f"{ticket.instruction}\n\n"
+                    f"验收命令 `{verify_cmd}` 未通过（退出码 {outcome.exit_code}），输出摘要：\n"
+                    f"{outcome.verification_message[:1500]}\n"
+                    "请分析失败原因并修复代码，运行验证后再结束。"
+                )
+                retry_ticket = replace(ticket, instruction=retry_instruction)
+                retried = await self._run_model(retry_ticket, skill, spec, writable=True)
+                retried.worktree, retried.branch_name = spec, spec.branch_name
+                if retried.success:
+                    new_commit, new_changed, _ = await asyncio.to_thread(
+                        self._worktrees.inspect_changes, spec, scope_paths=ticket.scope_paths,
+                    )
+                    if new_changed and new_commit and new_commit != prev_commit:
+                        retried.commit_sha, retried.changed_files = new_commit, new_changed
+                        retried.exit_code = -1
+                        retried.artifact_paths = []
+                        retried.learning_outcome = None
+                        outcome = retried
+                        await self._verify_revision(verify_ticket, outcome, outcome.commit_sha)
             if outcome.verification_passed is not True:
                 outcome.success = False
+                if outcome.commit_sha:
+                    self._logs.mkdir(mode=0o700, parents=True, exist_ok=True)
+                    patch = await asyncio.to_thread(
+                        save_worktree_patch, self._worktrees, self._workspace, self._logs, ticket.task_id,
+                        spec, spec.target_commit, outcome.commit_sha, logical_log_prefix=self._logical_log_prefix,
+                    )
+                    if patch and patch not in outcome.artifact_paths:
+                        outcome.artifact_paths.append(patch)
+                        self._on_artifacts(ticket.task_id, outcome.artifact_paths)
                 return outcome
         outcome.exit_code = 0
         if ticket.defer_merge_approval:
             return outcome
-        return await self._submit_for_merge(ticket, spec, outcome)
+        return await self._submit_for_merge(ticket, spec, outcome, verified_command=verify_cmd)
 
     async def _run_model(
         self, ticket: OrganTicket, skill: str, spec: WorktreeSpec | None, *, writable: bool,
@@ -279,9 +365,10 @@ class BuiltinCodeRuntime:
             outcome.verification_passed, outcome.exit_code = False, -1
             return
         execution = ticket.organ_config.execution if ticket.organ_config else None
-        approval = (
-            {"rule": "organ_extra_tool_approval"} if execution and "run_workspace_command" in execution.extra_approval_tools else {}
-        )
+        if execution and "run_workspace_command" in execution.extra_approval_tools:
+            approval = {"rule": "organ_extra_tool_approval"}
+        else:
+            approval = {"rule": "shell_command"}
         if not await self._authorize(ticket.task_id, ticket.organ_id, command, **approval):
             outcome.one_line_summary = "验收命令未获批准。"
             outcome.approval_denied = True
@@ -306,7 +393,7 @@ class BuiltinCodeRuntime:
                 ticket.routing.get("delivery",{}).get("contract",{}).get("mode")!="enforce"
                 or ticket.expected_result=="file" or test_evidence(ticket.verify_command,output))
         outcome.exit_code = outcome.verification_exit_code if outcome.verification_exit_code is not None else -1
-        outcome.verification_message = output[:320]
+        outcome.verification_message = output[:1800]
         outcome.one_line_summary = (
             "验收通过（退出码 0）。" if outcome.verification_passed
             else f"验收未通过（退出码 {outcome.exit_code}）。运行详情保留验收日志。"
@@ -319,6 +406,7 @@ class BuiltinCodeRuntime:
 
     async def _submit_for_merge(
         self, ticket: OrganTicket, spec: WorktreeSpec, outcome: SubAgentRunOutput,
+        *, verified_command: str | None = None,
     ) -> SubAgentRunOutput:
         tip, changed, summary = await asyncio.to_thread(
             self._worktrees.summarize, spec, spec.target_commit, head_ref=outcome.commit_sha or "HEAD",
@@ -343,7 +431,7 @@ class BuiltinCodeRuntime:
             outcome.needs_input=True
             outcome.one_line_summary="请提供测试命令。补丁已保留，尚未合并。"
             return outcome
-        verification = f"退出码 {outcome.verification_exit_code}" if ticket.verify_command else "未指定验收命令"
+        verification = f"退出码 {outcome.verification_exit_code}" if (ticket.verify_command or verified_command) else "未指定验收命令"
         if outcome.regression_readback:
             verification="原版两次失败，目标、回归和隐藏断言通过。"+verification
         outcome.merge_approved = await self._authorize(

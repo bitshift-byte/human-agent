@@ -300,7 +300,7 @@ export function Sidebar() {
       className="flex h-full w-[280px] shrink-0 flex-col border-r border-[var(--border-subtle)] bg-[var(--bg-app)] select-none"
     >
       <div className="flex h-15 shrink-0 items-center gap-2 px-3">
-        <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full bg-[var(--bg-elevated)] px-3 focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/50">
+        <label className="flex h-9 min-w-0 flex-1 items-center gap-2 rounded-full bg-[var(--bg-elevated)] pl-3 pr-2 focus-within:ring-2 focus-within:ring-[var(--accent-primary)]/50">
           <Search className="size-4 shrink-0 text-[var(--fg-secondary)]" aria-hidden="true" />
           <input
             type="search"
@@ -310,6 +310,16 @@ export function Sidebar() {
             aria-label="筛选历史对话"
             className="min-w-0 flex-1 bg-transparent text-[13px] placeholder:text-[var(--fg-secondary)] focus:outline-none"
           />
+          {sessionFilter && (
+            <button
+              type="button"
+              aria-label="清空筛选"
+              onClick={() => setSessionFilter("")}
+              className="grid size-5 shrink-0 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)]"
+            >
+              <X className="size-3" />
+            </button>
+          )}
         </label>
         <ActionTooltip label="新建旁聊" shortcut="⌘⇧N">
           <button
@@ -336,7 +346,7 @@ export function Sidebar() {
               mainSelected ? "bg-[var(--bg-elevated)]" : "hover:bg-[var(--bg-hover)]"
             )}
           >
-            <PersonaAvatar size={40} state={presence.logo} busy={presence.busy} />
+            <PersonaAvatar size={40} state={mainSelected ? presence.logo : "idle"} busy={mainSelected && presence.busy} />
             <span className="min-w-0 flex-1">
               <span className="block truncate text-sm font-medium leading-5">主对话</span>
               <span className="flex items-center gap-1.5 text-xs leading-4 text-[var(--fg-secondary)]">

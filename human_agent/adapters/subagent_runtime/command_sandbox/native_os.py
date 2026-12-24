@@ -86,13 +86,45 @@ def _mac_profile(snapshot: Path, scratch: Path, *, allow_write: bool) -> str:
 
 def _process_budget() -> int:
     # RLIMIT_NPROC counts the invoking real UID, including the user's unrelated processes.
+    # On Linux it counts threads (LWPs), not just processes.
     user_id = os.getuid()
+    existing = 0
+    if sys.platform == "linux":
+        try:
+            ps = subprocess.run(["/bin/ps", "-eLo", "ruid="], capture_output=True, check=True, timeout=2)
+            existing = sum(line.strip() == str(user_id).encode() for line in ps.stdout.splitlines())
+        except (OSError, subprocess.SubprocessError):
+            try:
+                proc_root = Path("/proc")
+                for entry in proc_root.iterdir():
+                    if not entry.name.isdigit():
+                        continue
+                    try:
+                        status_text = (entry / "status").read_text(encoding="utf-8", errors="ignore")
+                    except OSError:
+                        continue
+                    ruid = None
+                    threads = 1
+                    for line in status_text.splitlines():
+                        if line.startswith("Uid:"):
+                            parts = line.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                ruid = int(parts[1])
+                        elif line.startswith("Threads:"):
+                            parts = line.split()
+                            if len(parts) >= 2 and parts[1].isdigit():
+                                threads = int(parts[1])
+                    if ruid == user_id:
+                        existing += threads
+            except OSError:
+                return 128
+        return max(128, existing + 64)
     try:
         ps = subprocess.run(["/bin/ps", "-axo", "ruid="], capture_output=True, check=True, timeout=2)
         existing = sum(line.strip() == str(user_id).encode() for line in ps.stdout.splitlines())
     except (OSError, subprocess.SubprocessError):
-        return 64
-    return existing + 24
+        return 96
+    return max(96, existing + 48)
 
 
 def _memory_exceeded(pgid: int) -> bool:
@@ -199,4 +231,9 @@ class NativeOsSandboxBackend:
             return command_refusal(command, f"原生命令隔离启动失败。{text[:320]}")
         if stopped == "memory":
             return command_receipt("native", command, "达到原生隔离内存上限，已终止进程组。", -signal.SIGKILL)
+        if sys.platform == "darwin" and status not in (0, None) and "fork: Operation not permitted" in stdout:
+            stdout += (
+                "\n[提示：原生沙箱禁止子进程 fork，请改用单条直接命令（例如 python3 -m unittest <测试模块>），"
+                "不要用 &&、| 或 ; 拼接。]"
+            )
         return command_receipt("native", command, stdout, status, timed_out=stopped == "timeout")

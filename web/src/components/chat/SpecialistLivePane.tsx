@@ -20,7 +20,6 @@ import { ArtifactGallery } from "@/components/chat/ArtifactGallery";
 import {
   ElapsedTime,
   STATUS,
-  TIMELINE_STATUS,
   getAutomaticStep,
   getLegacyTimeline,
   getSessionTasks,
@@ -28,6 +27,7 @@ import {
   type TaskSelection,
   type TimelineEntry,
 } from "@/components/chat/specialistHelpers";
+import { StepTimeline } from "@/components/chat/StepTimeline";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { Badge, Button } from "@/components/ui/primitives";
 import { cn, formatShortTime } from "@/lib/utils";
@@ -38,21 +38,21 @@ const NO_STEPS: TaskStep[] = [];
 const NO_FEED: TaskFeedItem[] = [];
 const NO_ARTIFACTS: string[] = [];
 const TASK_OVERVIEW = "";
-const SELECT_STYLE = "min-h-8 w-full min-w-0 appearance-none rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)] py-1.5 pl-2.5 pr-7 text-xs text-[var(--fg-primary)] outline-offset-2 focus-visible:outline-[var(--accent-neural)]";
+const SELECT_STYLE = "min-h-8 w-full min-w-0 appearance-none rounded-full bg-[var(--bg-elevated)] py-1.5 pl-3.5 pr-8 text-xs text-[var(--fg-primary)] transition-colors hover:brightness-95 dark:hover:brightness-115 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]";
 
 function WorkTicket({ request, step }: { request: string; step?: TaskStep }) {
   const paths = step?.scope_paths ?? [];
   if (!request && !paths.length && !step?.milestone) return null;
   const summary = request.trim().replace(/\s+/g, " ");
   return (
-    <details className="group/ticket rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      <summary className="flex min-h-8 cursor-pointer list-none items-center gap-2 rounded-lg px-2.5 py-1 text-xs font-medium text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent-neural)] [&::-webkit-details-marker]:hidden">
+    <details className="group/ticket overflow-hidden rounded-2xl bg-[var(--bg-recessed)]">
+      <summary className="flex min-h-9 cursor-pointer list-none items-center gap-2 rounded-2xl px-3.5 py-2 text-xs font-medium text-[var(--fg-secondary)] transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)] [&::-webkit-details-marker]:hidden">
         <ClipboardList className="size-3.5 shrink-0" aria-hidden="true" />
         <span className="shrink-0">工单</span>
         <span className="min-w-0 flex-1 truncate font-normal">{summary}</span>
-        <ChevronRight className="size-3.5 shrink-0 group-open/ticket:rotate-90" aria-hidden="true" />
+        <ChevronRight className="size-3.5 shrink-0 transition-transform duration-150 group-open/ticket:rotate-90" aria-hidden="true" />
       </summary>
-      <div className="max-h-[min(10rem,24dvh)] min-w-0 space-y-2 overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] p-2.5 text-xs leading-relaxed text-[var(--fg-primary)] [overflow-wrap:anywhere]">
+      <div className="max-h-[min(10rem,24dvh)] min-w-0 space-y-2 overflow-y-auto overscroll-contain border-t border-[var(--border-subtle)] px-3.5 py-2.5 text-xs leading-relaxed text-[var(--fg-primary)] [overflow-wrap:anywhere]">
         {request && <p className="whitespace-pre-wrap">{request}</p>}
         {paths.length > 0 && (
           <div>
@@ -73,55 +73,8 @@ function WorkTicket({ request, step }: { request: string; step?: TaskStep }) {
 
 function Timeline({ entries, structured }: { entries: TimelineEntry[]; structured: boolean }) {
   return (
-    <section className="min-w-0 space-y-3">
-      <h3 className="text-xs font-semibold text-[var(--fg-primary)]">{structured ? "执行步骤时间线" : "执行记录"}</h3>
-      <ol className="space-y-0">
-        {entries.map(({ id, status, title, detail, ts }, index) => {
-          const { label, Icon, color } = TIMELINE_STATUS[status];
-          const time = formatShortTime(ts);
-          return (
-            <li key={id} className="relative flex min-w-0 gap-3 pb-3.5 last:pb-0">
-              <div className="flex flex-col items-center">
-                <span
-                  className={cn(
-                    "relative z-10 flex size-6 shrink-0 items-center justify-center rounded-full border font-mono text-[11px] tabular-nums",
-                    status === "running"
-                      ? "border-[var(--accent-primary-container)] bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]"
-                      : status === "done"
-                      ? "border-[var(--status-ok)]/30 bg-[var(--status-ok-soft)] text-[var(--status-ok-ink)]"
-                      : status === "error"
-                      ? "border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)] text-[var(--status-danger-ink)]"
-                      : "border-[var(--border-subtle)] bg-[var(--bg-sidebar)] text-[var(--fg-secondary)]"
-                  )}
-                >
-                  {status === "running" || status === "error" ? (
-                    <Icon className={cn("size-3.5", color)} aria-hidden="true" />
-                  ) : (
-                    <span>{index + 1}</span>
-                  )}
-                </span>
-                {index < entries.length - 1 && (
-                  <div className="my-1 w-px flex-1 bg-[var(--border-subtle)]" aria-hidden="true" />
-                )}
-              </div>
-              <div className="min-w-0 flex-1 space-y-1 pt-0.5 [overflow-wrap:anywhere]">
-                <div className="flex items-baseline justify-between gap-2">
-                  <p className="min-w-0 text-xs font-semibold leading-relaxed text-[var(--fg-primary)]">
-                    <span className="sr-only">{label}，</span>
-                    {title}
-                  </p>
-                  {time && <time dateTime={ts} className="shrink-0 font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">{time}</time>}
-                </div>
-                {detail && detail !== title && (
-                  <div className="rounded-lg border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2.5 py-1.5 font-mono text-[11px] leading-relaxed text-[var(--fg-secondary)] whitespace-pre-wrap">
-                    {detail}
-                  </div>
-                )}
-              </div>
-            </li>
-          );
-        })}
-      </ol>
+    <section className="min-w-0 rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-2.5">
+      <StepTimeline entries={entries} headerTitle={structured ? "执行步骤" : "执行记录"} />
     </section>
   );
 }
@@ -146,18 +99,18 @@ function TaskOutput({ label, text, streaming = false }: { label: string; text: s
   };
 
   return (
-    <section aria-label={label} className="min-w-0 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)]">
-      <div className="flex min-w-0 items-center justify-between gap-1 border-b border-[var(--border-subtle)] px-2.5 py-1">
-        <h3 className="pl-0.5 text-xs font-semibold text-[var(--fg-primary)]">{label}</h3>
-        <div className="flex items-center gap-1">
-          <div className="inline-flex rounded-md border border-[var(--border-subtle)] bg-[var(--bg-elevated)] p-0.5">
+    <section aria-label={label} className="min-w-0 overflow-hidden rounded-2xl bg-[var(--bg-surface)] ring-1 ring-inset ring-[var(--border-subtle)]">
+      <div className="flex min-w-0 items-center justify-between gap-2 border-b border-[var(--border-subtle)] px-3.5 py-2">
+        <h3 className="text-xs font-medium text-[var(--fg-secondary)]">{label}</h3>
+        <div className="flex items-center gap-1.5">
+          <div className="inline-flex rounded-full bg-[var(--bg-elevated)] p-0.5">
             <button
               type="button"
               onClick={() => setViewMode("rendered")}
               className={cn(
-                "inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition",
+                "inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition",
                 viewMode === "rendered"
-                  ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] shadow-2xs"
+                  ? "bg-[var(--bg-segment)] font-medium text-[var(--fg-primary)] shadow-2xs"
                   : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
               )}
               title="排版视图"
@@ -169,9 +122,9 @@ function TaskOutput({ label, text, streaming = false }: { label: string; text: s
               type="button"
               onClick={() => setViewMode("source")}
               className={cn(
-                "inline-flex cursor-pointer items-center gap-1 rounded px-1.5 py-0.5 text-[11px] transition",
+                "inline-flex cursor-pointer items-center gap-1 rounded-full px-2 py-0.5 text-[11px] transition",
                 viewMode === "source"
-                  ? "bg-[var(--bg-surface)] font-medium text-[var(--fg-primary)] shadow-2xs"
+                  ? "bg-[var(--bg-segment)] font-medium text-[var(--fg-primary)] shadow-2xs"
                   : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
               )}
               title="原始 Markdown"
@@ -326,8 +279,8 @@ function TaskLiveView({
       )}>
         <div className="flex min-w-0 flex-wrap items-center justify-between gap-x-2 gap-y-2">
           <div className="flex min-w-0 items-center gap-2.5">
-            <span className="flex size-9 shrink-0 items-center justify-center rounded-lg bg-[var(--accent-neural-soft)] text-[var(--accent-neural-ink)]">
-              <Cpu className="size-4.5" aria-hidden="true" />
+            <span className="grid size-10 shrink-0 place-items-center rounded-[10px] bg-[var(--bg-elevated)] text-[var(--fg-secondary)]">
+              <Cpu className="size-[18px]" aria-hidden="true" />
             </span>
             <div className="min-w-0">
               <div className="flex flex-wrap items-center gap-1.5">
@@ -464,18 +417,28 @@ function TaskLiveView({
               </section>
             )}
             {thinking && (
-              <section aria-label="思考过程" className="rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-3 space-y-1.5">
-                <div className="flex items-center justify-between text-[11px]">
-                  <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
-                    <Brain className="size-3.5 text-[var(--accent-primary)]" aria-hidden="true" />
+              <details
+                open={task.status === "running" && !result && !draft}
+                className="group overflow-hidden rounded-2xl bg-[var(--bg-recessed)]"
+              >
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-[11.5px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)]">
+                  <span className="inline-flex items-center gap-1.5">
+                    <Brain
+                      className={cn(
+                        "size-3.5 text-[var(--accent-primary)]",
+                        task.status === "running" && !result && !draft && "motion-safe:animate-pulse"
+                      )}
+                      aria-hidden="true"
+                    />
                     <span>{task.status === "running" && !result && !draft ? "正在思考…" : "思考过程"}</span>
+                    <span className="font-mono text-[10.5px] tabular-nums text-[var(--fg-muted)]">· {thinking.length} 字</span>
                   </span>
-                  <span className="font-mono text-[10px] text-[var(--fg-muted)] tabular-nums">{thinking.length} 字</span>
-                </div>
-                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words text-[11.5px] leading-relaxed text-[var(--fg-secondary)]">
+                  <ChevronDown className="size-3.5 text-[var(--fg-muted)] transition-transform duration-150 group-open:rotate-180" aria-hidden="true" />
+                </summary>
+                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words border-t border-[var(--border-subtle)] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--fg-secondary)]">
                   {thinking}
                 </div>
-              </section>
+              </details>
             )}
             {entries.length > 0 && <Timeline entries={entries} structured={structured} />}
             {visible && turn.sessionId && turn.requestId && ["completed", "failed"].includes(task.status) && (

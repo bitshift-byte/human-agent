@@ -9,6 +9,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import time
 from collections.abc import Callable, Collection
 from pathlib import Path
 from threading import Lock
@@ -23,6 +24,7 @@ from human_agent.ports import CommandSandboxPort
 from ..command_sandbox import (
     CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, command_refusal, execute_workspace_command,
 )
+from ..command_sandbox.workspace import _SNAPSHOT_EXCLUDED_DIR_NAMES, _SNAPSHOT_EXCLUDED_PATHS, _normalized_parts
 from .structured_edits import PatchHunk, apply_text_patch, file_outline, read_text
 from .web_reader import _parse_url, explicit_web_urls, read_public_webpage
 from .web_search import search_public_web
@@ -71,35 +73,84 @@ sys.exit(0 if hits else 1)
 """
 
 
-def _search_snapshot(
-    workspace: WorkspaceFiles, snapshot: Path, relative: Path, pattern: str,
-    extensions: tuple[str, ...], context: int,
+import time
+
+def _search_in_process(
+    workspace: WorkspaceFiles, relative: Path, pattern: str,
+    extensions: tuple[str, ...], context: int, *, deadline_s: float = 8.0,
 ) -> str:
-    binary = "rg.exe" if os.name == "nt" else "rg"
-    bundled = _PACKAGED_BIN / binary
-    rg = str(bundled) if bundled.is_file() and os.access(bundled, os.X_OK) else shutil.which("rg")
-    if extensions and (snapshot / relative).is_file() and relative.suffix.lower().lstrip(".") not in extensions:
-        return f"未匹配到 '{pattern}'"
-    if rg and not Path(rg).resolve().is_relative_to(workspace.root):
-        arguments = [
-            str(Path(rg).resolve()), "--no-config", "--no-ignore", "--hidden", "--color=never", "--ignore-case",
-            "--with-filename", "-n", "--max-count=30", "--max-filesize=2M",
-            "--max-columns=240", "--max-columns-preview", "--context", str(context),
-            *(arg for ext in extensions for arg in ("--iglob", f"*.{ext}")),
-            "-e", pattern, "--", str(relative),
-        ]
-    else:
-        # Keep fallback regex evaluation in a fixed helper process with a deadline.
-        arguments = [sys.executable, "-I", "-c", _PYTHON_SEARCH, pattern, str(relative), str(context), ",".join(extensions)]
+    """Fast zero-copy workspace regex search preserving all WorkspaceFiles boundaries."""
     try:
-        proc = subprocess.run(
-            arguments, cwd=snapshot, capture_output=True, text=True, errors="replace", timeout=8,
-        )
-    except subprocess.TimeoutExpired as exc:
-        raise ToolException("文件搜索超时，请缩小目录范围或简化搜索表达式。") from exc
-    if proc.returncode not in {0, 1}:
-        raise ToolException("无法完成文件搜索，请检查搜索表达式和路径。")
-    return proc.stdout.strip()[:3500] or f"未匹配到 '{pattern}'"
+        compiled = re.compile(pattern, re.IGNORECASE)
+    except re.error as exc:
+        raise ToolException(f"搜索表达式无效：{exc}") from exc
+    deadline = time.monotonic() + deadline_s
+    ext_set = {ext.lower().lstrip(".") for ext in extensions if ext}
+    candidates: list[Path] = []
+    try:
+        entries = workspace.entries(relative)
+    except NotADirectoryError:
+        candidates = [relative]
+    else:
+        pending = [relative]
+        visited_entries = 0
+        while pending:
+            if time.monotonic() > deadline:
+                raise ToolException("文件搜索超时，请缩小目录范围或简化搜索表达式。")
+            directory = pending.pop()
+            items = entries if directory == relative else workspace.entries(directory)
+            visited_entries += len(items)
+            if visited_entries > 5000:
+                break
+            for path, info in items:
+                if stat.S_ISDIR(info.st_mode):
+                    parts = _normalized_parts(path)
+                    if (
+                        parts[-1] in _SNAPSHOT_EXCLUDED_DIR_NAMES
+                        or any(parts[:len(prefix)] == prefix for prefix in _SNAPSHOT_EXCLUDED_PATHS)
+                    ):
+                        continue
+                    pending.append(path)
+                else:
+                    if ext_set and path.suffix.lower().lstrip(".") not in ext_set:
+                        continue
+                    if info.st_size > 2 * 1024 * 1024:
+                        continue
+                    candidates.append(path)
+    hits = 0
+    out_lines: list[str] = []
+    for path in sorted(candidates):
+        if time.monotonic() > deadline:
+            raise ToolException("文件搜索超时，请缩小目录范围或简化搜索表达式。")
+        if ext_set and path.suffix.lower().lstrip(".") not in ext_set:
+            continue
+        try:
+            with workspace.open_file(path) as stream:
+                raw = stream.read(2 * 1024 * 1024 + 1)
+            if len(raw) > 2 * 1024 * 1024:
+                continue
+            lines = raw.decode("utf-8").splitlines()
+        except (OSError, UnicodeError, WorkspaceBoundaryError):
+            continue
+        matched: list[int] = []
+        for index, line in enumerate(lines):
+            if compiled.search(line):
+                matched.append(index)
+                hits += 1
+                if hits >= 30:
+                    break
+        if matched:
+            shown = sorted({
+                ln for index in matched for ln in range(max(0, index - context), min(len(lines), index + context + 1))
+            })
+            matched_set = set(matched)
+            rel_str = path.as_posix()
+            for index in shown:
+                sep = ":" if index in matched_set else "-"
+                out_lines.append(f"{rel_str}{sep}{index + 1}{sep} {lines[index][:240]}")
+        if hits >= 30:
+            break
+    return "\n".join(out_lines).strip()[:3500] or f"未匹配到 '{pattern}'"
 
 
 def bind_file_readback(
@@ -152,8 +203,9 @@ def build_workspace_tools(
         return workspace, relative
 
     @tool
-    def list_workspace_dir(rel_path: str = ".") -> str:
-        """列出工作区子目录中的可访问文件和文件夹。"""
+    def list_workspace_dir(rel_path: str = ".", max_depth: int = 1) -> str:
+        """列出工作区子目录中的可访问文件和文件夹。max_depth 可填 1~3 以一次查看目录树。"""
+        depth = max(1, min(3, int(max_depth)))
         try:
             relative = workspace.relative_path(rel_path)
             try:
@@ -167,7 +219,30 @@ def build_workspace_tools(
             return f"目录不存在: {rel_path}"
         except OSError as exc:
             raise ToolException("无法访问指定工作区目录。") from exc
-        rows = [f"[{'DIR ' if stat.S_ISDIR(info.st_mode) else 'FILE'}] {path}" for path, info in entries[:120]]
+        if depth == 1:
+            rows = [f"[{'DIR ' if stat.S_ISDIR(info.st_mode) else 'FILE'}] {path}" for path, info in entries[:120]]
+            return "\n".join(rows) or "（空目录）"
+        rows: list[str] = []
+        queue: list[tuple[int, list[tuple[Path, os.stat_result]]]] = [(1, entries)]
+        while queue and len(rows) < 160:
+            level, current = queue.pop(0)
+            for path, info in current:
+                if len(rows) >= 160:
+                    break
+                is_dir = stat.S_ISDIR(info.st_mode)
+                rows.append(f"[{'DIR ' if is_dir else 'FILE'}] {path}")
+                if is_dir and level < depth:
+                    parts = _normalized_parts(path)
+                    if (
+                        parts[-1] in _SNAPSHOT_EXCLUDED_DIR_NAMES
+                        or any(parts[:len(prefix)] == prefix for prefix in _SNAPSHOT_EXCLUDED_PATHS)
+                    ):
+                        continue
+                    try:
+                        sub_entries = workspace.entries(path)
+                    except (OSError, WorkspaceBoundaryError):
+                        continue
+                    queue.append((level + 1, sub_entries))
         return "\n".join(rows) or "（空目录）"
 
     @tool
@@ -181,16 +256,15 @@ def build_workspace_tools(
         extensions = _FILE_TYPES.get(extension, (extension,)) if extension else ()
         try:
             relative = workspace.relative_path(rel_path)
-            with workspace.snapshot(relative, extensions=extensions, max_file_bytes=2 * 1024 * 1024) as snapshot:
-                return _search_snapshot(workspace, snapshot, relative, pattern, extensions, context)
+            return _search_in_process(workspace, relative, pattern, extensions, context)
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except OSError as exc:
             raise ToolException("无法搜索指定工作区路径。") from exc
 
     @tool
-    def read_file_slice(rel_path: str, start_line: int = 1, end_line: int = 120) -> str:
-        """读取工作区内文本文件的指定行范围（默认 1~120 行）。"""
+    def read_file_slice(rel_path: str, start_line: int = 1, end_line: int = 250) -> str:
+        """读取工作区内文本文件的指定行范围（默认 1~250 行）。"""
         try:
             source, relative = location(rel_path)
             if (draft and draft.writer is source and draft.text is not None
@@ -210,7 +284,7 @@ def build_workspace_tools(
         if not any(line.strip() for line in selected):
             raise ToolException(f"指定行范围没有可读内容：{rel_path}")
         body = "\n".join(f"{i}: {line}" for i, line in enumerate(selected, start))
-        return f"[{rel_path} 共 {len(lines)} 行，当前显示 {start}~{end} 行]\n{body}"[:4000]
+        return f"[{rel_path} 共 {len(lines)} 行，当前显示 {start}~{end} 行]\n{body}"[:12000]
 
     @tool
     def write_workspace_file(rel_path: str, content: str) -> str:
