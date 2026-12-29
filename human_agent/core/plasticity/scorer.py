@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import uuid
 from collections.abc import Iterable
 from dataclasses import asdict, replace
@@ -56,6 +55,23 @@ def _assess_item(
     )
 
 
+def _requests_saved_preference(text: str) -> bool:
+    for line in text.splitlines():
+        for verb in ("按", "沿用", "遵循"):
+            pos = 0
+            while True:
+                idx = line.find(verb, pos)
+                if idx == -1:
+                    break
+                window = line[idx + len(verb) : idx + len(verb) + 25]
+                for target in ("偏好", "记住的"):
+                    t_idx = window.find(target)
+                    if 0 <= t_idx <= 22:
+                        return True
+                pos = idx + 1
+    return False
+
+
 class SynapticPlasticity:
     """Updates synaptic weights deterministically based on objective task outcomes."""
 
@@ -89,7 +105,7 @@ class SynapticPlasticity:
     @staticmethod
     def requested_header(ticket: OrganTicket) -> str:
         """Resolve only a requested, unambiguous literal from the current task's applied policy."""
-        if (not ticket.context_pack or not re.search(r"(?:按|沿用|遵循).{0,22}(?:偏好|记住的)", ticket.user_request)
+        if (not ticket.context_pack or not _requests_saved_preference(ticket.user_request)
                 or is_rule_overridden(ticket.user_request, position=0)):
             return ""
         headers = set()

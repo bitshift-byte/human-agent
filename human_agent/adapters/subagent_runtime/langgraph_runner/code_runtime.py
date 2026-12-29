@@ -5,23 +5,29 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
-import re
+import string
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import replace
 from pathlib import Path
 
 from human_agent.core.acceptance import empty_test_run, test_evidence
-from human_agent.contracts import OrganTicket, SubAgentRunOutput, WorktreeSpec
-from human_agent.ports import SubAgentRuntime, WorktreeError, WorktreeManagerPort
+from human_agent.contracts import ExecutionScope, OrganTicket, SubAgentRunOutput, WorktreeSpec
+from human_agent.ports import SubAgentRuntime, WorktreeError, WorktreeManagerPort, WorktreeRegistryPort
 
 from ..builtin_tools import bind_file_readback
-from ..command_sandbox import CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command
+from ..command_sandbox import (
+    CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command, resolve_external_read_target,
+)
 from ..worktree_artifacts import save_worktree_patch
 from .targets import file_references, output_paths
 from .regression import RegressionSuite
 from human_agent.core.acceptance import regression_checks
 
-_KEY = re.compile(r"[A-Za-z0-9_-]{1,96}")
+_KEY_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+
+
+def _is_valid_key(value: str) -> bool:
+    return 1 <= len(value) <= 96 and all(ch in _KEY_CHARS for ch in value)
 
 
 _EXECUTABLE_SOURCE_EXTS = frozenset({
@@ -109,10 +115,14 @@ class BuiltinCodeRuntime:
         verify: Callable[..., tuple[str, CommandArtifact]] = execute_workspace_command,
         protected_paths: Collection[Path] = (),
         skill_roots: Collection[Path] = (),
+        worktree_registry: WorktreeRegistryPort | None = None,
+        app_root: Path | None = None,
     ) -> None:
         self._runtime = runtime
         self._worktrees = worktrees
+        self._worktree_registry = worktree_registry
         self._workspace = workspace
+        self._app_root = app_root.resolve(strict=False) if app_root is not None else None
         self._logs = logs
         self._authorize = authorize
         self._on_artifacts = on_artifacts
@@ -127,7 +137,7 @@ class BuiltinCodeRuntime:
 
     async def run_ticket(self, ticket: OrganTicket, system_skill_md: str = "") -> SubAgentRunOutput:
         key = ticket.worktree_key or ticket.task_id
-        if not _KEY.fullmatch(ticket.task_id) or not _KEY.fullmatch(key) or key in self._running:
+        if not _is_valid_key(ticket.task_id) or not _is_valid_key(key) or key in self._running:
             return SubAgentRunOutput(False, "任务标识无效，或该工作树仍有执行中的任务。", exit_code=-1)
         self._running.add(key)
         try:
@@ -137,8 +147,22 @@ class BuiltinCodeRuntime:
         finally:
             self._running.remove(key)
 
+    def _target_for_ticket(self, ticket: OrganTicket) -> tuple[Path, WorktreeManagerPort, bool]:
+        scope: ExecutionScope | None = ticket.execution_scope
+        if scope is not None and scope.workspace_root:
+            ws = Path(scope.workspace_root).resolve(strict=False)
+            trees = self._worktree_registry.for_workspace(ws) if self._worktree_registry is not None else self._worktrees
+            if self._app_root is not None:
+                is_app = ws.is_relative_to(self._app_root) or self._app_root.is_relative_to(ws)
+                allow_writes = scope.allow_workspace_writes and not is_app
+            else:
+                allow_writes = scope.allow_workspace_writes
+            return ws, trees, allow_writes
+        return self._workspace, self._worktrees, self._allow_project_writes
+
     async def _run(self, ticket: OrganTicket, skill: str, key: str) -> SubAgentRunOutput:
         spec = ticket.worktree
+        target_ws, target_trees, allow_target_writes = self._target_for_ticket(ticket)
         if ticket.document_step:
             if (not ticket.plan_id or spec or ticket.require_isolated_write or ticket.stage_file
                     or ticket.expected_result not in {"inspect", "file"} or ticket.verify_command):
@@ -172,21 +196,45 @@ class BuiltinCodeRuntime:
         if writes and artifact_targets and ticket.expected_result in {"file", "code_change"}:
             scoped = replace(ticket, scope_paths=sorted(artifact_targets))
             return await self._run_model(scoped, skill, None, writable=True)
-        if writes and not self._allow_project_writes:
+        if writes and not allow_target_writes:
             if ticket.expected_result == "file" and spec is None and not ticket.require_isolated_write:
                 return await self._run_model(ticket, skill, None, writable=True)
-            return SubAgentRunOutput(False, "当前工作区包含正在运行的 Human Agent，请在独立项目目录执行代码修改。",
-                                     spinal_violation=True, exit_code=-1)
+            if ticket.execution_scope is not None and ticket.execution_scope.is_external_workspace:
+                return await self._run_model(ticket, skill, None, writable=False)
+            return SubAgentRunOutput(
+                False,
+                "当前工作区包含正在运行的 Human Agent，不允许直接修改自身源码。请切换到独立项目目录后再执行代码修改。",
+                spinal_violation=True,
+                exit_code=-1,
+            )
         if writes and spec is None:
-            if not await asyncio.to_thread(self._worktrees.has_baseline):
-                proposal = await asyncio.to_thread(self._worktrees.inspect_baseline_bootstrap)
+            if ticket.execution_scope is None:
+                external = resolve_external_read_target(
+                    workspace=self._workspace, protected_paths=self._protected_paths,
+                    user_request=ticket.user_request, source_needed=ticket.source_needed,
+                )
+                if external is not None:
+                    if external.status == "forbidden":
+                        return SubAgentRunOutput(False, external.reason, spinal_violation=True, exit_code=-1)
+                    if external.status in {"missing", "ambiguous"}:
+                        return SubAgentRunOutput(False, external.reason, needs_input=True, exit_code=-1)
+                    if ticket.expected_result == "code_change" or ticket.require_isolated_write:
+                        return SubAgentRunOutput(
+                            False,
+                            f"外部路径 {external.display_path} 目前仅支持审批后的只读排查，不支持跨工作区直接修改代码。"
+                            "如需修改，请将工作区切换到该目录后再执行。",
+                            needs_input=True, exit_code=-1,
+                        )
+                    return await self._run_model(ticket, skill, None, writable=False)
+            if not await asyncio.to_thread(target_trees.has_baseline):
+                proposal = await asyncio.to_thread(target_trees.inspect_baseline_bootstrap)
                 if proposal is not None and not await self._authorize(
                     ticket.task_id, ticket.organ_id, proposal, rule="init_git_baseline",
                 ):
                     return SubAgentRunOutput(False, "未批准初始化 Git 基线。", baseline_approved=False, exit_code=-1)
-                await asyncio.to_thread(self._worktrees.bootstrap_baseline)
+                await asyncio.to_thread(target_trees.bootstrap_baseline)
             spec = await asyncio.to_thread(
-                self._worktrees.create_worktree, key, f"ha/{key}/task", ticket.worktree_base_ref,
+                target_trees.create_worktree, key, f"ha/{key}/task", ticket.worktree_base_ref,
             )
         try:
             return await self._run_in_checkout(ticket, skill, spec, writes=writes)
@@ -246,7 +294,7 @@ class BuiltinCodeRuntime:
         outcome.artifact_paths = []
         outcome.learning_outcome = None
         outcome.commit_sha, outcome.changed_files, _ = await asyncio.to_thread(
-            self._worktrees.inspect_changes, spec, scope_paths=ticket.scope_paths,
+            self._target_for_ticket(ticket)[1].inspect_changes, spec, scope_paths=ticket.scope_paths,
         )
         if not outcome.changed_files or not outcome.commit_sha:
             outcome.success = False
@@ -273,7 +321,7 @@ class BuiltinCodeRuntime:
                     json.dump(receipt,record,ensure_ascii=False,allow_nan=False)
                 if outcome.verification_passed:
                     break
-                patch=await asyncio.to_thread(save_worktree_patch,self._worktrees,self._workspace,self._logs,
+                patch=await asyncio.to_thread(save_worktree_patch,self._target_for_ticket(ticket)[1],self._target_for_ticket(ticket)[0],self._logs,
                     key,spec,spec.base_ref,commit,logical_log_prefix=self._logical_log_prefix)
                 if patch:
                     outcome.artifact_paths.append(patch)
@@ -320,7 +368,7 @@ class BuiltinCodeRuntime:
                 retried.worktree, retried.branch_name = spec, spec.branch_name
                 if retried.success:
                     new_commit, new_changed, _ = await asyncio.to_thread(
-                        self._worktrees.inspect_changes, spec, scope_paths=ticket.scope_paths,
+                        self._target_for_ticket(ticket)[1].inspect_changes, spec, scope_paths=ticket.scope_paths,
                     )
                     if new_changed and new_commit and new_commit != prev_commit:
                         retried.commit_sha, retried.changed_files = new_commit, new_changed
@@ -334,7 +382,7 @@ class BuiltinCodeRuntime:
                 if outcome.commit_sha:
                     self._logs.mkdir(mode=0o700, parents=True, exist_ok=True)
                     patch = await asyncio.to_thread(
-                        save_worktree_patch, self._worktrees, self._workspace, self._logs, ticket.task_id,
+                        save_worktree_patch, self._target_for_ticket(ticket)[1], self._target_for_ticket(ticket)[0], self._logs, ticket.task_id,
                         spec, spec.target_commit, outcome.commit_sha, logical_log_prefix=self._logical_log_prefix,
                     )
                     if patch and patch not in outcome.artifact_paths:
@@ -372,6 +420,7 @@ class BuiltinCodeRuntime:
             **({"approved_command": ticket.approved_command} if ticket.approved_command is not None else {}),
             **({"board_path": ticket.collab_board_path} if ticket.collab_board_path else {}),
             **({"notes_path": ticket.notes_path} if ticket.notes_path else {}),
+            **({"execution_scope": ticket.execution_scope} if ticket.execution_scope is not None else {}),
         )
 
     def protected_snapshot_paths(self, ticket: OrganTicket) -> list[Path]:
@@ -408,7 +457,7 @@ class BuiltinCodeRuntime:
             return
 
         def execute() -> tuple[str, CommandArtifact]:
-            with self._worktrees.snapshot_commit(commit) as verified:
+            with self._target_for_ticket(ticket)[1].snapshot_commit(commit) as verified:
                 protected = self.protected_snapshot_paths(ticket)
                 timeout = (
                     {"timeout_s": min(15, max(1, int(execution.timeout_sec)))}
@@ -440,8 +489,9 @@ class BuiltinCodeRuntime:
         self, ticket: OrganTicket, spec: WorktreeSpec, outcome: SubAgentRunOutput,
         *, verified_command: str | None = None,
     ) -> SubAgentRunOutput:
+        target_ws, target_trees, _ = self._target_for_ticket(ticket)
         tip, changed, summary = await asyncio.to_thread(
-            self._worktrees.summarize, spec, spec.target_commit, head_ref=outcome.commit_sha or "HEAD",
+            target_trees.summarize, spec, spec.target_commit, head_ref=outcome.commit_sha or "HEAD",
         )
         if outcome.regression_readback:
             receipt=outcome.regression_readback()
@@ -451,7 +501,7 @@ class BuiltinCodeRuntime:
         outcome.commit_sha, outcome.changed_files = tip, changed
         self._logs.mkdir(mode=0o700, parents=True, exist_ok=True)
         patch = await asyncio.to_thread(
-            save_worktree_patch, self._worktrees, self._workspace, self._logs, ticket.task_id,
+            save_worktree_patch, target_trees, target_ws, self._logs, ticket.task_id,
             spec, spec.target_commit, tip, logical_log_prefix=self._logical_log_prefix,
         )
         if patch:
@@ -460,8 +510,8 @@ class BuiltinCodeRuntime:
         if (ticket.routing.get("delivery",{}).get("contract",{}).get("mode")=="enforce"
                 and ticket.expected_result!="file" and outcome.verification_passed is not True):
             req_outs = {
-                Path(p).relative_to(self._workspace.resolve()).as_posix()
-                if Path(p).is_absolute() and Path(p).resolve().is_relative_to(self._workspace.resolve())
+                Path(p).relative_to(target_ws.resolve()).as_posix()
+                if Path(p).is_absolute() and Path(p).resolve().is_relative_to(target_ws.resolve())
                 else p.lstrip("/")
                 for p in output_paths(ticket.user_request)
             }
@@ -486,20 +536,20 @@ class BuiltinCodeRuntime:
         outcome.success = False
         if not outcome.merge_approved:
             outcome.one_line_summary = "合并未获批准。工作区文件保持原样。"
-            await self._cleanup(spec)
+            await self._cleanup(spec, target_trees)
             return outcome
         outcome.success = await asyncio.to_thread(
-            self._worktrees.merge_to_main, spec.branch_name, f"Human Agent: {ticket.task_id}",
+            target_trees.merge_to_main, spec.branch_name, f"Human Agent: {ticket.task_id}",
             expected_commit=tip, expected_target=(spec.target_ref, spec.target_commit),
         )
         if outcome.success:
             reported_files = changed if ticket.expected_result == "file" else []
-            outcome.artifact_paths.extend(path for path in reported_files if (self._workspace / path).is_file())
+            outcome.artifact_paths.extend(path for path in reported_files if (target_ws / path).is_file())
             outcome.learning_outcome = True if ticket.expected_result == "file" or outcome.verification_passed else None
             if outcome.file_readback or outcome.document_readbacks:
                 # The checkout is about to disappear. Pin review to the authorized merged files
                 # and their original digests, never to the generated approval patch.
-                files = WorkspaceFiles(self._workspace, self._protected_paths)
+                files = WorkspaceFiles(target_ws, self._protected_paths)
                 pinned_docs: list[tuple[str, str]] = []
                 for cb in outcome.document_readbacks:
                     written_doc = cb()
@@ -521,14 +571,15 @@ class BuiltinCodeRuntime:
                 elif len(outcome.document_readbacks) == 1:
                     outcome.file_readback = outcome.document_readbacks[0]
             outcome.one_line_summary = f"已合并 {len(changed)} 个文件的改动。"
-            await self._cleanup(spec)
+            await self._cleanup(spec, target_trees)
         else:
             outcome.one_line_summary = "目标文件或工作区版本有变化，合并未执行。"
         return outcome
 
-    async def _cleanup(self, spec: WorktreeSpec) -> None:
+    async def _cleanup(self, spec: WorktreeSpec, trees: WorktreeManagerPort | None = None) -> None:
+        manager = trees or self._worktrees
         try:
-            await asyncio.to_thread(self._worktrees.cleanup_worktree, spec, delete_branch=True)
+            await asyncio.to_thread(manager.cleanup_worktree, spec, delete_branch=True)
         except (OSError, WorktreeError):
             # The operator can still inspect the retained diff and task state.
             pass

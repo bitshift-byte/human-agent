@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from "react";
 import { AnimatePresence, motion } from "motion/react";
-import { Check, ChevronDown, Copy } from "lucide-react";
+import { Brain, Check, ChevronDown, Copy } from "lucide-react";
 import { TIMELINE_STATUS, type TimelineEntry } from "@/components/chat/specialistHelpers";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { cn, formatShortTime } from "@/lib/utils";
@@ -73,6 +73,107 @@ function FormattedToolInput({ text }: { text: string }) {
         );
       })}
     </div>
+  );
+}
+
+function InlineThinkingEntry({
+  text,
+  active,
+  time,
+  ts,
+  hasAnyTime,
+  showTime,
+}: {
+  text: string;
+  active: boolean;
+  time: string;
+  ts: string;
+  hasAnyTime: boolean;
+  showTime: boolean;
+}) {
+  const [open, setOpen] = useState(active);
+  const userToggledRef = useRef(false);
+  const prevActiveRef = useRef(active);
+  const scrollRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    const prev = prevActiveRef.current;
+    prevActiveRef.current = active;
+    if (!prev && active) {
+      userToggledRef.current = false;
+      setOpen(true);
+    } else if (prev && !active && !userToggledRef.current) {
+      setOpen(false);
+    }
+  }, [active]);
+
+  useEffect(() => {
+    if (active && open && scrollRef.current) {
+      scrollRef.current.scrollTop = scrollRef.current.scrollHeight;
+    }
+  }, [active, open, text]);
+
+  return (
+    <li className="my-1 min-w-0">
+      <div className="flex min-w-0 items-center gap-2 py-[3px] text-[13px] leading-5">
+        <Brain
+          className={cn(
+            "size-3.5 shrink-0 text-[var(--accent-primary)]",
+            active && "motion-safe:animate-pulse"
+          )}
+          aria-hidden="true"
+        />
+        <button
+          type="button"
+          aria-expanded={open}
+          onClick={() => {
+            userToggledRef.current = true;
+            setOpen((v) => !v);
+          }}
+          className="flex min-w-0 flex-1 cursor-pointer items-center gap-2 rounded-md px-1 -mx-1 py-0.5 text-left transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]"
+        >
+          <span className={cn("shrink-0 font-medium text-[var(--fg-muted)]", active && "text-shimmer")}>
+            {active ? "正在思考…" : "已思考"}
+          </span>
+          <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]/85">
+            · {text.length} 字
+          </span>
+          <span className="ml-auto flex shrink-0 items-center gap-2 self-center">
+            {hasAnyTime && (showTime ? (
+              <time dateTime={ts} className="w-9 text-right text-[11px] tabular-nums text-[var(--fg-muted)]">
+                {time}
+              </time>
+            ) : (
+              <span className="w-9 shrink-0" aria-hidden="true" />
+            ))}
+            <span className="grid size-4 place-items-center text-[var(--fg-muted)]">
+              <ChevronDown
+                className={cn("size-3.5 transition-transform duration-150", open && "rotate-180")}
+                aria-hidden="true"
+              />
+            </span>
+          </span>
+        </button>
+      </div>
+      <AnimatePresence initial={false}>
+        {open && (
+          <motion.div
+            initial={{ height: 0, opacity: 0 }}
+            animate={{ height: "auto", opacity: 1 }}
+            exit={{ height: 0, opacity: 0 }}
+            transition={{ duration: 0.16, ease: "easeOut" }}
+            className="overflow-hidden"
+          >
+            <div
+              ref={scrollRef}
+              className="thinking-prose mb-2 ml-[22px] mt-1 max-h-52 overflow-y-auto whitespace-pre-wrap break-words rounded-r-xl border-l-2 border-[var(--border-strong)]/80 bg-[var(--bg-recessed)]/70 px-3 py-2 text-[12.5px] leading-[1.68] text-[var(--fg-secondary)] [overflow-wrap:anywhere]"
+            >
+              {text}
+            </div>
+          </motion.div>
+        )}
+      </AnimatePresence>
+    </li>
   );
 }
 
@@ -175,10 +276,10 @@ export function StepTimeline({
     };
   }, []);
 
-  const toolCount = entries.filter((e) => e.kind !== "note").length;
+  const toolCount = entries.filter((e) => e.kind !== "note" && e.kind !== "thinking").length;
   const displayedStepCount = toolCount > 0 ? toolCount : entries.length;
   const expandableEntries = entries.filter(
-    (e) => e.kind !== "note" && Boolean(e.input || e.output || e.status === "running")
+    (e) => e.kind !== "note" && e.kind !== "thinking" && Boolean(e.input || e.output || e.status === "running")
   );
   const allExpanded =
     expandableEntries.length > 0 &&
@@ -253,6 +354,19 @@ export function StepTimeline({
           const time = formatShortTime(ts);
           const showTime = Boolean(time) && time !== formatShortTime(entries[index - 1]?.ts);
           const noteText = text || title;
+          if (kind === "thinking" && text) {
+            return (
+              <InlineThinkingEntry
+                key={id}
+                text={text}
+                active={status === "running"}
+                time={time}
+                ts={ts ?? ""}
+                hasAnyTime={hasAnyTime}
+                showTime={showTime}
+              />
+            );
+          }
           if (kind === "note" && noteText) {
             return (
               <li key={id} className="my-1.5 min-w-0">

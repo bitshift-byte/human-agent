@@ -1,7 +1,6 @@
 """Fixed Docker trials. There are no host mounts, free-form commands or runtime downloads."""
 
 import json
-import re
 import shutil
 import subprocess
 import time
@@ -21,10 +20,15 @@ from .templates import SCRIPT, SCRIPT_DIGEST
 
 _UNAVAILABLE = "请启动本机 Linux Docker、准备 python:3.13-slim 镜像后重新生成实验单，或先复算已有数据。"
 _LABEL = "human-agent.trial"
+_LOWER_HEX = frozenset("0123456789abcdef")
+
+
+def _is_lower_hex(value: object, length: int) -> bool:
+    return isinstance(value, str) and len(value) == length and all(ch in _LOWER_HEX for ch in value)
 
 
 def _name(trial):
-    if not re.fullmatch("[a-f0-9]{32}", trial["id"]):
+    if not _is_lower_hex(trial["id"], 32):
         raise ValueError("实验编号无效。")
     return "human-agent-trial-" + trial["id"]
 
@@ -102,9 +106,10 @@ class DockerTrials:
             docker = self._cli()
             if docker and docker_ready(docker):
                 image = docker_query(docker, "image", "inspect", "--format", "{{.Id}}", DOCKER_IMAGE)
-                if not image.returncode and re.fullmatch("sha256:[a-f0-9]{64}", image.stdout.strip()):
+                image_id = image.stdout.strip()
+                if not image.returncode and image_id.startswith("sha256:") and _is_lower_hex(image_id[7:], 64):
                     return {
-                        "image": image.stdout.strip(),
+                        "image": image_id,
                         "engine": _engine(docker),
                         "script_digest": SCRIPT_DIGEST,
                         "cpu_limit": 1,
@@ -130,7 +135,7 @@ class DockerTrials:
             except subprocess.TimeoutExpired as exc:
                 raise ValueError(_UNAVAILABLE) from exc
         identifier = created.stdout.strip()
-        if created.returncode or not re.fullmatch("[0-9a-f]{64}", identifier):
+        if created.returncode or not _is_lower_hex(identifier, 64):
             raise ValueError(_UNAVAILABLE)
         if not authorized():
             return {"rounds": [], "reason": "许可已撤回或已取消。"}
@@ -185,7 +190,7 @@ class DockerTrials:
                 )
             identifier, label = found.stdout.strip().split()
             return bool(
-                re.fullmatch("[a-f0-9]{64}", identifier)
+                _is_lower_hex(identifier, 64)
                 and label == trial["snapshot_id"]
                 and remove_container(docker, identifier)
             )

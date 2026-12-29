@@ -7,9 +7,11 @@ import stat
 import subprocess
 import sys
 import sysconfig
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from pathlib import Path
 from tempfile import TemporaryDirectory
+
+from human_agent.contracts import MountSpec
 
 _PACKAGED_BWRAP = Path(__file__).resolve().parents[3] / "bin" / "bwrap"
 _SYSTEM_BWRAP = tuple(map(Path, ("/usr/bin/bwrap", "/bin/bwrap", "/usr/local/bin/bwrap")))
@@ -82,8 +84,17 @@ def _python_mounts(scratch: Path) -> list[str]:
 
 def command_line(
     binary: Path, snapshot: Path, scratch: Path, shell_args: list[str], *, allow_write: bool,
+    mounts: Collection[MountSpec] = (),
 ) -> list[str]:
     system_mounts = [arg for path in _SYSTEM_RUNTIME if Path(path).exists() for arg in ("--ro-bind", path, path)]
+    extra_binds: list[str] = []
+    for mount in mounts:
+        src = Path(mount.path).resolve()
+        if not src.exists():
+            continue
+        alias = (mount.alias or src.name).strip("/")
+        flag = "--bind" if mount.mode == "rw" else "--ro-bind"
+        extra_binds.extend((flag, str(src), f"/mounts/{alias}"))
     return [
         str(binary), "--unshare-user", "--disable-userns", "--unshare-ipc", "--unshare-pid",
         "--unshare-net", "--unshare-uts", "--cap-drop", "ALL", "--die-with-parent", "--new-session",
@@ -96,6 +107,7 @@ def command_line(
         "--dev-bind", "/dev/urandom", "/dev/urandom", "--dev-bind", "/dev/zero", "/dev/zero",
         "--perms", "0700", "--size", _SCRATCH_SIZE, "--tmpfs", "/tmp",
         "--bind" if allow_write else "--ro-bind", str(snapshot), "/workspace",
+        *extra_binds,
         "--remount-ro", "/", "--chdir", "/workspace", "--", *shell_args,
     ]
 

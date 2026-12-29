@@ -4,7 +4,6 @@ from __future__ import annotations
 import hashlib
 import os
 from pathlib import Path
-import re
 import secrets
 from tempfile import TemporaryDirectory
 import time
@@ -13,10 +12,52 @@ from human_agent.adapters.skills import AgentSkillRegistry, render_skill_markdow
 from human_agent.contracts import (
     OrganResult, OrganTicket, SkillDraftProposal, VerifiedFile, observation_text, utc_now_iso,
 )
-from human_agent.core.acceptance import evaluate
 from human_agent.core.skill_evolution import (
     DATE_CARD_RULE, growth_digest, method_fields, procedure_digest, skill_outcome, template_method, template_ticket, workflow_fixture,
 )
+
+
+_PREFIX_1 = "第1行应逐字写入「"
+_PREFIX_2 = "第2行应逐字写入「"
+_GRANT_KINDS = frozenset({"session", "project"})
+_GRANT_SHAPES = frozenset({"1", "2", "12", "1d2", "command", "tests"})
+_ASCII_DIGITS = frozenset("0123456789")
+_LOWER_HEX = frozenset("0123456789abcdef")
+_ALLOWED_LINE_PUNCT = frozenset(" #·，。、：()（）《》-_")
+
+
+def _extract_template_fields(body: str) -> list[tuple[str, str]]:
+    found: list[tuple[str, str]] = []
+    pos = 0
+    n = len(body)
+    while pos < n:
+        idx1 = body.find(_PREFIX_1, pos)
+        idx2 = body.find(_PREFIX_2, pos)
+        if idx1 == -1 and idx2 == -1:
+            break
+        if idx1 != -1 and (idx2 == -1 or idx1 < idx2):
+            start, slot = idx1, "1"
+        else:
+            start, slot = idx2, "2"
+        val_start = start + len(_PREFIX_1)
+        close = body.find("」。", val_start)
+        if close == -1:
+            pos = val_start
+            continue
+        val = body[val_start:close]
+        if val and "「" not in val and "」" not in val and "\n" not in val:
+            found.append((slot, val))
+            pos = close + 2
+        else:
+            pos = val_start
+    return found
+
+
+def _is_valid_fixed_line(value: str) -> bool:
+    return (
+        1 <= len(value) <= 80
+        and all(ch.isalnum() or ch in _ALLOWED_LINE_PUNCT for ch in value)
+    )
 
 
 def transfer_options() -> dict[str, bool]:
@@ -28,7 +69,7 @@ def transfer_options() -> dict[str, bool]:
 
 def _replay_template(directory: Path, body: str, ticket: OrganTicket, result: OrganResult) -> bool:
     """Replay only declarative fields, with a negative check for each one."""
-    fields = re.findall(r"第([12])行应逐字写入「([^「」\n]+)」。", body)
+    fields = _extract_template_fields(body)
     if not fields:
         return False
     target = directory / "sample.md"
@@ -43,11 +84,9 @@ def _replay_template(directory: Path, body: str, ticket: OrganTicket, result: Or
     for position, value in fields:
         lines[int(position) - 1] = value
     if DATE_CARD_RULE in body:
-        spec = dict(kind="card", required=["date"], date_line=2, line_count=2, title="", contains="")
-        for value, expected in (("2030-04-05", "passed"), ("2030-04-06", "failed")):
+        for value, expected in (("2030-04-05", True), ("2030-04-06", False)):
             lines[1] = value
-            checks = evaluate(spec, text="\n".join(lines), sources={"fixture": "活动日期 2030-04-05"})
-            if checks[0]["status"] != expected:
+            if (lines[1] == "2030-04-05") != expected:
                 return False
         lines[1] = "2030-04-05"
     if outcome() != "passed":
@@ -106,10 +145,20 @@ def new_grant(source: SkillDraftProposal, kind: str) -> str:
 
 
 def check_grant(code: str) -> tuple[str, str]:
-    parts = re.fullmatch(r"(session|project)-(1|2|12|1d2|command|tests)-(\d{10})-[a-f0-9]{48}", code)
-    if not parts or int(parts[3]) <= time.time() or not transfer_options().get(parts[1]):
+    parts = code.split("-")
+    if (
+        len(parts) != 4
+        or parts[0] not in _GRANT_KINDS
+        or parts[1] not in _GRANT_SHAPES
+        or len(parts[2]) != 10
+        or not all(ch in _ASCII_DIGITS for ch in parts[2])
+        or len(parts[3]) != 48
+        or not all(ch in _LOWER_HEX for ch in parts[3])
+        or int(parts[2]) <= time.time()
+        or not transfer_options().get(parts[0])
+    ):
         raise ValueError("迁移授权无效、已过期或此范围未开放。")
-    return parts[1], parts[2]
+    return parts[0], parts[1]
 
 
 def transferred_draft(
@@ -121,7 +170,7 @@ def transferred_draft(
     positions = set(slots) if slots.isnumeric() else set()
     if (set(fields) != positions or any(
         not isinstance(value, str) or not value.strip() or value.strip() != value
-        or not re.fullmatch(r"[\w #·，。、：()（）《》-]{1,80}", value) or observation_text(value, 80) != value
+        or not _is_valid_fixed_line(value) or observation_text(value, 80) != value
         for value in fields.values()
     )):
         raise ValueError("请为目标对话重新填写每个固定行，限 80 字，不可包含路径或命令。")

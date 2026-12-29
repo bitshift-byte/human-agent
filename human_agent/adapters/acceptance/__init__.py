@@ -1,9 +1,7 @@
-"""Workspace-bound acceptance, with no write capability."""
+"""Workspace-bound read-only acceptance adapters."""
 
-from .verifier import AcceptanceVerifier
+from .judge_adapter import ToolUsingJudgeAdapter
 from .observations import FileObservationReader
+from .verifier import AcceptanceVerifier
 
-__all__ = ["AcceptanceVerifier", "FileObservationReader"]
-
-from .diagrams import render_diagrams
-__all__ += ["render_diagrams"]
+__all__ = ["AcceptanceVerifier", "FileObservationReader", "ToolUsingJudgeAdapter"]

@@ -3,25 +3,35 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import logging
-import re
 from pathlib import PurePosixPath
 from collections.abc import Awaitable, Callable, Collection
 from dataclasses import dataclass, field, replace
 
 from human_agent.contracts import (
-    COMBO_ORGAN_LABELS, DELIVERABLE_TEXT_LIMIT, HandoffPacket, LimbPlan, LimbStatusRecord, LimbStepSpec, OrganExecutionRecord, OrganResult,
-    OrganTicket, PLAN_ORGAN_LABELS, SignalLamp, WorktreeSpec, organ_task_tags, plan_completion_feedback,
-    sanitize_deliverable_text, utc_now_iso, validate_limb_steps,
+    CLI_ORGAN_LABELS, COMBO_ORGAN_LABELS, HandoffPacket, LimbPlan, LimbStatusRecord, LimbStepSpec,
+    OrganExecutionRecord, OrganResult, OrganTicket, PLAN_ORGAN_LABELS, SignalLamp, WorktreeSpec, organ_task_tags,
+    plan_completion_feedback, trace_span, utc_now_iso, validate_limb_steps,
 )
-from human_agent.core.acceptance import check, diagram_checks, empty_test_run, order_checks, test_evidence
+from human_agent.core.acceptance import (
+    check, empty_test_run, source_group, test_evidence,
+)
 from human_agent.ports import AcceptancePort
 from human_agent.core.plasticity import execution_record
 from human_agent.ports import OrganRecordStore, ProprioceptionStore, WorktreeError, WorktreeManagerPort
+from .parallel_helpers import build_plan_deliverable, summarize_partial_read_only
 
 PLAN_ORGAN_ID = "organ_cerebellum"
 logger = logging.getLogger(__name__)
+_PLAN_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def _is_valid_plan_id(value: object) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 40 and all(ch in _PLAN_ID_CHARS for ch in value)
+
+
+def _is_source_path_token(path: str) -> bool:
+    return bool(path) and all(ch.isalnum() or ch in "_./-" for ch in path)
 
 
 @dataclass(slots=True)
@@ -40,6 +50,8 @@ class _Run:
     sources: dict[str,str] = field(default_factory=dict)
     reviewer: str | None = None
     revisions: dict[str, str] = field(default_factory=dict)
+    contract: dict = field(default_factory=dict)
+    pure_inspect: bool = False
 
     @property
     def outputs(self) -> tuple[str, ...]:
@@ -66,6 +78,7 @@ class CerebellumOrchestrator:
         organ_ids: Collection[str],
         protected_project: bool = False,
         verifier: AcceptancePort | None = None, repairs: bool = True,
+        max_parallel_steps: int = 3,
         save_patch: Callable[[str, WorktreeSpec, str, str], Awaitable[str | None]] | None = None,
         organ_records: OrganRecordStore | None = None,
         on_artifacts: Callable[[str, list[str]], None] | None = None,
@@ -81,6 +94,7 @@ class CerebellumOrchestrator:
         self._on_step = on_step
         self._organ_ids = frozenset(organ_ids)
         self.protected_project = protected_project
+        self._max_parallel_steps = min(6, max(1, int(max_parallel_steps)))
         self._dynamic_organs: dict[str, bool] = {}
         self._save_patch = save_patch
         self._organ_records = organ_records
@@ -115,11 +129,11 @@ class CerebellumOrchestrator:
         self._publish(updated)
         self._live[key] = updated
 
-    async def execute_plan(self, plan: LimbPlan) -> OrganResult:
+    async def execute_plan(self, plan: LimbPlan, *, contract: dict | None = None) -> OrganResult:
         result = OrganResult(plan.plan_id, PLAN_ORGAN_ID, False, "", lamp=SignalLamp.RED, exit_code=-1)
         run = None
         try:
-            if not re.fullmatch(r"[A-Za-z0-9_-]{1,40}", plan.plan_id):
+            if not _is_valid_plan_id(plan.plan_id):
                 raise ValueError("编排标识无效。")
             ancestors = validate_limb_steps(plan.steps, self.organ_ids, verify_command=plan.verify_command,
                                             protected_project=self.protected_project)
@@ -136,7 +150,17 @@ class CerebellumOrchestrator:
                 ancestors = validate_limb_steps(plan.steps, self.organ_ids, protected_project=self.protected_project)
             needs_baseline = bool(plan.verify_command) or any(
                 step.expected_result in {"code_change", "verify"} for step in plan.steps)
-            has_baseline = not plan.document_plan and await asyncio.to_thread(self._worktrees.has_baseline)
+            pure_inspect = (
+                not plan.document_plan
+                and not needs_baseline
+                and all(step.expected_result == "inspect" for step in plan.steps)
+            )
+            uses_cli = any(step.organ_id in CLI_ORGAN_LABELS for step in plan.steps)
+            has_baseline = (
+                not plan.document_plan
+                and not (pure_inspect and not uses_cli)
+                and await asyncio.to_thread(self._worktrees.has_baseline)
+            )
             if not has_baseline and needs_baseline:
                 proposal = await asyncio.to_thread(self._worktrees.inspect_baseline_bootstrap)
                 if proposal is not None:
@@ -150,13 +174,19 @@ class CerebellumOrchestrator:
                     target = await asyncio.to_thread(self._worktrees.current_target)
             else:
                 target = await asyncio.to_thread(self._worktrees.current_target) if has_baseline else None
-            run = _Run(plan, ancestors, self._board.init_plan_board(plan), target, reviewer=reviewer)
+            run = _Run(
+                plan, ancestors, self._board.init_plan_board(plan), target,
+                reviewer=reviewer, pure_inspect=pure_inspect,
+            )
+            if contract and contract.get("mode") == "enforce":
+                run.contract = contract
             self._emit_board(plan.plan_id, "init")
             for step in self._board.get_plan_snapshot(plan.plan_id):
                 self._on_step(step)
             failure = await self._run_steps(run)
             if failure:
                 result.one_line_summary = failure.command_summary or failure.one_line_summary
+                result.runtime_failure = failure.runtime_failure
                 result.needs_input = failure.needs_input
                 result.verification_passed = failure.verification_passed
                 result.verification_exit_code = failure.verification_exit_code
@@ -184,12 +214,12 @@ class CerebellumOrchestrator:
             logger.exception("Plan failed: %s", plan.plan_id)
             result.one_line_summary = "编排遇到运行错误。可查看任务日志后重试。"
         if run:
+            result.repair_count = sum(run.retries.values()) + int(bool(run.revisions))
+            result.initial_checks = run.initial_checks
             if run.reviewer:
                 final = run.results.get(run.reviewer)
                 if run.sources:
-                    result.source_group=hashlib.sha256("".join(sorted(set(run.sources.values()))).encode()).hexdigest()
-                result.initial_checks = run.initial_checks
-                result.repair_count = int(bool(run.revisions))
+                    result.source_group = source_group(run.sources.values())
                 if final:
                     result.document_review = final.document_review
                     result.bundle_checks = final.bundle_checks
@@ -325,65 +355,22 @@ class CerebellumOrchestrator:
         from human_agent.contracts import DocumentReview
         if not self._verifier or not outcome.success:
             return outcome
-        rows, targets, tables = [], [], []
-        for path,digest in run.sources.items():
-            if not self._verifier.matches(path,digest):
-                rows.append(check("source","unknown","原始材料已变化，需重新核对。"))
-            elif path.endswith(".csv"):
-                from human_agent.contracts import VerifiedFile
-                data=self._verifier.evidence_text({"artifact":path,"sources":[]},VerifiedFile(path,digest,()))
-                if data:
-                    tables.append(data[0])
+        rows, targets = [], []
+        for path, digest in run.sources.items():
+            if not self._verifier.matches(path, digest):
+                rows.append(check("source", "unknown", "原始材料已变化，需重新核对。"))
         for item in run.results.values():
             for read in item.document_readbacks:
                 file = read()
-                evidence = file and self._verifier.evidence_text({"artifact":file.path,"sources":[]},file)
-                if not evidence:
-                    rows.append(check("publication","unknown","无法确认交付版本。"))
+                if not file or not file.digest or not self._verifier.matches(file.path, file.digest):
+                    rows.append(check("publication", "unknown", "无法确认交付版本。"))
                     continue
-                text = evidence[0]
-                if file.path.endswith(".csv"):
-                    tables.append(text)
-                tests=diagram_checks(text) if file.path.endswith(".md") else []
-                if file.path.endswith(".md") and not any(c["status"]!="passed" for c in tests):
-                    rendering=self._verifier.render(text)
-                    if rendering:
-                        tests.append(rendering)
-                for row in tests:
-                    rows.append(row)
-                    if row["status"]=="failed":
-                        targets.append(file.path.replace("app-artifacts/", "data/artifacts/", 1))
-        rows.extend(order_checks(tables))
-        if run.revisions:
-            from human_agent.contracts import VerifiedFile
-            for old_path, new_path in run.revisions.items():
-                if not (old_path.endswith(".md") and new_path.endswith(".md")):
-                    continue
-                old_digest = self._verifier.digest(old_path)
-                new_digest = self._verifier.digest(new_path)
-                old_ev = (
-                    self._verifier.evidence_text({"artifact": old_path, "sources": []}, VerifiedFile(old_path, old_digest, ()))
-                    if old_digest else None
-                )
-                new_ev = (
-                    self._verifier.evidence_text({"artifact": new_path, "sources": []}, VerifiedFile(new_path, new_digest, ()))
-                    if new_digest else None
-                )
-                if not old_ev or not new_ev:
-                    continue
-                before_map = {c["key"]: c["status"] for c in diagram_checks(old_ev[0])}
-                after_map = {c["key"]: c["status"] for c in diagram_checks(new_ev[0])}
-                regressed = [k for k, st in before_map.items() if st == "passed" and after_map.get(k) != "passed"]
-                if regressed:
-                    rows.append(
-                        check("non_regression", "failed", f"修订版导致原有通过项退化：{', '.join(regressed)}")
-                    )
+                rows.append(check("publication", "passed", f"已落盘且哈希一致（{file.path}）。"))
         outcome.bundle_checks = rows
-        invalid = [x for x in rows if x["status"]!="passed"]
+        invalid = [x for x in rows if x["status"] != "passed"]
         if invalid:
             reason = " ".join(x["detail"] for x in invalid)[:500]
-            fix = bool(targets) and all(x["status"]=="failed" and x["key"] in {"diagram","messages","render"} for x in invalid)
-            review = DocumentReview("revise" if fix else "blocked",reason,tuple(dict.fromkeys(targets)) if fix else ())
+            review = DocumentReview("blocked", reason, tuple(dict.fromkeys(targets)))
             return replace(outcome, success=False, document_review=review, one_line_summary=reason)
         return outcome
 
@@ -408,13 +395,19 @@ class CerebellumOrchestrator:
                         packets.append(self._packet(key, writer))
                 spec = await self._checkout(run, step, base)
                 jobs.append((step, spec, packets))
+            sem = asyncio.Semaphore(self._max_parallel_steps)
+
+            async def _bounded_call(s: LimbStepSpec, sp: WorktreeSpec | None, pk: list[HandoffPacket]) -> OrganResult:
+                async with sem:
+                    return await self._call(run, s, sp, pk)
+
             # A wave starts only after each member received its pinned base. Results are
             # applied in plan order so retries and dependency invalidation are deterministic.
             watcher = asyncio.create_task(self._watch_live_notes(run.plan.plan_id)) if len(jobs) > 1 else None
             try:
                 async with asyncio.TaskGroup() as tasks:
                     batch = [
-                        (step, tasks.create_task(self._call(run, step, spec, packets))) for step, spec, packets in jobs
+                        (step, tasks.create_task(_bounded_call(step, spec, packets))) for step, spec, packets in jobs
                     ]
             finally:
                 if watcher is not None:
@@ -430,15 +423,32 @@ class CerebellumOrchestrator:
                 key = step.step_id
                 if key not in run.results:
                     continue
+                if run.pure_inspect and not (bad.spinal_violation or bad.needs_input or bad.approval_denied):
+                    for dep_id, dep_ancestors in run.ancestors.items():
+                        if key in dep_ancestors and dep_id not in run.results:
+                            skipped = OrganResult(
+                                f"{run.plan.plan_id}-{dep_id}-skipped", steps[dep_id].organ_id, False,
+                                f"上游步骤 {key} 未完成，已跳过。", exit_code=-1,
+                            )
+                            run.results[dep_id] = skipped
+                            self._publish(LimbStatusRecord(
+                                run.plan.plan_id, dep_id, steps[dep_id].organ_id, "failed",
+                                scope_paths=steps[dep_id].scope_paths, detail=skipped.one_line_summary,
+                                attempt=run.attempts.get(dep_id, 0),
+                            ))
+                    continue
                 target_id = step.on_failure_retry_step
                 count = run.retries.get(key, 0)
                 if (
                     not target_id or count >= step.max_retries or bad.needs_input or bad.approval_denied
+                    or bad.runtime_failure
                     or bad.spinal_violation or False in (bad.merge_approved, bad.baseline_approved)
                     or not (bad.verification_passed is False or bad.exit_code != 0)
                 ):
                     return bad
                 run.retries[key] = count + 1
+                if not run.initial_checks and bad.verification_passed is False and (bad.verification_exit_code or 0) > 0:
+                    run.initial_checks = [check("tests", "failed", "编排中的首次验证未通过。")]
                 previous = run.results[target_id]
                 previous.verification_passed = False
                 self._board.append_note(run.plan.plan_id, step.organ_id, f"{key} 验收失败，回打 {target_id}。")
@@ -458,6 +468,11 @@ class CerebellumOrchestrator:
                             scope_paths=steps[depend].scope_paths, detail="等待基于修复后的提交重跑",
                             attempt=run.attempts[depend],
                         ))
+        if run.pure_inspect and not any(outcome.success for outcome in run.results.values()):
+            return next(
+                (run.results[step.step_id] for step in run.plan.steps if step.step_id in run.results),
+                None,
+            )
         return None
 
     async def _checkout(self, run: _Run, step: LimbStepSpec, base: str | None) -> WorktreeSpec | None:
@@ -517,32 +532,34 @@ class CerebellumOrchestrator:
                     and any(p.endswith(".md") for p in step.scope_paths)):
                 instruction += ("\n如用 Mermaid，代码块首行直接写图类型。标题放在代码块外，"
                                 "禁用 YAML 头、配置指令和 click。核对图内数字、消息条数和正文。")
-            ticket = OrganTicket(
-                task_id, step.organ_id, instruction, user_request=plan.user_request,
-                expected_result=step.expected_result, topic_id=plan.topic_id, source_needed=step.source_needed,
-                session_id=plan.session_id, request_id=plan.request_id,
-                worktree_base_ref=spec.base_ref if spec else None, scope_paths=step.scope_paths,
-                verify_command=step.verify_command, handoff_packets=packets, worktree=spec,
-                worktree_key=spec.worktree_id if spec else None,
-                collab_board_path=run.board_path,
-                notes_path=self._board.note_path(*key) if step.step_id in run.handoff_steps else None,
-                cli_session_id=cli_session_id, defer_merge_approval=True, document_step=plan.document_plan,
-                review_paths=run.outputs if step.step_id == run.reviewer else (), revision_feedback=revision_feedback,
-                read_only=step.read_only or (plan.document_plan and step.expected_result == "inspect"),
-                plan_id=plan.plan_id, step_id=step.step_id,
-                context_pack=None if cli_session_id else plan.context_pack,
-            )
-            if self._verifier and plan.document_plan:
-                outputs = set(run.outputs) | set(run.revisions)
-                for path in (step.source_needed or "").splitlines():
-                    if path in outputs or not re.fullmatch(r"[\w./-]+",path):
-                        continue
-                    digest = await asyncio.to_thread(self._verifier.digest,path)
-                    if not digest and "." in path:
-                        raise ValueError("缺少指定材料或无法验证版本："+path[:120])
-                    if digest and run.sources.setdefault(path,digest)!=digest:
-                        raise ValueError("原始材料已变更，请重新确认。")
-            outcome = await self._execute_step(ticket)
+            with trace_span(plan.trace_id or None, plan.parent_span_id or None) as step_span:
+                ticket = OrganTicket(
+                    task_id, step.organ_id, instruction, user_request=plan.user_request,
+                    expected_result=step.expected_result, topic_id=plan.topic_id, source_needed=step.source_needed,
+                    session_id=plan.session_id, request_id=plan.request_id,
+                    worktree_base_ref=spec.base_ref if spec else None, scope_paths=step.scope_paths,
+                    verify_command=step.verify_command, handoff_packets=packets, worktree=spec,
+                    worktree_key=spec.worktree_id if spec else None,
+                    collab_board_path=run.board_path,
+                    notes_path=self._board.note_path(*key) if step.step_id in run.handoff_steps else None,
+                    cli_session_id=cli_session_id, defer_merge_approval=True, document_step=plan.document_plan,
+                    review_paths=run.outputs if step.step_id == run.reviewer else (), revision_feedback=revision_feedback,
+                    read_only=step.read_only or (plan.document_plan and step.expected_result == "inspect"),
+                    plan_id=plan.plan_id, step_id=step.step_id,
+                    context_pack=None if cli_session_id else plan.context_pack,
+                    trace_id=step_span.trace_id, span_id=step_span.span_id, parent_span_id=step_span.parent_span_id,
+                )
+                if self._verifier and plan.document_plan:
+                    outputs = set(run.outputs) | set(run.revisions)
+                    for path in (step.source_needed or "").splitlines():
+                        if path in outputs or not _is_source_path_token(path):
+                            continue
+                        digest = await asyncio.to_thread(self._verifier.digest,path)
+                        if not digest and "." in path:
+                            raise ValueError("缺少指定材料或无法验证版本："+path[:120])
+                        if digest and run.sources.setdefault(path,digest)!=digest:
+                            raise ValueError("原始材料已变更，请重新确认。")
+                outcome = await self._execute_step(ticket)
             if outcome.success and outcome.worktree and outcome.changed_files and outcome.commit_sha and self._save_patch:
                 path = await self._save_patch(task_id, outcome.worktree, outcome.worktree.base_ref, outcome.commit_sha)
                 if path:
@@ -554,7 +571,8 @@ class CerebellumOrchestrator:
             outcome = OrganResult(task_id, step.organ_id, False, str(exc)[:260], exit_code=-1, worktree=spec)
         except Exception:
             logger.exception("Limb step failed: %s", task_id)
-            outcome = OrganResult(task_id, step.organ_id, False, "专员运行出错。", exit_code=-1, worktree=spec)
+            outcome = OrganResult(task_id, step.organ_id, False, "专员运行出错。", exit_code=-1, worktree=spec,
+                                  runtime_failure="runtime_error")
         finally:
             self._live.pop(key, None)
         if outcome.spinal_violation and outcome.success:
@@ -590,7 +608,7 @@ class CerebellumOrchestrator:
             run.evidence.append((ticket, outcome))
         self._publish(replace(
             record, status="completed" if outcome.success else "needs_input" if outcome.needs_input else "failed",
-            detail=outcome.one_line_summary[:220],
+            detail="本步未完成。" if outcome.runtime_failure else outcome.one_line_summary[:220],
             milestone_note=self._board.collect_note(*key) if ticket is not None and ticket.notes_path else "",
             updated_at=utc_now_iso(), artifact_paths=outcome.artifact_paths,
         ))
@@ -598,33 +616,11 @@ class CerebellumOrchestrator:
 
     @staticmethod
     def _build_plan_deliverable(run: _Run) -> str:
-        if run.reviewer:
-            review = run.results[run.reviewer].document_review
-            assert review is not None and review.verdict == "pass"
-            label = "已修正并复验通过" if run.revisions else "已完成并复核通过"
-            files = "、".join(PurePosixPath(p).name for p in run.outputs)
-            return sanitize_deliverable_text(f"{label}。{files}\n\n{review.summary}")
-        reports: list[tuple[str, str]] = []
-        handoff_steps = run.handoff_steps
-        for step in run.plan.steps:
-            if step.step_id in handoff_steps or step.expected_result not in {"inspect", "file"}:
-                continue
-            result = run.results[step.step_id]
-            text = sanitize_deliverable_text(result.deliverable_text or result.structured_findings)
-            if text:
-                reports.append((PLAN_ORGAN_LABELS.get(step.organ_id, "结果"), text))
-        if len(reports) < 2:
-            return reports[0][1] if reports else ""
-
-        headings = ["" if text.startswith("#") else f"### {label}\n" for label, text in reports]
-        bodies = [text for _, text in reports]
-        remaining = DELIVERABLE_TEXT_LIMIT - sum(map(len, headings)) - 2 * (len(bodies) - 1)
-        # Short reports use only their share, leaving the rest for longer reports.
-        for rank, index in enumerate(sorted(range(len(bodies)), key=lambda i: len(bodies[i]))):
-            share = remaining // (len(bodies) - rank)
-            bodies[index] = sanitize_deliverable_text(bodies[index], share)
-            remaining -= len(bodies[index])
-        return "\n\n".join(heading + body for heading, body in zip(headings, bodies))
+        return build_plan_deliverable(
+            run.plan.steps, run.results,
+            handoff_steps=run.handoff_steps, outputs=run.outputs,
+            revisions=len(run.revisions), reviewer=run.reviewer,
+        )
 
     def _record_outcomes(self, run: _Run, result: OrganResult) -> None:
         if self._organ_records is None:
@@ -729,11 +725,14 @@ class CerebellumOrchestrator:
                 if not await self._run_verification(plan, result, spec, run.base, [plan.verify_command]):
                     return
             result.success, result.lamp, result.exit_code = True, SignalLamp.YELLOW, 0
-            summaries = [
-                (PLAN_ORGAN_LABELS.get(step.organ_id, f"第 {index} 步"), run.results[step.step_id].command_summary or run.results[step.step_id].one_line_summary)
-                for index, step in enumerate(plan.steps, start=1)
-            ]
-            result.one_line_summary = plan_completion_feedback(summaries)
+            if run.pure_inspect and any(not outcome.success for outcome in run.results.values()):
+                result.one_line_summary = summarize_partial_read_only(plan.steps, run.results)
+            else:
+                summaries = [
+                    (PLAN_ORGAN_LABELS.get(step.organ_id, f"第 {index} 步"), run.results[step.step_id].command_summary or run.results[step.step_id].one_line_summary)
+                    for index, step in enumerate(plan.steps, start=1)
+                ]
+                result.one_line_summary = plan_completion_feedback(summaries)
             await self._cleanup(run)
             return
         spec = writers[0].worktree if len(writers) == 1 else await self._integrate(run, writers)
@@ -830,4 +829,5 @@ class PlanOrgan:
 
     async def execute(self, ticket: OrganTicket) -> OrganResult:
         assert ticket.limb_plan is not None
-        return await self.cerebellum.execute_plan(ticket.limb_plan)
+        contract = ticket.routing.get("delivery", {}).get("contract")
+        return await self.cerebellum.execute_plan(ticket.limb_plan, contract=contract)

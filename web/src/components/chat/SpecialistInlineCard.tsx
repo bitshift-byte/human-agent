@@ -19,9 +19,12 @@ import {
   STATUS,
   getAutomaticStep,
   getLegacyTimeline,
+  getTaskFailureDetail,
   getTaskResult,
+  isSafetyBlockedTask,
 } from "@/components/chat/specialistHelpers";
 import { StepTimeline } from "@/components/chat/StepTimeline";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { MarkdownView } from "@/components/ui/MarkdownView";
 import { ActionTooltip, Badge, Button } from "@/components/ui/primitives";
 import { cn } from "@/lib/utils";
@@ -77,7 +80,8 @@ function SpecialistThinkingBlock({
   useEffect(() => {
     const prev = prevActiveRef.current;
     prevActiveRef.current = active;
-    if (!prev && active && !userToggledRef.current) {
+    if (!prev && active) {
+      userToggledRef.current = false;
       setOpen(true);
     } else if (prev && !active && !userToggledRef.current) {
       setOpen(false);
@@ -102,25 +106,25 @@ function SpecialistThinkingBlock({
           userToggledRef.current = true;
           setOpen((v) => !v);
         }}
-        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left text-xs transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
+        className="flex w-full cursor-pointer items-center justify-between gap-2 px-3.5 py-2.5 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)] focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-[var(--accent-primary)]"
       >
-        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-secondary)]">
+        <span className="inline-flex items-center gap-1.5 font-medium text-[var(--fg-muted)]">
           <Brain
             className={cn(
-              "size-3.5 text-[var(--accent-primary)]",
+              "size-3.5 shrink-0 text-[var(--accent-primary)]",
               active && "motion-safe:animate-pulse"
             )}
             aria-hidden="true"
           />
           <span className={cn(active && "text-shimmer")}>
-            {active ? "正在思考…" : "思考过程"}
+            {active ? "正在思考…" : "已思考"}
           </span>
-          <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]">
+          <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]/85">
             · {text.length} 字
           </span>
         </span>
         <ChevronDown
-          className={cn("size-3.5 text-[var(--fg-muted)] transition-transform duration-150", open && "rotate-180")}
+          className={cn("size-3.5 text-[var(--fg-muted)] transition-transform duration-200", open && "rotate-180")}
           aria-hidden="true"
         />
       </button>
@@ -130,12 +134,12 @@ function SpecialistThinkingBlock({
             initial={{ height: 0, opacity: 0 }}
             animate={{ height: "auto", opacity: 1 }}
             exit={{ height: 0, opacity: 0 }}
-            transition={{ duration: 0.16, ease: "easeOut" }}
+            transition={{ duration: 0.18, ease: "easeOut" }}
             className="overflow-hidden border-t border-[var(--border-subtle)]"
           >
             <div
               ref={scrollRef}
-              className="thinking-prose my-2.5 ml-3.5 max-h-48 overflow-y-auto whitespace-pre-wrap break-words border-l-2 border-[var(--border-subtle)] pl-3 pr-3.5 text-[12.5px] leading-[1.72] text-[var(--fg-secondary)]"
+              className="thinking-prose my-2.5 ml-3.5 max-h-52 overflow-y-auto whitespace-pre-wrap break-words rounded-r-xl border-l-2 border-[var(--border-strong)]/80 bg-[var(--bg-recessed)]/70 px-3.5 py-2.5 text-[13px] leading-[1.72] text-[var(--fg-secondary)] [overflow-wrap:anywhere]"
             >
               {text}
             </div>
@@ -167,6 +171,7 @@ export function SpecialistInlineCard({
   const [selectedStepId, setSelectedStepId] = useState<string | null>(null);
   const [stopping, setStopping] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+  const [rollbackDialog, setRollbackDialog] = useState<{ mode: "normal" | "force"; files: string[] } | null>(null);
   const [copiedOutput, setCopiedOutput] = useState(false);
 
   const prevStatusRef = useRef<string>(task.status);
@@ -256,10 +261,14 @@ export function SpecialistInlineCard({
   const displayedAnswer = resultText || draftText;
   const isAnswerStreaming = Boolean(!resultText && draftText && running);
   const toolStepCount = useMemo(
-    () => entries.filter((entry) => entry.kind !== "note").length,
+    () => entries.filter((entry) => entry.kind !== "note" && entry.kind !== "thinking").length,
     [entries]
   );
   const displayedStepCount = toolStepCount > 0 ? toolStepCount : entries.length;
+  const hasInlineThinking = useMemo(
+    () => entries.some((entry) => entry.kind === "thinking"),
+    [entries]
+  );
   const isIdenticalToBelowReply = Boolean(
     !running &&
       !currentStep &&
@@ -286,7 +295,12 @@ export function SpecialistInlineCard({
 
   const followups = task.followup_timeline ?? [];
   const hasFollowups = followups.some((attempt) => attempt.round > 0);
-  const statusMeta = STATUS[task.status] ?? { label: task.status, tone: "neutral" as const };
+  const isFailed = task.status === "failed" || task.status === "rejected";
+  const safetyBlocked = isSafetyBlockedTask(task);
+  const failureDetail = isFailed ? getTaskFailureDetail(task, turn) : "";
+  const statusMeta = safetyBlocked
+    ? { label: "安全拦截", tone: "danger" as const }
+    : STATUS[task.status] ?? { label: task.status, tone: "neutral" as const };
   const started = Date.parse(task.started_at ?? "");
 
   useEffect(() => {
@@ -304,10 +318,24 @@ export function SpecialistInlineCard({
   }, [expanded, answerOpen, isAnswerStreaming, displayedAnswer]);
 
   const latestEntry = running ? feed.at(-1) : undefined;
-  const headerSummary = latestEntry
+  const isThinkingActive = Boolean(running && thinkingText && !displayedAnswer);
+  const runningSteps = useMemo(() => steps.filter((step) => step.status === "running"), [steps]);
+  const isParallelRunning = running && runningSteps.length >= 2;
+  const latestSummary = latestEntry
     ? latestEntry.kind === "note"
       ? summarizeLine(latestEntry.text || "") || "正在说明"
+      : latestEntry.kind === "thinking"
+      ? "正在思考…"
       : [latestEntry.title, latestEntry.detail].filter(Boolean).join(" · ")
+    : "";
+  const headerSummary = isParallelRunning
+    ? latestSummary
+      ? `并行 ${runningSteps.length} 步 · ${latestSummary}`
+      : `并行执行中 · ${runningSteps.map((s) => s.organ_name).slice(0, 3).join(" / ")}`
+    : latestSummary
+    ? latestSummary
+    : isThinkingActive
+    ? "正在思考…"
     : task.status === "completed"
     ? summarizeLine(task.one_line_status || taskResult) || "已完成"
     : summarizeLine(task.one_line_status) || statusMeta.label;
@@ -319,6 +347,8 @@ export function SpecialistInlineCard({
     <Check aria-hidden className={cn(iconClass, "text-[var(--status-ok)]")} />
   ) : task.status === "held" ? (
     <ShieldAlert aria-hidden className={cn(iconClass, "text-[var(--status-warn)]")} />
+  ) : safetyBlocked ? (
+    <ShieldAlert aria-hidden className={cn(iconClass, "text-[var(--status-danger)]")} />
   ) : task.status === "needs_input" ? (
     <HelpCircle aria-hidden className={cn(iconClass, "text-[var(--status-warn)]")} />
   ) : (
@@ -342,7 +372,7 @@ export function SpecialistInlineCard({
       pushToast("已复制专员回答", "ok");
       window.setTimeout(() => setCopiedOutput(false), 1500);
     } catch {
-      // Ignore clipboard failure
+      pushToast("复制失败，请检查剪贴板权限", "danger");
     }
   };
 
@@ -357,21 +387,23 @@ export function SpecialistInlineCard({
     }
   };
 
-  const handleRollback = async (e: React.MouseEvent | React.KeyboardEvent) => {
+  const openRollbackDialog = (e: React.MouseEvent | React.KeyboardEvent) => {
     e.stopPropagation();
     if (rollingBack || !task.rollback?.available) return;
-    const files = task.rollback.files;
-    const preview = files.slice(0, 5).join("\n") + (files.length > 5 ? `\n…等 ${files.length} 个文件` : "");
-    if (!window.confirm(`确定回滚该任务修改的 ${files.length} 个文件？\n\n${preview}`)) return;
+    setRollbackDialog({ mode: "normal", files: task.rollback.files });
+  };
+
+  const confirmRollback = async () => {
+    if (!rollbackDialog || rollingBack) return;
+    const isForce = rollbackDialog.mode === "force";
     setRollingBack(true);
     try {
-      const result = await rollbackTask(task.task_id, false);
-      if (!result.ok && result.conflicts?.length) {
-        const conflictPreview = result.conflicts.slice(0, 5).join("\n");
-        if (window.confirm(`以下文件在任务结束后被修改过：\n\n${conflictPreview}\n\n是否仍要强制回滚？`)) {
-          await rollbackTask(task.task_id, true);
-        }
+      const result = await rollbackTask(task.task_id, isForce);
+      if (!isForce && !result.ok && result.conflicts?.length) {
+        setRollbackDialog({ mode: "force", files: result.conflicts });
+        return;
       }
+      setRollbackDialog(null);
     } finally {
       setRollingBack(false);
     }
@@ -382,7 +414,10 @@ export function SpecialistInlineCard({
       data-specialist-task-id={task.task_id}
       data-specialist-expanded={expanded ? "true" : "false"}
       className={cn(
-        "overflow-hidden rounded-[22px] bg-[var(--bg-recessed)]",
+        "overflow-hidden rounded-[22px]",
+        isFailed
+          ? "border border-[var(--status-danger)]/35 bg-[var(--status-danger-soft)]/35"
+          : "bg-[var(--bg-recessed)]",
         running && "live-scanline"
       )}
     >
@@ -405,6 +440,9 @@ export function SpecialistInlineCard({
               </span>
               {task.status !== "completed" && (
                 <Badge tone={statusMeta.tone} className="shrink-0">{statusMeta.label}</Badge>
+              )}
+              {isParallelRunning && (
+                <Badge tone="neural" className="shrink-0">并行 {runningSteps.length}/{steps.length}</Badge>
               )}
               {hasFollowups && <Badge tone="neutral" className="shrink-0">已追派</Badge>}
               {running && Number.isFinite(started) && <ElapsedTime key={started} started={started} />}
@@ -442,7 +480,7 @@ export function SpecialistInlineCard({
             <button
               type="button"
               disabled={rollingBack}
-              onClick={(e) => void handleRollback(e)}
+              onClick={(e) => openRollbackDialog(e)}
               className="inline-flex h-7 shrink-0 cursor-pointer items-center gap-1 rounded-full bg-[var(--bg-container-high)] px-2.5 text-xs font-medium text-[var(--fg-secondary)] transition hover:text-[var(--fg-primary)] hover:brightness-95 disabled:opacity-50 dark:hover:brightness-125"
               title="回滚该任务修改或新建的文件"
             >
@@ -488,6 +526,32 @@ export function SpecialistInlineCard({
           </button>
         </div>
       </div>
+
+      {/* Always-visible failure / safety-interception callout */}
+      {isFailed && failureDetail && (
+        <div
+          role="alert"
+          className="mx-3 mb-3 flex items-start gap-2.5 rounded-2xl border border-[var(--status-danger)]/25 bg-[var(--bg-surface)] px-3.5 py-2.5 text-[13px] leading-relaxed"
+        >
+          {safetyBlocked ? (
+            <ShieldAlert className="mt-0.5 size-4 shrink-0 text-[var(--status-danger)]" aria-hidden="true" />
+          ) : (
+            <AlertTriangle className="mt-0.5 size-4 shrink-0 text-[var(--status-danger)]" aria-hidden="true" />
+          )}
+          <div className="min-w-0 flex-1 space-y-0.5">
+            <p className="font-semibold text-[var(--status-danger-ink)]">
+              {safetyBlocked
+                ? "安全规则已拦截，未执行修改"
+                : task.status === "rejected"
+                ? "操作未获批准"
+                : "任务未能完成"}
+            </p>
+            <p className="whitespace-pre-wrap break-words text-[var(--fg-primary)]">
+              {failureDetail}
+            </p>
+          </div>
+        </div>
+      )}
 
       {/* Expandable Inline Live Body */}
       <AnimatePresence initial={false}>
@@ -548,8 +612,8 @@ export function SpecialistInlineCard({
                 </div>
               )}
 
-              {/* Thinking / Reasoning Block */}
-              {thinkingText && (
+              {/* Thinking / Reasoning Block (legacy fallback when no inline thinking entries exist) */}
+              {!hasInlineThinking && thinkingText && (
                 <SpecialistThinkingBlock
                   text={thinkingText}
                   active={running && !displayedAnswer}
@@ -602,7 +666,7 @@ export function SpecialistInlineCard({
               )}
 
               {/* Model Live Streaming / Final Output inside the specialist card */}
-              {displayedAnswer && (
+              {displayedAnswer && !(isFailed && displayedAnswer.trim() === failureDetail.trim()) && (
                 <section
                   aria-label="专员回答"
                   className="overflow-hidden rounded-2xl bg-[var(--bg-surface)]"
@@ -697,6 +761,23 @@ export function SpecialistInlineCard({
           </motion.div>
         )}
       </AnimatePresence>
+      <ConfirmDialog
+        open={rollbackDialog !== null}
+        onOpenChange={(open) => {
+          if (!open && !rollingBack) setRollbackDialog(null);
+        }}
+        title={rollbackDialog?.mode === "force" ? "存在文件冲突，确认强制回滚？" : "确认回滚改动"}
+        description={
+          rollbackDialog?.mode === "force"
+            ? "以下文件在任务结束后被修改过，强制回滚会覆盖当前内容。"
+            : `将回滚该任务修改或新建的 ${rollbackDialog?.files.length ?? 0} 个文件：`
+        }
+        items={rollbackDialog?.files}
+        confirmLabel={rollbackDialog?.mode === "force" ? "强制回滚" : "确认回滚"}
+        tone={rollbackDialog?.mode === "force" ? "danger" : "primary"}
+        busy={rollingBack}
+        onConfirm={() => void confirmRollback()}
+      />
     </section>
   );
 }

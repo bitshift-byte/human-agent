@@ -23,7 +23,7 @@ export const TIMELINE_STATUS = {
 
 export type TimelineEntry = {
   id: string;
-  kind?: "tool" | "note";
+  kind?: "tool" | "note" | "thinking";
   status: keyof typeof TIMELINE_STATUS;
   title: string;
   detail?: string;
@@ -67,6 +67,26 @@ export function getLegacyTimeline(task: ActiveTaskItem, step?: TaskStep): Timeli
     if (index === messages.length - 1 && status === "failed") appearance = "error";
     return { id: `activity-${index}`, title, status: appearance };
   });
+}
+
+const SAFETY_BLOCKED_REASON_RE = /安全规则/;
+const SAFETY_BLOCKED_TEXT_RE =
+  /安全规则已拦截|任务已被安全规则拦截|不允许直接修改自身源码|当前工作区包含正在运行的 Human Agent/;
+
+export function isSafetyBlockedTask(task: ActiveTaskItem): boolean {
+  if (task.status !== "failed") return false;
+  if (task.followup_timeline?.some((attempt) => SAFETY_BLOCKED_REASON_RE.test(attempt.reason ?? ""))) {
+    return true;
+  }
+  const text = `${task.final_text ?? ""}\n${task.one_line_status ?? ""}`;
+  return SAFETY_BLOCKED_TEXT_RE.test(text);
+}
+
+export function getTaskFailureDetail(task: ActiveTaskItem, turn: ConversationTurn): string {
+  if (task.final_text?.trim()) return task.final_text.trim();
+  const reply = turn.extraReplies?.filter((item) => item.task_id === task.task_id && !item.approval_id).at(-1);
+  if (reply?.text?.trim()) return reply.text.trim();
+  return (task.one_line_status ?? "").trim();
 }
 
 export function getTaskResult(task: ActiveTaskItem, turn: ConversationTurn): string {

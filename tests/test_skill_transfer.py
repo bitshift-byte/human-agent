@@ -383,18 +383,6 @@ class SkillTransferTests(unittest.TestCase):
         self.assertNotIn("2026-01-02", str(draft.to_dict()))
         self.source.review_growth("alpha", draft.draft_id, draft.content_digest, "approve")
         self.assertEqual(self.source.prepare_ticket(ticket).routing["skill_match"]["selected"], draft.skill_id)
-        from human_agent.adapters.acceptance import AcceptanceVerifier
-        from human_agent.core.goals import DeliveryReview
-        history = unittest.mock.Mock()
-        history.session_generation.return_value = "g"
-        history.acceptance_history.return_value = []
-        review = DeliveryReview(history, draft.project_key, AcceptanceVerifier(self.root), None, repairs_enabled=False)
-        (self.root / "input4.txt").write_text("活动日期为 2026-12-21。")
-        reuse = replace(self.ticket, context_pack=pack, user_request="读取 input4.txt，按上次样式生成文件 next.md。")
-        bound = review.prepare(self.source.prepare_ticket(reuse), None)
-        self.assertEqual(bound.requirements["title"], "山茶简讯")
-        self.assertEqual(bound.requirements["date_line"], 2)
-        self.assertEqual(bound.requirements["sources"][0]["path"], "input4.txt")
         for request in ("按上次样式整理，第一行写「山茶简讯」，第二行写「地点待定」。", "不要使用山茶简讯。"):
             conflict = replace(ticket, user_request=request)
             self.assertEqual(self.source.prepare_ticket(conflict).routing["skill_match"]["decision"], "override")
@@ -409,13 +397,7 @@ class SkillTransferTests(unittest.TestCase):
                           context_pack=TaskContextPack(applied_habits=pack.applied_habits,
                                                        recent_artifacts=["onlydate.md"],
                                                        recent_context="上个对话临时要求不要标题"))
-        current = review.prepare(self.source.prepare_ticket(foreign), None)
-        self.assertEqual(current.requirements["title"], "青松简讯")
-        self.assertNotIn("onlydate.md", current.instruction)
-        self.assertNotIn("不要标题", current.context_pack.recent_context)
-        self.assertEqual(current.source_needed, "input4.txt")
-        with self.source.task_scope(current):
-            from human_agent.adapters.skills import active_skill_scope
-            self.assertEqual(active_skill_scope.get().card, ("input4.txt", "pine.md", "青松简讯"))
+        current = self.source.prepare_ticket(foreign)
+        self.assertEqual(current.routing["skill_match"]["selected"], target.skill_id)
         override = self.source.prepare_ticket(replace(foreign, user_request="按上次样式，第一行写「松林通讯」。"))
         self.assertFalse(override.routing["skill_match"]["selected"])

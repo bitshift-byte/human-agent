@@ -2,17 +2,42 @@
 
 from hashlib import sha256
 import logging
-import re
 
 from human_agent.contracts import OrganResult
 
 logger = logging.getLogger(__name__)
 
+_HEX_LOWER = frozenset("0123456789abcdef")
+_GRADING_EXACT = frozenset({
+    "test", "tests", "__tests__", "conftest.py", "pytest.ini", "tox.ini",
+    "pyproject.toml", "setup.py", "setup.cfg", ".github",
+})
 
-_GRADING = re.compile(
-    r"(?:^|/)(?:tests?|__tests__|test_[^/]*|[^/]*_test\.py|conftest\.py|pytest\.ini|"
-    r"tox\.ini|pyproject\.toml|setup\.(?:py|cfg)|requirements[^/]*|\.github)(?:/|$)", re.I,
-)
+
+def _is_git_sha(value: object) -> bool:
+    return isinstance(value, str) and len(value) in (40, 64) and all(ch in _HEX_LOWER for ch in value)
+
+
+def _is_image_digest(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and value.startswith("sha256:")
+        and len(value) == 71
+        and all(ch in _HEX_LOWER for ch in value[7:])
+    )
+
+
+def _is_grading_path(path: str) -> bool:
+    for segment in path.split("/"):
+        low = segment.casefold()
+        if (
+            low in _GRADING_EXACT
+            or low.startswith("test_")
+            or low.endswith("_test.py")
+            or low.startswith("requirements")
+        ):
+            return True
+    return False
 
 
 def _run(run: dict, snapshot: str) -> bool:
@@ -32,18 +57,18 @@ def _run(run: dict, snapshot: str) -> bool:
 
 def _grade(spec: dict, result: OrganResult, receipt: dict) -> tuple:
     base, candidate = receipt["base"], receipt["candidate"]
-    if (not all(re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", v) for v in (base, candidate))
+    if (not all(_is_git_sha(v) for v in (base, candidate))
             or base == candidate or candidate != result.commit_sha or spec.get("base", base) != base):
         return None, "基线或候选版本与执行回执不符，请在同一快照重新复验。"
     if (any(receipt[k] is not True for k in ("isolated", "network_disabled", "grading_unchanged",
                                              "dependencies_unchanged"))
-            or not isinstance(receipt["image"], str) or not re.fullmatch(r"sha256:[0-9a-f]{64}", receipt["image"])):
+            or not _is_image_digest(receipt["image"])):
         return None, "请确认隔离可用、网络已关闭，并固定运行镜像、依赖和评分脚本。"
     files = receipt["changed_files"]
     if not spec.get("scope"):
         return None, "缺少已确认的修改范围。"
     if (not isinstance(files, list) or set(files) != set(spec["scope"]) or set(files) != set(result.changed_files)
-            or any(_GRADING.search(path) or "\\" in path or set(path.split("/")) & {"", ".", ".."}
+            or any(_is_grading_path(path) or "\\" in path or set(path.split("/")) & {"", ".", ".."}
                    for path in files)):
         return False, "候选改动含评分文件或与已批准范围不符。"
     before = receipt["before"]

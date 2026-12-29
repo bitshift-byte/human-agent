@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import logging
 import os
-import re
 import signal
 from threading import Thread
 from contextlib import contextmanager, suppress
@@ -14,7 +13,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
-from human_agent.adapters.collaboration import WorkspacePeerService
+from human_agent.adapters.collaboration import UnifiedPeerCollaboration, WorkspacePeerService
 from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring, WorkspaceSystemSettings
 from human_agent.adapters.embedding import LocalEncoder, LocalOnnx
 from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
@@ -67,9 +66,11 @@ from human_agent.dashboard.api import DashboardServer
 from human_agent.organs.dynamic import DynamicOrganAdapter
 from human_agent.organs.registry import discover_organ_plugins
 
+from .config import RuntimeConfig
 from .env_loader import load_dotenv_if_present
-from .paths import DesktopPaths
+from .paths import DesktopPaths, resolve_agent_home
 from .run_lock import workspace_run_lock, workspace_run_lock_paths
+from .sandbox_wiring import wire_sandbox_and_organs
 
 
 @dataclass
@@ -82,7 +83,7 @@ class AssembledSystem:
     telemetry: TelemetryLogger
     nightly: NightlyScheduler
     dashboard: DashboardServer | None = None
-    peers: WorkspacePeerService | None = None
+    peers: UnifiedPeerCollaboration | WorkspacePeerService | None = None
     peer_archive: NightlyScheduler | None = None
     mcp_registry: MCPRegistryPort | None = None
     skill_registry: SkillRegistryPort | None = None
@@ -91,6 +92,7 @@ class AssembledSystem:
     memory_markdown: MemoryMarkdownPort | None = None
     im_gateway: IMGatewayPort | None = None
     shadow_store: SQLiteShadowStore | None = None
+    config: RuntimeConfig | None = None
 
 
 def assemble_system(
@@ -112,16 +114,22 @@ def assemble_system(
         load_dotenv_if_present(workspace_dir)
     elif not auth_token or host != "127.0.0.1":
         raise ValueError("桌面服务需要回环地址和访问令牌。")
+    cfg = RuntimeConfig.from_env(is_desktop=desktop_paths is not None)
     peer_settings = PeerSpaceSettings.from_env()
     nightly_settings = NightlySettings.from_env()
-    resolved_db = db_path if db_path is not None else (desktop_paths.brain if desktop_paths else workspace_dir / "data" / "brain.db")
+    agent_home = None if desktop_paths is not None else resolve_agent_home()
+    state_root = desktop_paths.root if desktop_paths is not None else agent_home
+    resolved_db = (
+        db_path if db_path is not None
+        else (desktop_paths.brain if desktop_paths else (agent_home / "brain.db" if agent_home else workspace_dir / "data" / "brain.db"))
+    )
     if desktop_paths is not None and Path(resolved_db).is_symlink():
         raise ValueError("桌面版数据库不能是符号链接。")
     workspace = workspace_dir.resolve()
     workspace.mkdir(parents=True, exist_ok=True)
-    organ_dir = (desktop_paths.root / "organs") if desktop_paths else (workspace / ".human-agent" / "organs")
-    logs = desktop_paths.logs if desktop_paths else workspace / "data" / "logs"
-    artifacts = desktop_paths.artifacts if desktop_paths else workspace / "data" / "artifacts"
+    organ_dir = (state_root / "organs") if state_root else (workspace / ".human-agent" / "organs")
+    logs = (state_root / "logs") if state_root else workspace / "data" / "logs"
+    artifacts = (state_root / "artifacts") if state_root else workspace / "data" / "artifacts"
     log_prefix = "app-logs" if desktop_paths else None
     if desktop_paths:
         for folder in (logs, artifacts):
@@ -153,14 +161,8 @@ def assemble_system(
             kind=EventKind.BRAIN_REPLY_DELTA, lamp=SignalLamp.GREEN, source="llm_adapter", payload=delta_payload,
         ))
 
-    raw_epoch_mode = os.getenv("HUMAN_AGENT_CONTEXT_EPOCH_MODE", "on").strip().lower()
-    context_epoch_mode = raw_epoch_mode if raw_epoch_mode in {"on", "shadow", "off"} else "on"
-    raw_win = os.getenv("HUMAN_AGENT_MODEL_CONTEXT_WINDOW", "").strip()
-    try:
-        model_window = max(4000, int(raw_win)) if raw_win else 32000
-    except ValueError:
-        model_window = 32000
-    window_policy = ContextWindowPolicy(model_window=model_window)
+    context_epoch_mode = cfg.context_epoch_mode
+    window_policy = cfg.window_policy
     llm = build_llm_client(
         on_trace=_on_llm_trace, on_delta=_on_llm_delta, context_window_policy=window_policy,
     )
@@ -178,7 +180,7 @@ def assemble_system(
     memory_store = store.open_memory()
     embedder = HybridEmbeddingProvider()
     local_encoder = None
-    model_path = os.environ.get("HUMAN_AGENT_LOCAL_ENCODER", "").strip()
+    model_path = cfg.local_encoder_path
     if model_path:
         try:
             local_encoder = LocalEncoder(LocalOnnx(Path(model_path).expanduser()))
@@ -198,7 +200,7 @@ def assemble_system(
     brain = SupervisorBrain(
         bus=bus, store=store, llm=llm, conversations=conversations, organ_records=organ_records,
         memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store, learning_scope=learning_scope,
-        fast_review_skip=os.getenv("HUMAN_AGENT_FAST_REVIEW", "1").strip().lower() in {"1", "true", "yes", "on"},
+        fast_review_skip=cfg.fast_review_skip,
         shadow_store=shadow_store,
         context_epoch_mode=context_epoch_mode,
         context_window_policy=window_policy,
@@ -217,31 +219,31 @@ def assemble_system(
     identity_paths = (peer_settings.identity_key_path.resolve(),) if peer_settings and peer_settings.identity_key_path else ()
     app_paths = (desktop_paths.root,) if desktop_paths else ()
     mcp_config_path = (
-        (desktop_paths.root / "mcp_servers.json")
-        if desktop_paths is not None
+        (state_root / "mcp_servers.json")
+        if state_root is not None
         else (workspace / ".human-agent" / "mcp_servers.json")
     )
     mcp_registry = MCPClientManager(JSONMCPConfigStore(mcp_config_path))
     use_user_skills = (
         include_user_skills
         if include_user_skills is not None
-        else (port != 0 and str(resolved_db) != ":memory:" and os.environ.get("HUMAN_AGENT_DISABLE_USER_SKILLS", "0") != "1")
+        else (port != 0 and str(resolved_db) != ":memory:" and not cfg.disable_user_skills)
     )
     skill_registry = AgentSkillRegistry.from_workspace(workspace, include_user_home=use_user_skills)
-    drafts_path = (desktop_paths.root / "skill_drafts.json") if desktop_paths else (workspace / "data" / "skill_drafts.json")
+    drafts_path = (state_root / "skill_drafts.json") if state_root else (workspace / "data" / "skill_drafts.json")
     skill_evolution = TrajectorySkillDistiller(
         logs_dir=logs,
         draft_store=JSONSkillDraftStore(drafts_path),
         workspace_dir=workspace,
         skill_registry=skill_registry,
-        api_key=os.getenv("OPENAI_API_KEY", "").strip() or None,
-        base_url=os.getenv("OPENAI_BASE_URL", "https://api.openai.com/v1"),
-        model=(os.getenv("OPENAI_SLEEP_MODEL") or os.getenv("OPENAI_MODEL", "gpt-4o-mini")),
+        api_key=cfg.openai_api_key,
+        base_url=cfg.openai_base_url,
+        model=cfg.sleep_model,
     )
     brain.skill_evolution = skill_evolution
     user_schedules = UserScheduleManager(db_path=resolved_db, bus=bus, conversations=conversations)
-    md_dir = desktop_paths.root if desktop_paths is not None else (workspace / ".human-agent")
-    dynamic_store = store.open_dynamic_organs(workspace, desktop_root=desktop_paths.root if desktop_paths else None)
+    md_dir = state_root if state_root is not None else (workspace / ".human-agent")
+    dynamic_store = store.open_dynamic_organs(workspace, desktop_root=state_root)
     specialist_memory = SpecialistMemory(dynamic_store, memory_engine, md_dir)
     memory_markdown = WorkspaceMemoryMarkdownBridge(
         base_dir=md_dir,
@@ -251,8 +253,8 @@ def assemble_system(
     )
     brain.set_user_schedules(user_schedules)
     brain.set_memory_markdown(memory_markdown)
-    im_config_path = (desktop_paths.root / "im_channels.json") if desktop_paths is not None else (workspace / ".human-agent" / "im_channels.json")
-    im_enabled = os.getenv("HUMAN_AGENT_ENABLE_IM_GATEWAY", "1").strip().lower() not in {"0", "false", "no", "off"}
+    im_config_path = (state_root / "im_channels.json") if state_root is not None else (workspace / ".human-agent" / "im_channels.json")
+    im_enabled = cfg.frozen.im_gateway_enabled
     im_gateway = (
         IMChannelGateway(
             store=JSONIMChannelStore(im_config_path),
@@ -280,37 +282,40 @@ def assemble_system(
     )
     if conversations is not None:
         review = DeliveryReview(
-            conversations, learning_scope, AcceptanceVerifier(workspace, protected_paths, artifacts_dir=artifacts if desktop_paths else None,
-                enhanced=os.getenv("HUMAN_AGENT_ENHANCED") == "1"),
+            conversations,
+            learning_scope,
+            AcceptanceVerifier(
+                workspace,
+                protected_paths,
+                artifacts_dir=artifacts if desktop_paths else None,
+            ),
             StagedDelivery(workspace, protected_paths),
-            repairs_enabled=os.environ.get("HUMAN_AGENT_AUTO_REPAIR", "1") != "0",
-            skills_enabled=(os.getenv("HUMAN_AGENT_PHASE67", "1") != "0"
-                            and os.getenv("HUMAN_AGENT_DECISIONS", "1") != "0"),
-            disabled={v.strip() for v in os.getenv("HUMAN_AGENT_PHASE5_DISABLE","").split(",")},
+            repairs_enabled=cfg.auto_repair,
+            skills_enabled=cfg.frozen.skills_learning_enabled,
+            disabled=set(cfg.frozen.phase5_disabled),
         )
-        import json as json_config
-        rates = json_config.loads(os.getenv("HUMAN_AGENT_MODEL_RATES") or "{}")
-        if not isinstance(rates, dict):
-            raise ValueError("请检查 HUMAN_AGENT_MODEL_RATES 的模型单价表。")
-        brain.goals = GoalManager(conversations, llm, learning_scope, review, rates=rates)
-        mode = os.getenv("HUMAN_AGENT_GLOBAL_DELIVERY", "enforce")
-        if mode not in {"off","shadow","enforce"}:
-            raise ValueError("请检查 HUMAN_AGENT_GLOBAL_DELIVERY 配置。")
-        if mode!="off":
-            brain.delivery = GlobalDelivery(conversations,learning_scope,review.verifier,mode=mode,
-                learning=review.skills_enabled and "learning" not in review.disabled)
-            brain.delivery.recover()
-        if os.getenv("HUMAN_AGENT_DECISIONS", "1") != "0":
-            brain.goals.decisions = Decisions(
-                brain.goals, reader=FileObservationReader(review.verifier),
-                trial_runner=DockerTrials(workspace),
-                advanced=os.getenv("HUMAN_AGENT_PHASE67", "1") != "0",
+        brain.goals = GoalManager(conversations, llm, learning_scope, review, rates=cfg.model_rates)
+        if cfg.frozen.global_delivery_mode != "off":
+            brain.delivery = GlobalDelivery(
+                conversations,
+                learning_scope,
+                review.verifier,
+                mode=cfg.frozen.global_delivery_mode,
+                learning=review.skills_enabled and "learning" not in review.disabled,
             )
-    watched_logs = os.environ.get("HUMAN_AGENT_PROACTIVE_LOGS", "logs/application.log").split(",")
-    watched_tests = os.environ.get("HUMAN_AGENT_PROACTIVE_TEST_REPORTS", "test-results.json").split(",")
+            brain.delivery.recover()
+        if cfg.frozen.cognition_decisions_enabled:
+            brain.goals.decisions = Decisions(
+                brain.goals,
+                reader=FileObservationReader(review.verifier),
+                trial_runner=DockerTrials(workspace),
+                advanced=cfg.frozen.phase67_enabled,
+            )
     workspace_probe = WorkspaceProbe(
-        workspace, protected_paths, logs=[path.strip() for path in watched_logs],
-        test_reports=[path.strip() for path in watched_tests],
+        workspace,
+        protected_paths,
+        logs=list(cfg.proactive_logs),
+        test_reports=list(cfg.proactive_test_reports),
     )
     watchdog = TaskWatchdog(brain.proactive_tasks)
     brain.set_proactive_adapters({
@@ -319,7 +324,7 @@ def assemble_system(
         ObservationSourceKind.WEBHOOK: workspace_probe,
         ObservationSourceKind.TASK_WATCHDOG: watchdog,
     }, im_gateway)
-    command_sandbox = build_command_sandbox(os.environ.get("HUMAN_AGENT_SANDBOX", "auto"))
+    command_sandbox = build_command_sandbox(cfg.sandbox_backend)
     subagent_runtime = LangGraphSubAgentRuntime(
         workspace_dir=workspace_dir, on_progress=brain.report_task_progress,
         on_tool_action=brain.authorize_tool_action, on_stream=brain.report_task_stream,
@@ -329,91 +334,22 @@ def assemble_system(
         mcp_registry=mcp_registry, skill_registry=skill_registry, specialist_memory=specialist_memory,
         resolve_model_profile=system_settings.resolve_model_profile, skill_roots=skill_registry.source_roots,
     )
-
-    db_sidecars = tuple(Path(f"{path}{suffix}") for path in all_db_paths for suffix in ("-wal", "-shm", "-journal"))
-    worktrees = build_worktree_manager(
-        workspace, managed_paths=(logs, artifacts, workspace / ".human-agent", *protected_paths, *db_sidecars),
-        backend=os.environ.get("HUMAN_AGENT_WORKTREE_BACKEND", "snapshot" if desktop_paths else "auto"),
+    if conversations is not None:
+        from .acceptance_wiring import build_acceptance_pipeline
+        brain.acceptance_pipeline = build_acceptance_pipeline(workspace, protected_paths=protected_paths, verifier=review.verifier, command_sandbox=command_sandbox, cfg=cfg, logs_dir=logs, artifacts_dir=artifacts if desktop_paths else None, resolve_model_profile=system_settings.resolve_model_profile)
+    sb = wire_sandbox_and_organs(
+        workspace=workspace, app_root=app_root, contains_app=contains_app, logs=logs, artifacts=artifacts,
+        log_prefix=log_prefix, desktop_paths=desktop_paths, protected_paths=protected_paths,
+        all_db_paths=all_db_paths, cfg=cfg, brain=brain, store=store, organ_records=organ_records,
+        telemetry=telemetry, subagent_runtime=subagent_runtime, command_sandbox=command_sandbox, skill_registry=skill_registry,
+        specialist_memory=specialist_memory, resolve_model_profile=system_settings.resolve_model_profile,
+        acp_runtime=acp_runtime,
     )
-    async def release_review_checkout(spec) -> None:
-        with suppress(OSError, WorktreeError):
-            await asyncio.to_thread(worktrees.cleanup_worktree, spec, delete_branch=True)
-
-    brain.set_review_cleanup(release_review_checkout)
-    code_runtime = BuiltinCodeRuntime(
-        subagent_runtime, worktrees, workspace, logs, authorize=brain.authorize_tool_action,
-        on_artifacts=brain.report_task_artifacts, allow_project_writes=not contains_app,
-        verify=command_sandbox.execute, logical_log_prefix=log_prefix,
-        regression_suite=os.getenv('HUMAN_AGENT_REGRESSION_SUITE','') if os.getenv('HUMAN_AGENT_SANDBOX')=='docker' else '',
-        protected_paths=protected_paths, skill_roots=skill_registry.source_roots,
-    )
-    runtime_overrides: dict[str, TicketRuntime] = {"code_hands": code_runtime}
-    cli_runtimes: dict[str, CliTicketRuntime] = {}
-    plan_organs = {"organ_search_eyes", "organ_code_hands"}
-    default_cli = "0" if desktop_paths or os.environ.get("HUMAN_AGENT_DESKTOP") == "1" else "1"
-    if os.environ.get("HUMAN_AGENT_ENABLE_CLI_ORGANS", default_cli) == "1":
-        native_sandbox = NativeCliSandbox()
-        for organ_id, folder, backend, driver in (
-            ("organ_codex", "codex_hands", "codex", CodexDriver()),
-            ("organ_claude_code", "claude_code_hands", "claude_code", ClaudeDriver()),
-            ("organ_opencode", "opencode_hands", "opencode", OpenCodeDriver()),
-        ):
-            cli = CliSubAgentRuntime(
-                workspace, logs, driver, worktrees, sandbox=native_sandbox,
-                protected_paths=(*protected_paths, *skill_registry.source_roots),
-                on_progress=brain.report_task_progress, on_tool_action=brain.authorize_tool_action,
-                on_artifacts=brain.report_task_artifacts, on_stream=brain.report_task_stream,
-                verify=command_sandbox.execute,
-                resolve_model_profile=system_settings.resolve_model_profile, specialist_memory=specialist_memory,
-                skill_registry=skill_registry,
-            )
-            available, detail = cli.availability()
-            if available:
-                plan_organs.add(organ_id)
-            else:
-                telemetry.write_banner(detail)
-            if cli.can_configure():
-                cli_runtimes[backend] = cli
-            runtime_overrides[folder] = cli
-    if acp_runtime is not None and acp_runtime.availability()[0]:
-        runtime_overrides["cli_hands"] = acp_runtime
-        plan_organs.add("organ_acp")
-    for organ in discover_organ_plugins(workspace_dir, runtime=subagent_runtime, runtime_overrides=runtime_overrides):
+    code_runtime, cli_runtimes = sb.code_runtime, sb.cli_runtimes
+    for organ in discover_organ_plugins(workspace_dir, runtime=subagent_runtime, runtime_overrides=sb.runtime_overrides):
         brain.register_organ(organ)
     brain.sync_organ_profiles()
-    board = store.open_proprioception(desktop_paths.root if desktop_paths else workspace)
-    board.interrupt_unfinished()
-
-    def verify_commit(commit: str, command: str) -> tuple[int | None, str]:
-        with worktrees.snapshot_commit(commit) as checkout:
-            output, evidence = command_sandbox.execute(WorkspaceFiles(checkout), command)
-        return evidence["exit_code"], output
-
-    def verify_and_log(spec, command: str, commit: str) -> tuple[int | None, str]:
-        code, output = verify_commit(commit, command)
-        with (logs / f"{spec.worktree_id}_verification.log").open("a", encoding="utf-8") as stream:
-            stream.write(f"revision {commit} · exit {code}\n{output}\n")
-        return code, output
-
-    async def verify_worktree(spec, command: str, commit: str) -> tuple[int | None, str]:
-        return await asyncio.to_thread(verify_and_log, spec, command, commit)
-
-    async def save_patch(task_id, spec, base_ref, commit):
-        return await asyncio.to_thread(
-            save_worktree_patch, worktrees, workspace, logs, task_id, spec, base_ref, commit,
-            logical_log_prefix=log_prefix,
-        )
-
-    brain.set_orchestration(CerebellumOrchestrator(
-        worktrees, board, execute_step=brain.execute_plan_step,
-        authorize=brain.authorize_tool_action, on_step=brain.report_plan_step,
-        verify=verify_worktree, save_patch=save_patch, organ_ids=plan_organs, organ_records=organ_records,
-        protected_project=contains_app,
-        verifier=brain.delivery.verifier if brain.delivery and brain.delivery.mode=="enforce" else None,
-        repairs=os.getenv("HUMAN_AGENT_AUTO_REPAIR","1")!="0",
-        on_artifacts=brain.report_task_artifacts,
-        on_board=brain.report_board_updated, on_outcomes=brain.record_plan_specialists,
-    ))
+    board = store.open_proprioception(state_root if state_root else workspace)
 
     wire_default_organ_synapses(store)
 
@@ -425,8 +361,8 @@ def assemble_system(
 
     dynamic_organs = DynamicOrganManager(
         dynamic_store, cli_backends=cli_runtimes, on_change=on_organs_changed,
-        auto_spawn=os.environ.get("HUMAN_AGENT_AUTO_SPAWN_ORGAN", "auto").strip().lower(),
-        auto_spawn_cli=os.environ.get("HUMAN_AGENT_AUTO_SPAWN_CLI", "0") == "1",
+        auto_spawn=cfg.auto_spawn_organ,
+        auto_spawn_cli=cfg.auto_spawn_cli,
         provider_profiles=WorkspaceSystemSettings.provider_profile_ids(),
         on_memory_write=specialist_memory.replace_document,
         check_config_secrets=system_settings.validate_specialist_secrets,
@@ -435,14 +371,18 @@ def assemble_system(
         spec, dynamic_store, subagent_runtime, code_runtime, cli=cli_runtimes, on_progress=brain.report_task_progress,
     ))
 
-    peers = None
-    if peer_settings is not None:
-        peers = WorkspacePeerService(
-            peer_settings, workspace=workspace, graph=store, bus=bus,
-            on_progress=brain.report_task_progress, protected_paths=protected_paths,
-            runtime_dir=desktop_paths.root if desktop_paths else None,
-        )
-        brain.set_peer_collaboration(peers)
+    peers = UnifiedPeerCollaboration(
+        workspace=workspace,
+        graph=store,
+        bus=bus,
+        on_progress=brain.report_task_progress,
+        peer_settings=peer_settings,
+        protected_paths=protected_paths,
+        runtime_dir=desktop_paths.root if desktop_paths else None,
+        conversations=conversations,
+        default_server_name=f"Human Agent · {workspace.name}",
+    )
+    brain.set_peer_collaboration(peers)
 
     consolidator = SleepConsolidator(
         store=store, bus=bus, logs_dir=logs, conversations=history,
@@ -473,7 +413,7 @@ def assemble_system(
     )
     peer_archive = NightlyScheduler(
         nightly_settings, db_path=resolved_db, run=peers.archive, is_idle=is_idle, job_name="peer_archive",
-    ) if peers else None
+    ) if (peer_settings is not None or peers.status().get("enabled")) else None
 
     def nightly_status() -> dict:
         return {**nightly.status(), "peer_archive": peer_archive.status() if peer_archive else None}
@@ -497,8 +437,9 @@ def assemble_system(
             shutdown=shutdown, app_file_dirs={"app-logs": logs, "app-artifacts": artifacts} if desktop_paths else None,
             mcp_registry=mcp_registry, skill_registry=skill_registry, skill_evolution=skill_evolution,
             user_schedules=user_schedules, memory_markdown=memory_markdown, im_gateway=im_gateway,
+            peer_collaboration=peers,
             proactive_webhook=lambda payload: parse_webhook(payload, workspace_probe.reference),
-            proactive_webhook_token=os.environ.get("HUMAN_AGENT_PROACTIVE_WEBHOOK_TOKEN", ""),
+            proactive_webhook_token=cfg.proactive_webhook_token,
             proactive_store=proactive_store,
             logs_dir=logs,
         )
@@ -524,6 +465,7 @@ def assemble_system(
         memory_markdown=memory_markdown,
         im_gateway=im_gateway,
         shadow_store=shadow_store,
+        config=cfg,
     )
 
 
@@ -563,7 +505,7 @@ def _stop_on_signals(shutdown: asyncio.Event) -> Iterator[None]:
 async def run_desktop_application() -> None:
     data = DesktopPaths.open()
     token = os.environ.pop("HUMAN_AGENT_AUTH_TOKEN", "")
-    if not re.fullmatch(r"[a-fA-F0-9]{64}", token):
+    if len(token) != 64 or any(ch not in "0123456789abcdefABCDEF" for ch in token):
         raise ValueError("桌面服务需要由桌面壳提供 256 位会话令牌。")
     port = int(os.environ.get("HUMAN_AGENT_SERVER_PORT", "0"))
     if not 0 <= port <= 65535:
@@ -618,9 +560,9 @@ async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | 
     sys_bundle.bus.start()
     try:
         sys_bundle.brain.recover_proactive()
-        interval = os.environ.get("HUMAN_AGENT_PROACTIVE_INTERVAL_SEC", "")
+        interval_sec = sys_bundle.config.proactive_interval_sec if sys_bundle.config is not None else 60
         sys_bundle.scheduler.start(
-            enabled=sys_bundle.brain.observations_enabled, interval=max(5, int(interval)) if interval.isdecimal() else 60,
+            enabled=sys_bundle.brain.observations_enabled, interval=interval_sec,
         )
         if sys_bundle.peers is not None:
             await sys_bundle.peers.start()
@@ -636,6 +578,8 @@ async def _run_system(sys_bundle: AssembledSystem, *, shutdown: asyncio.Event | 
             await run_cli_loop(sys_bundle.bus)
         else:
             url = await sys_bundle.dashboard.start()
+            if sys_bundle.peers is not None and hasattr(sys_bundle.peers, "set_http_endpoint"):
+                await sys_bundle.peers.set_http_endpoint(sys_bundle.dashboard._host, sys_bundle.dashboard.bound_port)
             if shutdown is not None:
                 print(f"HA_DESKTOP_READY {sys_bundle.dashboard.bound_port}", flush=True)
             else:

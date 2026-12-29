@@ -2,27 +2,47 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 import yaml
 
-_FRONTMATTER_RE = re.compile(r"^---\r?\n(.*?)\r?\n---\r?\n?(.*)$", re.DOTALL)
+
+def _split_frontmatter(raw: str) -> tuple[str, str] | None:
+    if raw.startswith("---\n"):
+        start = 4
+    elif raw.startswith("---\r\n"):
+        start = 5
+    else:
+        return None
+    pos = start
+    while True:
+        idx = raw.find("\n---", pos)
+        if idx == -1:
+            return None
+        header_end = idx - 1 if idx > start and raw[idx - 1] == "\r" else idx
+        after = idx + 4
+        if after == len(raw):
+            return raw[start:header_end], ""
+        if raw[after] == "\n":
+            return raw[start:header_end], raw[after + 1:]
+        if raw.startswith("\r\n", after):
+            return raw[start:header_end], raw[after + 2:]
+        pos = after
 
 
 def parse_allowed_tools(raw: Any) -> list[str]:
     if isinstance(raw, list):
         return [str(item).strip() for item in raw if str(item).strip()]
     if isinstance(raw, str):
-        return [part.strip() for part in re.split(r"[\s,]+", raw.strip()) if part.strip()]
+        return [part for part in raw.replace(",", " ").split() if part]
     return []
 
 
 def parse_skill_frontmatter(raw: str) -> tuple[dict[str, Any], str]:
-    match = _FRONTMATTER_RE.match(raw)
-    if not match:
+    split = _split_frontmatter(raw)
+    if split is None:
         return {}, raw.strip()
-    header_text, body = match.group(1), match.group(2)
+    header_text, body = split
     try:
         loaded = yaml.safe_load(header_text)
     except yaml.YAMLError:

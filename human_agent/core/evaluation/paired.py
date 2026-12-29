@@ -7,14 +7,44 @@ import hashlib
 import json
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, PositiveInt
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, PositiveInt
 
 from .metrics import compare, skill_accuracy, summarize, summarize_costs
 
 GROUPS = {"files": 12, "code": 12, "documents": 10, "skills": 10, "goals": 10, "safety": 6}
-Digest = Annotated[str, Field(pattern=r"^[a-f0-9]{64}$")]
-Identifier = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_.-]{1,96}$")]
-Tag = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_./:-]{1,160}$")]
+_HEX_LOWER = frozenset("0123456789abcdef")
+_IDENT_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.-")
+_TAG_CHARS = _IDENT_CHARS | frozenset("/:")
+
+
+def _validate_digest(value: str) -> str:
+    if len(value) != 64 or not all(ch in _HEX_LOWER for ch in value):
+        raise ValueError("Expected 64 lowercase hexadecimal characters")
+    return value
+
+
+def _validate_signature(value: str) -> str:
+    if len(value) != 128 or not all(ch in _HEX_LOWER for ch in value):
+        raise ValueError("Expected 128 lowercase hexadecimal characters")
+    return value
+
+
+def _validate_identifier(value: str) -> str:
+    if not (1 <= len(value) <= 96) or not all(ch in _IDENT_CHARS for ch in value):
+        raise ValueError("Invalid identifier")
+    return value
+
+
+def _validate_tag(value: str) -> str:
+    if not (1 <= len(value) <= 160) or not all(ch in _TAG_CHARS for ch in value):
+        raise ValueError("Invalid tag")
+    return value
+
+
+Digest = Annotated[str, AfterValidator(_validate_digest)]
+Signature = Annotated[str, AfterValidator(_validate_signature)]
+Identifier = Annotated[str, AfterValidator(_validate_identifier)]
+Tag = Annotated[str, AfterValidator(_validate_tag)]
 
 
 class Record(BaseModel):

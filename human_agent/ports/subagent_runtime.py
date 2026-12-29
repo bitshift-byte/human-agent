@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from typing import Protocol, runtime_checkable
 
-from human_agent.contracts import OrganRuntimeConfig, OrganTicket, SubAgentRunOutput, TaskContextPack
+from human_agent.contracts import ExecutionScope, OrganRuntimeConfig, OrganTicket, SubAgentRunOutput, TaskContextPack
 
 
 @runtime_checkable
@@ -42,4 +42,5 @@ class SubAgentRuntime(Protocol):
         organ_config: OrganRuntimeConfig | None = None,
         quiet: bool = False,
         approved_command: str | None = None,
+        execution_scope: ExecutionScope | None = None,
     ) -> SubAgentRunOutput: ...

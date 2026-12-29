@@ -2,13 +2,24 @@
 
 import hashlib
 import json
-import re
+
+_OP_KEY_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+
+
+def _is_valid_operation_key(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 12 <= len(value) <= 80
+        and all(ch in _OP_KEY_CHARS for ch in value)
+    )
 
 
 class Operations:
     def _operation(self, project, session, data):
         key = data.get("operation")
-        if not isinstance(key, str) or not re.fullmatch("[a-zA-Z0-9_-]{12,80}", key):
+        if not _is_valid_operation_key(key):
             raise ValueError("请检查操作标识。")
         fingerprint = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()
         args = (project, session, key)

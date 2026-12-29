@@ -13,6 +13,7 @@ For Phase 5, see FrozenManifest and Version in human_agent/core/evaluation/phase
 Use independent de-identified evidence exports, with prices expressed in millionths of CNY.
 See scripts/eval_phase4.py for the receipt schema and evidence limits.
   python scripts/eval_growth.py --mode workspace --port 8765 --session-id default --output /tmp/session.json
+  python scripts/eval_growth.py --mode workspace --session-id default --followup-from /tmp/session.json --output /tmp/later.json
 """
 
 from __future__ import annotations
@@ -139,11 +140,56 @@ def workspace_snapshot(port: int, session: str) -> dict:
             raise ValueError(f"Workspace endpoint returned HTTP {response.status}")
         report = json.load(response)
         return {"mode": "workspace", "generated_at": datetime.now(timezone.utc).isoformat(),
+                "learning": report.get("learning"),
                 "costs": report.get("costs", {}), "phase5": report.get("phase5"),
                 **{name: report[name] for name in ("turns", "assessed_tasks", "unassessed_tasks",
                                                    "visible_notices", "metrics", "features")}}
     finally:
         connection.close()
+
+
+def _window(observation, key):
+    windows = observation.get("windows")
+    counts = windows.get(key) if isinstance(windows, dict) else None
+    n = counts.get("independent") if isinstance(counts, dict) else None
+    if type(n) is not int or n < 0:
+        raise ValueError("Invalid sample size")
+    for field in ("first_pass", "final_pass", "reworked", "reminded", "repeated"):
+        value = counts.get(field, 0 if n == 0 else None)
+        if type(value) is not int or not 0 <= value <= n:
+            raise ValueError(f"Invalid {key} count for {field}")
+    if n and (counts["first_pass"] > counts["final_pass"] or counts["repeated"] > counts["reminded"]
+              or counts["first_pass"] + counts["reworked"] > n):
+        raise ValueError("Inconsistent observation counts")
+    return counts
+
+
+def followup(before: dict, after: dict) -> dict:
+    """Descriptive comparisons only. A restarted process is not elapsed follow-up."""
+    old, new = before.get("learning"), after.get("learning")
+    if (before.get("mode") != "workspace" or after.get("mode") != "workspace"
+            or not isinstance(old, dict) or not isinstance(new, dict)
+            or not old.get("cohort") or old["cohort"] != new.get("cohort")):
+        raise ValueError("Follow-up requires the same enabled workspace, session and learning grant")
+    start, end = old.get("observed_at"), new.get("observed_at")
+    if type(start) is not int or type(end) is not int or start < 0 or start > end:
+        raise ValueError("Invalid observation times")
+    elapsed = end - start
+    windows = {"7d": None, "30d": None}
+    for days in (7, 30):
+        key = f"{days}d"
+        a, b = _window(old, key), _window(new, key)
+        # Both trailing windows include the boundary second.
+        if elapsed <= days * 86400 or not a["independent"] or not b["independent"]:
+            continue
+        windows[key] = {
+            "before": a["independent"], "after": b["independent"],
+            **{field + "_delta": b[field] / b["independent"] - a[field] / a["independent"]
+               for field in ("first_pass", "final_pass", "reworked")},
+            "repeat_after_hint_delta": (b["repeated"] / b["reminded"] - a["repeated"] / a["reminded"]
+                                        if a["reminded"] and b["reminded"] else None),
+        }
+    return {"decision": "HOLD", "scope": "unpaired_observations", "elapsed_seconds": elapsed, "windows": windows}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -160,12 +206,16 @@ def main(argv: list[str] | None = None) -> int:
                         help="Fail Phase 5 if safety coverage, diagnostics, samples or targets are insufficient")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--session-id")
+    parser.add_argument("--followup-from", type=Path, help="Earlier authorized workspace snapshot")
     args = parser.parse_args(argv)
     if args.require_release and args.mode != "phase5":
         parser.error("--require-release applies only to --mode phase5")
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    if any(path and path.resolve() == args.output.resolve() for path in (args.baseline, args.manifest, args.observations)):
+    if args.followup_from and args.mode != "workspace":
+        parser.error("--followup-from applies only to workspace snapshots")
+    if any(path and path.resolve() == args.output.resolve()
+           for path in (args.baseline, args.manifest, args.observations, args.followup_from)):
         parser.error("Keep inputs and output in separate files")
     if args.mode == "phase4" and (not args.reference or args.baseline):
         parser.error("Phase 4 requires --reference with a checkout directory, not a baseline JSON")
@@ -183,6 +233,8 @@ def main(argv: list[str] | None = None) -> int:
                                    for path in (args.manifest, args.baseline, args.observations)))
         elif args.mode == "workspace":
             result = workspace_snapshot(args.port, args.session_id)
+            if args.followup_from:
+                result["followup"] = followup(json.loads(args.followup_from.read_text(encoding="utf-8")), result)
         else:
             baseline = json.loads(args.baseline.read_text(encoding="utf-8")) if args.baseline else None
             result = asyncio.run(evaluate(args.mode, args.repeats))

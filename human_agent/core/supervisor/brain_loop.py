@@ -7,7 +7,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import time
 import uuid
 from collections import deque
@@ -25,6 +24,7 @@ from human_agent.contracts import (
     AppraisalDecision,
     AppraisalLevel,
     BrainDecision,
+    BrainState,
     BrainReviewAction,
     BrainReviewDecision,
     ContextWindowPolicy,
@@ -85,7 +85,6 @@ from human_agent.core.cognition import (
     ShadowDeliveryObserver,
     TrustPolicyEngine,
     UnifiedKnowledgeIndex,
-    as_document,
 )
 from human_agent.core.orchestration import CerebellumOrchestrator, PlanOrgan
 from human_agent.core.plasticity import SynapticPlasticity, execution_record
@@ -94,7 +93,7 @@ from human_agent.core.spinal_guard import SpinalGuard
 from human_agent.ports import (
     ConversationStore, GraphStore, IMGatewayPort, LLMClient, MemoryMarkdownPort, OrganPlugin, OrganRecordStore,
     ObservationAppraiser, ObservationEvidenceReader, OrganResultReviewer, PeerCollaboration, ProactiveStore,
-    ShadowObservationStore, SkillEvolutionPort, TopicRouter, UserSchedulePort,
+    ShadowObservationStore, SkillEvolutionPort, TopicRouter, UserSchedulePort, WorkspaceScopeResolverPort,
 )
 
 from .approval_helpers import (
@@ -104,12 +103,20 @@ from .approval_helpers import (
     ToolApproval,
 )
 from .context_coordinator import ContextCoordinator
+from .cognitive_loop import CognitiveLoop
 from .context_epoch import ContextEpochManager
 from .desktop_builder import DesktopBuilder
 from .dispatch_coordinator import DispatchCoordinator
 from .reflection_state import ReflectionState
 from .proactive_coordinator import ProactiveCoordinator
 from .review_coordinator import ReviewCoordinator
+from .state import (
+    ApprovalPolicyState,
+    MemorySessionState,
+    OrganRegistryState,
+    SupervisorStateMixin,
+    TaskRuntimeState,
+)
 from .turn_coordinator import TurnCoordinator
 from .specialist_helpers import (
     credit_dynamic as _credit_dynamic_helper,
@@ -131,6 +138,7 @@ class _ConversationContext:
     memory_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     superseded_tasks: set[str] = field(default_factory=set)
     reflections: ReflectionState = field(default_factory=ReflectionState)
+    focus: BrainState | None = None
     last_topic: str = ""
     last_used_edges: list[str] = field(default_factory=list)
     pending_peer_topics: dict[str, tuple[str, str]] = field(default_factory=dict)
@@ -142,7 +150,7 @@ def _scope(session_id: str | None, request_id: str | None) -> dict[str, str]:
     return {"session_id": session_id, "request_id": request_id} if session_id and request_id else {}
 
 
-class SupervisorBrain:
+class SupervisorBrain(SupervisorStateMixin):
     """Central brain orchestrator communicating strictly through abstract ports and NerveBus."""
 
     def __init__(
@@ -187,7 +195,6 @@ class SupervisorBrain:
                     initial_mode = ApprovalMode(env_mode)
                 except ValueError:
                     pass
-        self._approval_mode: ApprovalMode = initial_mode
         self._spinal.approval_mode = initial_mode
         self._conversations = conversations
         self._organ_records = organ_records
@@ -201,12 +208,11 @@ class SupervisorBrain:
         self.skill_evolution: SkillEvolutionPort | None = None
         self.goals: GoalManager | None = None
         self.delivery: GlobalDelivery | None = None
+        self.acceptance_pipeline: Any = None
         self._evidence_readers: dict[ObservationSourceKind, ObservationEvidenceReader] = {}
         self._observation_appraisals: dict[str, asyncio.Task[None]] = {}
         self._proactive_im: IMGatewayPort | None = None
         self._stopping = False
-        self._latest_memory_meta: dict[str, tuple[str, str]] = {}
-        self._latest_funnel: dict[str, dict[str, int]] = {}
         self._user_schedules: UserSchedulePort | None = None
         self._memory_markdown: MemoryMarkdownPort | None = None
         raw_epoch_mode = (
@@ -214,52 +220,35 @@ class SupervisorBrain:
             if context_epoch_mode is not None
             else os.getenv("HUMAN_AGENT_CONTEXT_EPOCH_MODE", "on")
         ).strip().lower()
-        self._context_epoch_mode: str = raw_epoch_mode if raw_epoch_mode in {"on", "shadow", "off"} else "on"
+        resolved_epoch_mode = raw_epoch_mode if raw_epoch_mode in {"on", "shadow", "off"} else "on"
         if context_window_policy is not None:
-            self._window_policy = context_window_policy
+            window_policy = context_window_policy
         else:
             raw_win = os.getenv("HUMAN_AGENT_MODEL_CONTEXT_WINDOW", "").strip()
             try:
                 model_window = max(4000, int(raw_win)) if raw_win else 32000
             except ValueError:
                 model_window = 32000
-            self._window_policy = ContextWindowPolicy(model_window=model_window)
-        self._default_context = _ConversationContext(
+            window_policy = ContextWindowPolicy(model_window=model_window)
+        default_context = _ConversationContext(
             desktop_builder or DesktopBuilder(),
-            ContextEpochManager(self._window_policy),
+            ContextEpochManager(window_policy),
         )
-        self._contexts: dict[str, _ConversationContext] = {}
 
-        self._organs: dict[str, OrganPlugin] = {}
+        self._task_state = TaskRuntimeState()
+        self._policy_state = ApprovalPolicyState(
+            approval_mode=initial_mode,
+            fast_review_skip=fast_review_skip,
+            pre_dispatch_intuition_enabled=os.getenv("HUMAN_AGENT_PRE_DISPATCH_INTUITION", "1") != "0",
+        )
+        self._organ_state = OrganRegistryState()
+        self._session_state = MemorySessionState(
+            default_context=default_context,
+            window_policy=window_policy,
+            context_epoch_mode=resolved_epoch_mode,
+        )
         self.dynamic_organs: DynamicOrganManager | None = None
-        self._dynamic_factory: Callable[[DynamicOrganSpec], OrganPlugin] | None = None
-        self._dynamic_specs: dict[str, DynamicOrganSpec] = {}
-        self._all_dynamic_specs: dict[str, DynamicOrganSpec] = {}
-        self._spawn_approvals: dict[str, SpawnApproval] = {}
-        self._held_followups: dict[str, ActiveTaskItem] = {}
-        self._spinal_violations: set[str] = set()
-        self._reviews: set[str] = set()
-        self._incomplete_attempts: dict[str, dict[str, tuple[OrganTicket, OrganResult]]] = {}
-        self._running_tickets: dict[str, OrganTicket] = {}
-        self._release_review_checkout: Callable[[WorktreeSpec], Awaitable[None]] | None = None
-        self._plan_organ: PlanOrgan | None = None
-        self._plan_children: dict[str, OrganTicket] = {}
         self._peers: PeerCollaboration | None = None
-        self._held_organs: dict[str, OrganPlugin] = {}
-        self._active_tasks: dict[str, ActiveTaskItem] = {}
-        self._recent_tasks: deque[ActiveTaskItem] = deque(maxlen=12)
-        self._bg_tasks: set[asyncio.Task[None]] = set()
-        self._memory_writes: dict[asyncio.Task[None], str] = {}
-        self._bg_tasks_by_id: dict[str, asyncio.Task[None]] = {}
-        self._cancelled_tasks: set[str] = set()
-        self._active_turn_tasks: dict[tuple[str, str], asyncio.Task[None]] = {}
-        self._session_approved_rules: dict[str, set[str]] = {}
-        self._tool_approvals: dict[str, ToolApproval] = {}
-        self._rejected_actions: set[tuple[str, str]] = set()
-        self._focus_dnd_mode: bool = False
-        self._deferred_yellow_notices: list[DeferredOrganNotice] = []
-        self._fast_review_skip: bool = fast_review_skip
-        self._pre_dispatch_intuition_enabled: bool = os.getenv("HUMAN_AGENT_PRE_DISPATCH_INTUITION", "1") != "0"
         self._trust_policy = TrustPolicyEngine()
         self._intuition_compiler = PreDispatchIntuitionCompiler()
         self._shadow_observer = ShadowDeliveryObserver(
@@ -272,6 +261,7 @@ class SupervisorBrain:
         self._context_coord = ContextCoordinator(self)
         self._dispatch_coord = DispatchCoordinator(self)
         self._turn_coord = TurnCoordinator(self)
+        self._loop = CognitiveLoop(self)
 
         self._bus.subscribe(EventKind.USER_MESSAGE, self._on_user_message, conversation=True)
         self._bus.subscribe(EventKind.ORGAN_RESULT, self._on_organ_result)
@@ -281,17 +271,17 @@ class SupervisorBrain:
 
     @property
     def focus_dnd_mode(self) -> bool:
-        return self._focus_dnd_mode
+        return self._policy_state.focus_dnd_mode
 
     @property
     def memory_engine(self) -> HippocampalMemoryEngine | None:
         return self._memory_engine
 
     def set_fast_review_skip(self, enabled: bool) -> None:
-        self._fast_review_skip = bool(enabled)
+        self._policy_state.fast_review_skip = bool(enabled)
 
     def set_pre_dispatch_intuition_enabled(self, enabled: bool) -> None:
-        self._pre_dispatch_intuition_enabled = bool(enabled)
+        self._policy_state.pre_dispatch_intuition_enabled = bool(enabled)
 
     def get_latest_funnel(self, session_id: str | None = None) -> dict[str, int]:
         return self._context_coord.get_latest_funnel(session_id)
@@ -324,23 +314,23 @@ class SupervisorBrain:
     def session_busy(self, session_id: str) -> bool:
         return (
             self._conversation_busy(session_id)
-            or any(task.session_id == session_id for task in self._active_tasks.values())
+            or any(task.session_id == session_id for task in self._task_state.active_tasks.values())
             or any(hold.get("session_id") == session_id and not hold.get("proactive_observation_id")
                    for hold in self._spinal.list_held())
         )
 
     def discard_session(self, session_id: str) -> None:
-        self._contexts.pop(session_id, None)
-        self._latest_funnel.pop(session_id, None)
-        for context in (self._default_context, *self._contexts.values()):
+        self._session_state.contexts.pop(session_id, None)
+        self._session_state.latest_funnel.pop(session_id, None)
+        for context in (self._session_state.default_context, *self._session_state.contexts.values()):
             context.desktop.forget_source(session_id)
-        self._latest_memory_meta.pop(session_id, None)
-        self._session_approved_rules.pop(session_id, None)
-        self._deferred_yellow_notices[:] = [
-            notice for notice in self._deferred_yellow_notices if notice.scope.get("session_id") != session_id
+        self._session_state.latest_memory_meta.pop(session_id, None)
+        self._policy_state.session_approved_rules.pop(session_id, None)
+        self._policy_state.deferred_yellow_notices[:] = [
+            notice for notice in self._policy_state.deferred_yellow_notices if notice.scope.get("session_id") != session_id
         ]
-        self._recent_tasks = deque(
-            (task for task in self._recent_tasks if task.session_id != session_id), maxlen=self._recent_tasks.maxlen,
+        self._task_state.recent_tasks = deque(
+            (task for task in self._task_state.recent_tasks if task.session_id != session_id), maxlen=self._task_state.recent_tasks.maxlen,
         )
 
     def propagate_invalidation(self, *, reason: str, retired_text: str = "") -> dict[str, int]:
@@ -348,7 +338,7 @@ class SupervisorBrain:
 
     def set_focus_dnd_mode(self, enabled: bool) -> list[str]:
         """Toggle 'read-the-room' DND mode; flushing deferred yellow notices when disabled."""
-        self._focus_dnd_mode = enabled
+        self._policy_state.focus_dnd_mode = enabled
         return self._flush_notices_if_idle()
 
     def set_proactive_adapters(
@@ -358,7 +348,7 @@ class SupervisorBrain:
         self._proactive_im = im
 
     def proactive_tasks(self) -> list[ActiveTaskItem]:
-        return [*self._active_tasks.values(), *self._recent_tasks]
+        return [*self._task_state.active_tasks.values(), *self._task_state.recent_tasks]
 
     def observations_enabled(self) -> bool:
         return self._proactive is not None and self._proactive.mode() != ProactiveMode.OFF
@@ -380,16 +370,16 @@ class SupervisorBrain:
 
     @property
     def _answering(self) -> bool:
-        return bool(self._active_turn_tasks)
+        return bool(self._task_state.active_turn_tasks)
 
     def is_idle(self) -> bool:
-        return not (self._answering or self._bus.waiting_for_conversation or self._active_tasks)
+        return not (self._answering or self._bus.waiting_for_conversation or self._task_state.active_tasks)
 
     def busy_organ_ids(self) -> set[str]:
         return {
-            *(task.organ_id for task in self._active_tasks.values()),
-            *(ticket.organ_id for ticket in self._plan_children.values()),
-            *(organ.organ_id for organ in self._held_organs.values()),
+            *(task.organ_id for task in self._task_state.active_tasks.values()),
+            *(ticket.organ_id for ticket in self._task_state.plan_children.values()),
+            *(organ.organ_id for organ in self._task_state.held_organs.values()),
         }
 
     def set_peer_collaboration(self, peers: PeerCollaboration) -> None:
@@ -408,7 +398,7 @@ class SupervisorBrain:
         return self._turn_coord.execute_schedule_action(req, session_id)
 
     def set_orchestration(self, orchestrator: CerebellumOrchestrator) -> None:
-        self._plan_organ = PlanOrgan(orchestrator)
+        self._organ_state.plan_organ = PlanOrgan(orchestrator)
 
     async def execute_plan_step(self, ticket: OrganTicket) -> OrganResult:
         return await self._dispatch_coord.execute_plan_step(ticket)
@@ -421,7 +411,7 @@ class SupervisorBrain:
         self._dispatch_coord.report_task_artifacts(task_id, paths)
 
     def report_board_updated(self, plan_id: str, reason: str, step_id: str | None = None) -> None:
-        item = self._active_tasks.get(plan_id)
+        item = self._task_state.active_tasks.get(plan_id)
         scope = _scope(item.session_id, item.request_id) if item is not None else {}
         self._bus.emit_nowait(NeuralEvent(
             EventKind.BOARD_UPDATED,
@@ -432,7 +422,7 @@ class SupervisorBrain:
 
     def register_organ(self, organ: OrganPlugin) -> None:
         """Hot-plug a body organ and ensure its motor neuron exists in the graph."""
-        self._organs[organ.organ_id] = organ
+        self._organ_state.organs[organ.organ_id] = organ
         existing = self._store.get_neuron(organ.organ_id)
         if organ.organ_id in CLI_ORGAN_LABELS and isinstance(existing, Neuron):
             return
@@ -449,47 +439,50 @@ class SupervisorBrain:
         self._store.upsert_neuron(organ_neuron)
 
     def set_review_cleanup(self, release: Callable[[WorktreeSpec], Awaitable[None]]) -> None:
-        self._release_review_checkout = release
+        self._organ_state.release_review_checkout = release
+
+    def set_workspace_scope_resolver(self, resolver: WorkspaceScopeResolverPort) -> None:
+        self._organ_state.scope_resolver = resolver
 
     def _cleanup_review_checkout(self, result: OrganResult) -> None:
-        if result.worktree and result.worktree.read_only and self._release_review_checkout:
-            bg = asyncio.create_task(self._release_review_checkout(result.worktree))
-            self._bg_tasks.add(bg)
-            bg.add_done_callback(self._bg_tasks.discard)
+        if result.worktree and result.worktree.read_only and self._organ_state.release_review_checkout:
+            bg = asyncio.create_task(self._organ_state.release_review_checkout(result.worktree))
+            self._task_state.bg_tasks.add(bg)
+            bg.add_done_callback(self._task_state.bg_tasks.discard)
 
     def set_dynamic_organs(
         self, manager: DynamicOrganManager, factory: Callable[[DynamicOrganSpec], OrganPlugin],
     ) -> None:
         self.dynamic_organs = manager
-        self._dynamic_factory = factory
+        self._organ_state.dynamic_factory = factory
         self.refresh_dynamic_organs()
 
     def unregister_organ(self, organ_id: str) -> None:
-        self._organs.pop(organ_id, None)
-        if self._plan_organ:
-            self._plan_organ.cerebellum.unregister_organ(organ_id)
+        self._organ_state.organs.pop(organ_id, None)
+        if self._organ_state.plan_organ:
+            self._organ_state.plan_organ.cerebellum.unregister_organ(organ_id)
 
     def refresh_dynamic_organs(self) -> None:
-        if self.dynamic_organs is None or self._dynamic_factory is None:
+        if self.dynamic_organs is None or self._organ_state.dynamic_factory is None:
             return
-        self._all_dynamic_specs = {spec.organ_id: spec for spec in self.dynamic_organs.store.list_specs()}
-        specs = {organ_id: spec for organ_id, spec in self._all_dynamic_specs.items() if spec.status in ROUTABLE_ORGAN_STATUSES}
-        for organ_id in self._dynamic_specs.keys() - specs.keys():
+        self._organ_state.all_dynamic_specs = {spec.organ_id: spec for spec in self.dynamic_organs.store.list_specs()}
+        specs = {organ_id: spec for organ_id, spec in self._organ_state.all_dynamic_specs.items() if spec.status in ROUTABLE_ORGAN_STATUSES}
+        for organ_id in self._organ_state.dynamic_specs.keys() - specs.keys():
             self.unregister_organ(organ_id)
         for organ_id, spec in specs.items():
-            if spec != self._dynamic_specs.get(organ_id) or organ_id not in self._organs:
+            if spec != self._organ_state.dynamic_specs.get(organ_id) or organ_id not in self._organ_state.organs:
                 # The registry already wrote the neuron and synapse in its transaction.
-                self._organs[organ_id] = self._dynamic_factory(spec)
-            if self._plan_organ:
-                if self._organ_availability(self._organs[organ_id])["available"]:
-                    self._plan_organ.cerebellum.register_organ(
+                self._organ_state.organs[organ_id] = self._organ_state.dynamic_factory(spec)
+            if self._organ_state.plan_organ:
+                if self._organ_availability(self._organ_state.organs[organ_id])["available"]:
+                    self._organ_state.plan_organ.cerebellum.register_organ(
                         organ_id, allows_writes=spec.capability_profile in {
                             OrganCapabilityProfile.ENGINEERING_SANDBOX, OrganCapabilityProfile.CLI_DELEGATE,
                         },
                     )
                 else:
-                    self._plan_organ.cerebellum.unregister_organ(organ_id)
-        self._dynamic_specs = specs
+                    self._organ_state.plan_organ.cerebellum.unregister_organ(organ_id)
+        self._organ_state.dynamic_specs = specs
 
     def list_managed_organs(self) -> list[dict[str, Any]]:
         dynamic = self.dynamic_organs.store.list_specs() if self.dynamic_organs is not None else []
@@ -500,11 +493,11 @@ class SupervisorBrain:
                 "origin": OrganOrigin.BUILTIN.value, "status": "active", "weight": None, "pinned": True,
                 "total_passed": 0, "total_failed": 0, **self._organ_availability(organ),
             }
-            for organ in self._organs.values() if organ.organ_id not in self._dynamic_specs
+            for organ in self._organ_state.organs.values() if organ.organ_id not in self._organ_state.dynamic_specs
         ] + [spec.to_dict() for spec in dynamic]
 
     def _describe_candidate(self, organ: OrganPlugin) -> dict[str, str]:
-        spec = self._dynamic_specs.get(organ.organ_id)
+        spec = self._organ_state.dynamic_specs.get(organ.organ_id)
         return {
             "organ_id": organ.organ_id, "display_name": organ.display_name, "core_summary": self._organ_summary(organ),
             "origin": spec.origin.value if spec else OrganOrigin.BUILTIN.value,
@@ -515,8 +508,8 @@ class SupervisorBrain:
     def sync_organ_profiles(self) -> None:
         if self._organ_records is None:
             return
-        for organ_id in CLI_ORGAN_LABELS.keys() & self._organs.keys():
-            path = self._organs[organ_id].skill_doc_path
+        for organ_id in CLI_ORGAN_LABELS.keys() & self._organ_state.organs.keys():
+            path = self._organ_state.organs[organ_id].skill_doc_path
             if path:
                 self._organ_records.sync_skill(organ_id, path)
 
@@ -529,11 +522,11 @@ class SupervisorBrain:
 
     @property
     def approval_mode(self) -> ApprovalMode:
-        return self._approval_mode
+        return self._policy_state.approval_mode
 
     def set_approval_mode(self, mode: ApprovalMode | str) -> ApprovalMode:
         resolved = ApprovalMode(mode)
-        self._approval_mode = resolved
+        self._policy_state.approval_mode = resolved
         self._spinal.approval_mode = resolved
         if self._proactive is not None and hasattr(self._proactive, "set_approval_mode"):
             self._proactive.set_approval_mode(resolved)
@@ -544,14 +537,14 @@ class SupervisorBrain:
         return resolved
 
     def _auto_approve_by_mode(self, ticket: OrganTicket, verdict: Any) -> bool:
-        if not self._spinal.should_auto_approve(verdict.matched_rule, self._approval_mode):
+        if not self._spinal.should_auto_approve(verdict.matched_rule, self._policy_state.approval_mode):
             return False
         self._spinal.pop_held_ticket(ticket.task_id)
         self._bus.emit_nowait(NeuralEvent(
             EventKind.SYNAPSE_UPDATED, SignalLamp.GREEN, "spinal_guard",
             {
                 "reason": "approval_auto_skipped",
-                "approval_mode": self._approval_mode.value,
+                "approval_mode": self._policy_state.approval_mode.value,
                 "matched_rule": verdict.matched_rule,
                 "task_id": ticket.task_id,
             },
@@ -577,12 +570,13 @@ class SupervisorBrain:
 
     def get_status_snapshot(self, session_id: str | None = None) -> dict[str, Any]:
         return {
+            "brain_state": self._loop.snapshot(session_id),
             "llm_provider": self._llm.provider_name,
-            "available_plan_organs": sorted(self._plan_organ.cerebellum.organ_ids) if self._plan_organ else [],
-            "focus_dnd_mode": self._focus_dnd_mode,
-            "approval_mode": self._approval_mode.value,
-            "active_tasks": [t.to_dict() for t in self._active_tasks.values()],
-            "recent_tasks": [t.to_dict() for t in self._recent_tasks],
+            "available_plan_organs": sorted(self._organ_state.plan_organ.cerebellum.organ_ids) if self._organ_state.plan_organ else [],
+            "focus_dnd_mode": self._policy_state.focus_dnd_mode,
+            "approval_mode": self._policy_state.approval_mode.value,
+            "active_tasks": [t.to_dict() for t in self._task_state.active_tasks.values()],
+            "recent_tasks": [t.to_dict() for t in self._task_state.recent_tasks],
             "held_approvals": [
                 {
                     **hold,
@@ -591,7 +585,7 @@ class SupervisorBrain:
                 }
                 for hold in self._spinal.list_held()
             ],
-            "deferred_yellow": [notice.message for notice in self._deferred_yellow_notices],
+            "deferred_yellow": [notice.message for notice in self._policy_state.deferred_yellow_notices],
             "registered_organs": [
                 {
                     "organ_id": o.organ_id,
@@ -600,19 +594,19 @@ class SupervisorBrain:
                     "skill_doc_path": o.skill_doc_path,
                     **self._organ_availability(o),
                 }
-                for o in self._organs.values()
+                for o in self._organ_state.organs.values()
             ],
             "peer_space": self._peers.status() if self._peers else {"enabled": False},
-            "fast_review_skip": self._fast_review_skip,
-            "pre_dispatch_intuition_enabled": self._pre_dispatch_intuition_enabled,
+            "fast_review_skip": self._policy_state.fast_review_skip,
+            "pre_dispatch_intuition_enabled": self._policy_state.pre_dispatch_intuition_enabled,
             "shadow_observer_enabled": self._shadow_observer.enabled,
             "shadow_observation_count": len(self._shadow_observer.records),
             "latest_memory_funnel": self.get_latest_funnel(session_id),
-            "context_epoch_mode": self._context_epoch_mode,
+            "context_epoch_mode": self._session_state.context_epoch_mode,
             "context_window": {
-                "model_window": self._window_policy.model_window,
-                "base_budget": self._window_policy.base_budget,
-                "high_water": self._window_policy.high_water,
+                "model_window": self._session_state.window_policy.model_window,
+                "base_budget": self._session_state.window_policy.base_budget,
+                "high_water": self._session_state.window_policy.high_water,
             },
             "semantic_retrieval_enabled": bool(self._memory_engine and self._memory_engine.has_semantic_embedder),
             "precompiler": (
@@ -658,9 +652,9 @@ class SupervisorBrain:
     def _approval_organ_name(self, hold: dict[str, str]) -> str:
         if hold["organ_id"] in {"proactive_manual", "proactive_im"}:
             return "主动建议"
-        if self._plan_organ and hold["organ_id"] == self._plan_organ.organ_id:
-            return self._plan_organ.display_name
-        organ = self._held_organs.get(hold["task_id"]) or self._organs.get(hold["organ_id"])
+        if self._organ_state.plan_organ and hold["organ_id"] == self._organ_state.plan_organ.organ_id:
+            return self._organ_state.plan_organ.display_name
+        organ = self._task_state.held_organs.get(hold["task_id"]) or self._organ_state.organs.get(hold["organ_id"])
         return organ.display_name if organ else "同伴"
 
     def proactive_approvals(self, session_id: str | None) -> list[dict[str, Any]]:
@@ -668,7 +662,7 @@ class SupervisorBrain:
         for hold in self._spinal.list_held():
             row: dict[str, Any] = {**hold, **self._parent_task(hold["task_id"])}
             if row.get("proactive_observation_id") and row.get("session_id") in (None, session_id):
-                parent = self._active_tasks.get(row.get("parent_task_id", ""))
+                parent = self._task_state.active_tasks.get(row.get("parent_task_id", ""))
                 if parent and row["matched_rule"] == "merge_worktree_changes":
                     patch = next((index for index, rel in enumerate(parent.artifact_paths)
                                   if rel.rsplit("/", 1)[-1] == f"{parent.task_id}_changes.patch"), None)
@@ -705,8 +699,8 @@ class SupervisorBrain:
         if not request.startswith("goal_"):
             raise ValueError("无法确认目标任务。")
         self.cancel_turn(request, session)
-        tickets=list(self._running_tickets.values())
-        for task_id in list(self._held_organs):
+        tickets=list(self._task_state.running_tickets.values())
+        for task_id in list(self._task_state.held_organs):
             if held:=self._spinal.get_held_ticket(task_id):
                 tickets.append(held[0])
         for ticket in tickets:
@@ -717,11 +711,11 @@ class SupervisorBrain:
         """Interrupt an in-flight supervisor reply generation."""
         if session_id is None:
             matches = self._bus.queued_sessions(request_id)
-            matches.update(sid for sid, rid in self._active_turn_tasks if rid == request_id)
+            matches.update(sid for sid, rid in self._task_state.active_turn_tasks if rid == request_id)
             if len(matches) > 1:
                 return {"ok": False, "status": "ambiguous", "error": "多个会话使用这个请求编号，请指定会话。"}
             session_id = next(iter(matches), "")
-        task = self._active_turn_tasks.get((session_id, request_id))
+        task = self._task_state.active_turn_tasks.get((session_id, request_id))
         if task is not None and not task.done():
             task.cancel()
             return {"ok": True, "request_id": request_id, "status": "cancelling"}
@@ -734,7 +728,7 @@ class SupervisorBrain:
 
     async def stop(self) -> None:
         self._stopping = True
-        tasks = (*self._bg_tasks, *self._active_turn_tasks.values())
+        tasks = (*self._task_state.bg_tasks, *self._task_state.active_turn_tasks.values())
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -746,10 +740,9 @@ class SupervisorBrain:
         request_id = str(event.payload.get("request_id") or event.event_id)
         key = (str(event.payload.get("session_id") or ""), request_id)
         turn = asyncio.create_task(self._process_user_message(event))
-        self._active_turn_tasks[key] = turn
+        self._task_state.active_turn_tasks[key] = turn
         try:
             await turn
-            self._save_context(event.payload.get("session_id"))
         except asyncio.CancelledError:
             # Only a user stop targets the child. Shutdown cancels the consumer itself.
             consumer = asyncio.current_task()
@@ -768,24 +761,25 @@ class SupervisorBrain:
                 "failed": True,
             })
         finally:
-            self._active_turn_tasks.pop(key, None)
+            self._save_context(event.payload.get("session_id"))
+            self._task_state.active_turn_tasks.pop(key, None)
             self._flush_notices_if_idle()
 
     def _conversation_busy(self, session_id: str | None) -> bool:
         if not session_id:
             return self._answering or self._bus.waiting_for_conversation
-        return self._bus.waiting_in_session(session_id) or any(sid == session_id for sid, _ in self._active_turn_tasks)
+        return self._bus.waiting_in_session(session_id) or any(sid == session_id for sid, _ in self._task_state.active_turn_tasks)
 
     def _flush_notices_if_idle(self) -> list[str]:
-        if self._focus_dnd_mode or self._stopping or not self._deferred_yellow_notices:
+        if self._policy_state.focus_dnd_mode or self._stopping or not self._policy_state.deferred_yellow_notices:
             return []
-        notices = list(self._deferred_yellow_notices)
-        self._deferred_yellow_notices.clear()
+        notices = list(self._policy_state.deferred_yellow_notices)
+        self._policy_state.deferred_yellow_notices.clear()
         unscoped = []
         delivered = []
         for notice in notices:
             if self._conversation_busy(notice.scope.get("session_id")):
-                self._deferred_yellow_notices.append(notice)
+                self._policy_state.deferred_yellow_notices.append(notice)
                 continue
             if "proactive_observation_id" in notice.scope:
                 if self._send_proactive_notice(notice.message, SignalLamp.YELLOW, notice.scope):
@@ -844,12 +838,12 @@ class SupervisorBrain:
 
     def _fallback_organ(self, expected_result: str, read_only: bool) -> OrganPlugin | None:
         organ_id = "organ_code_hands" if expected_result in _ENGINEERING_RESULTS and not read_only else "organ_search_eyes"
-        return self._organs.get(organ_id)
+        return self._organ_state.organs.get(organ_id)
 
     def _supports_expected_result(self, organ: OrganPlugin, expected_result: str) -> bool:
         if expected_result not in _ENGINEERING_RESULTS:
             return True
-        spec = self._dynamic_specs.get(organ.organ_id)
+        spec = self._organ_state.dynamic_specs.get(organ.organ_id)
         return (
             organ.organ_id in _GENERAL_ORGANS - {"organ_search_eyes"}
             or (spec is not None and spec.capability_profile in {
@@ -864,7 +858,7 @@ class SupervisorBrain:
         return self._dispatch_coord.dispatch_trial(proposal, ticket, fallback, existing=existing, approved=approved)
 
     def _mark_dynamic_use(self, organ_id: str) -> None:
-        if self.dynamic_organs is not None and organ_id in self._dynamic_specs:
+        if self.dynamic_organs is not None and organ_id in self._organ_state.dynamic_specs:
             try:
                 self.dynamic_organs.mark_used(organ_id)
             except Exception:
@@ -919,7 +913,7 @@ class SupervisorBrain:
         return self._review_coord.continue_organ_review(ticket, result, task, packet, decision)
 
     def _remember_failed_attempt(self, ticket: OrganTicket, result: OrganResult) -> None:
-        _remember_failed_attempt_helper(self.dynamic_organs, self._incomplete_attempts, ticket, result)
+        _remember_failed_attempt_helper(self.dynamic_organs, self._task_state.incomplete_attempts, ticket, result)
 
     def _record_assignment(
         self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem, allow_success: bool,
@@ -930,17 +924,17 @@ class SupervisorBrain:
         self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem, *, allow_success: bool,
     ) -> tuple[str, str] | None:
         return _settle_dynamic_attempts_helper(
-            self.dynamic_organs, self._all_dynamic_specs, self._incomplete_attempts, self._running_tickets,
+            self.dynamic_organs, self._organ_state.all_dynamic_specs, self._task_state.incomplete_attempts, self._task_state.running_tickets,
             ticket, result, task, allow_success=allow_success,
         )
 
     def _credit_dynamic(self, ticket: OrganTicket, result: OrganResult, success: bool) -> bool:
-        return _credit_dynamic_helper(self.dynamic_organs, self._all_dynamic_specs, ticket, result, success)
+        return _credit_dynamic_helper(self.dynamic_organs, self._organ_state.all_dynamic_specs, ticket, result, success)
 
     def record_plan_specialists(
         self, plan_id: str, evidence: list[tuple[OrganTicket, OrganResult]], result: OrganResult,
     ) -> None:
-        _record_plan_specialists_helper(self.dynamic_organs, self._all_dynamic_specs, plan_id, evidence, result)
+        _record_plan_specialists_helper(self.dynamic_organs, self._organ_state.all_dynamic_specs, plan_id, evidence, result)
 
     def _rank_experience(self, nodes: list[ActivatedNode]) -> list[ActivatedNode]:
         try:
@@ -1072,6 +1066,7 @@ class SupervisorBrain:
         payload: dict[str, Any] = {"text": text}
         if extra:
             payload.update(extra)
+        self._loop.reply(payload)
         self._bus.emit_nowait(
             NeuralEvent(
                 kind=EventKind.BRAIN_REPLY,

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import time
 import uuid
 from contextlib import nullcontext
@@ -14,6 +13,7 @@ from typing import TYPE_CHECKING, Any
 from human_agent.contracts import (
     ActionType,
     BrainDecision,
+    BrainState,
     CLI_ORGAN_LABELS,
     DesktopSnapshot,
     EventKind,
@@ -23,15 +23,17 @@ from human_agent.contracts import (
     NeuronType,
     OrganResult,
     OrganTicket,
-    PEER_CAPABILITY_LABELS,
+    peer_capability_label,
     ReflectionKind,
     ScheduleActionRequest,
     SignalLamp,
     SynapseStatus,
     UserScheduleSpec,
+    current_trace,
     explicit_organ_preference,
     observation_text,
     organ_task_tags,
+    trace_span,
     utc_now_iso,
 )
 from human_agent.core.dynamic_organs import explicit_specialist_creation, has_specialist_gap
@@ -44,10 +46,22 @@ from .reflection_state import ReflectionState
 if TYPE_CHECKING:
     from .brain_loop import SupervisorBrain, _ConversationContext
 
-_CORRECTION = re.compile(r"^(?:刚才(?:那个|的结果)?[，, ]*)?(?:不对|搞错了|做错了|别这样)(?:$|[。！!，,：:\s])")
-_WATCH_REQUEST = re.compile(r"帮我(?:盯|留意|持续关注)|请(?:盯着|留意|持续关注)|keep an eye on|watch for", re.I)
+_CORRECTION_PREFIXES = ("不对", "搞错了", "做错了", "别这样")
+_CORRECTION_LEADERS = ("刚才那个", "刚才的结果", "刚才")
 _GENERAL_ORGANS = frozenset({*CLI_ORGAN_LABELS, "organ_acp", "organ_search_eyes", "organ_code_hands"})
 logger = logging.getLogger(__name__)
+
+
+def _is_direct_correction(text: str) -> bool:
+    cleaned = text.strip()
+    for leader in _CORRECTION_LEADERS:
+        if cleaned.startswith(leader):
+            cleaned = cleaned[len(leader):].lstrip("，, ")
+            break
+    for prefix in _CORRECTION_PREFIXES:
+        if cleaned == prefix or (cleaned.startswith(prefix) and cleaned[len(prefix)] in "。！!，,：: \t\n"):
+            return True
+    return False
 
 
 def _scope(session_id: str | None, request_id: str | None) -> dict[str, str]:
@@ -112,6 +126,7 @@ class TurnCoordinator:
         session_id = event.payload.get("session_id")
         scope = _scope(session_id, reply_to)
         context = b._context(session_id)
+        context.focus = BrainState(reply_to, "", text[:160], "deciding")
         b.sync_organ_profiles()
         b.refresh_dynamic_organs()
         goal_step = event.source == "goal_step"
@@ -124,10 +139,13 @@ class TurnCoordinator:
             except ValueError as exc:
                 wake_message = str(exc)
 
-        trace, desktop, vertical_ids = await self._activate_and_build_desktop(
-            text=text, session_id=session_id, reply_to=reply_to, scope=scope,
-            context=context, goal_step=goal_step,
-        )
+        with trace_span():
+            trace, desktop, vertical_ids = await self._activate_and_build_desktop(
+                text=text, session_id=session_id, reply_to=reply_to, scope=scope,
+                context=context, goal_step=goal_step,
+            )
+        if context.focus and context.focus.request_id == reply_to:
+            b._loop.focus(desktop, session_id, reply_to)
         if self._handle_fast_turn_intercepts(
             text=text, session_id=session_id, reply_to=reply_to, scope=scope,
             context=context, desktop=desktop, goal_step=goal_step, wake_message=wake_message,
@@ -136,7 +154,7 @@ class TurnCoordinator:
 
         # Step 3: Lightweight LLM decision
         try:
-            with b.goals.account(session_id, reply_to) if b.goals and goal_step else nullcontext():
+            with trace_span(), (b.goals.account(session_id, reply_to) if b.goals and goal_step else nullcontext()):
                 decision, desktop, read_only_search = await b._decide_with_recall(
                     context.desktop, desktop, session_id, scope,
                 )
@@ -156,14 +174,10 @@ class TurnCoordinator:
                 decision, learned_habit=None, forgotten_habit_id=None, prospective_intention=None,
                 schedule_action=None, create_specialist=None, spawn_specialist=None,
             )
-        if (
-            not goal_step and "月报" in text and re.search(r"万元|用元|单位.{0,4}元", text)
-            and decision.learned_habit is not None
-        ):
-            decision = replace(decision, learned_habit=None)
-            if decision.action == ActionType.REPLY_NOW:
-                decision = replace(decision, reply_text="请在已验收的销售月报任务卡中确认金额单位和适用范围。")
 
+        if context.focus and context.focus.request_id == reply_to:
+            b._loop.focus(desktop, session_id, reply_to)
+            context.focus = replace(context.focus, action=decision.action.value)
         await self._execute_decision(
             decision=decision, trace=trace, desktop=desktop, context=context,
             text=text, session_id=session_id, reply_to=reply_to, scope=scope,
@@ -178,17 +192,8 @@ class TurnCoordinator:
         # Step 1: Millisecond spreading activation (HippoRAG 2 style)
         trace = await asyncio.to_thread(
             b._activator.activate, b._store, text, top_k=3, rank_candidates=b._rank_experience,
-            **({"organ_specs": b._all_dynamic_specs} if b._all_dynamic_specs else {}),
+            **({"organ_specs": b._organ_state.all_dynamic_specs} if b._organ_state.all_dynamic_specs else {}),
         )
-        b._bus.emit_nowait(
-            NeuralEvent(
-                kind=EventKind.NEURON_ACTIVATED,
-                lamp=SignalLamp.GREEN,
-                source="activator",
-                payload={**trace.to_dict(), **scope},
-            )
-        )
-
         # Step 2: Assemble clean 4-item desktop (zero stale prefix bloat)
         route = None
         if not goal_step and isinstance(b._llm, TopicRouter) and context.desktop.should_route_with_llm(text, trace.top_nodes):
@@ -198,14 +203,29 @@ class TurnCoordinator:
         desktop = context.desktop.build(
             current_input=text,
             active_tasks=[
-                task for task in b._active_tasks.values()
+                task for task in b._task_state.active_tasks.values()
                 if task.session_id == session_id and task.task_id not in context.superseded_tasks
             ],
             lit_neurons=trace.top_nodes,
-            organs=b._organs,
+            organs=b._organ_state.organs,
             available_peers=b._peers.candidates(text) if b._peers else None,
             route=route,
         )
+        if (b.delivery and session_id and not goal_step and not (route and route.relation == "revise_goal")
+                and any(n.neuron.neuron_type == NeuronType.CONCEPT for n in trace.top_nodes)):
+            try:
+                links = await asyncio.to_thread(b.delivery.associations, session_id, desktop.topic_id)
+                if links:
+                    trace = await asyncio.to_thread(
+                        b._activator.associate, b._store, trace, links, rank_candidates=b._rank_experience,
+                    )
+                    desktop = replace(desktop, unscoped_neurons=desktop.lit_neurons,
+                                      lit_neurons=list(trace.top_nodes))
+            except Exception:
+                logger.exception("Could not apply scoped associations, retaining original activation")
+        b._bus.emit_nowait(NeuralEvent(
+            EventKind.NEURON_ACTIVATED, SignalLamp.GREEN, "activator", {**trace.to_dict(), **scope},
+        ))
         if not goal_step:
             self.reflect_choices(
                 session_id, desktop.topic_id, reply_to, text,
@@ -214,10 +234,12 @@ class TurnCoordinator:
             )
         if route and route.relation == "revise_goal":
             topic = desktop.topic_id
+            if b.delivery:
+                b.delivery.revise_topic(session_id, topic, reply_to)
             context.epoch.invalidate_topic(topic)
             context.pending_cli_topics.pop(topic, None)
             context.pending_peer_topics.pop(topic, None)
-            known = (*b._active_tasks.values(), *b._recent_tasks)
+            known = (*b._task_state.active_tasks.values(), *b._task_state.recent_tasks)
             context.superseded_tasks.intersection_update(task.task_id for task in known)
             context.superseded_tasks.update(
                 task.task_id for task in known
@@ -247,9 +269,9 @@ class TurnCoordinator:
                 )
             except Exception:
                 logger.exception("Failed to read the workspace session directory for %s", session_id)
-        if b._plan_organ:
-            desktop.plan_organ_ids = sorted(b._plan_organ.cerebellum.organ_ids)
-            desktop.protected_project = b._plan_organ.cerebellum.protected_project
+        if b._organ_state.plan_organ:
+            desktop.plan_organ_ids = sorted(b._organ_state.plan_organ.cerebellum.organ_ids)
+            desktop.protected_project = b._organ_state.plan_organ.cerebellum.protected_project
         desktop.active_combo_ids = [
             active.neuron.neuron_id for active in desktop.lit_neurons
             if (active.neuron.topic_key or "").startswith("cli_combo_") and any(
@@ -258,12 +280,12 @@ class TurnCoordinator:
             )
         ]
         desktop.available_organs = [
-            b._describe_candidate(organ) for organ in b._organs.values()
+            b._describe_candidate(organ) for organ in b._organ_state.organs.values()
             if b._organ_availability(organ)["available"]
         ]
         desktop.manual_specialist_available = b.dynamic_organs is not None and explicit_specialist_creation(text)
         vertical_ids = {
-            organ.organ_id for organ in b._organs.values()
+            organ.organ_id for organ in b._organ_state.organs.values()
             if organ.organ_id not in _GENERAL_ORGANS and b._organ_availability(organ)["available"]
         }
         if b.dynamic_organs is not None:
@@ -275,7 +297,7 @@ class TurnCoordinator:
         if b._peers and desktop.is_material_followup and desktop.topic_id in context.pending_peer_topics:
             peer_id, capability = context.pending_peer_topics[desktop.topic_id]
             desktop.available_peers = [
-                peer for peer in b._peers.candidates(f"{peer_id} {PEER_CAPABILITY_LABELS[capability]}")
+                peer for peer in b._peers.candidates(f"{peer_id} {peer_capability_label(capability)}")
                 if peer.peer_id == peer_id and peer.capability == capability
             ]
         desktop = await b._with_memory_context(
@@ -288,7 +310,7 @@ class TurnCoordinator:
                 pinned_user_profile=pinned_profile,
                 schedules_available=b._user_schedules is not None,
             )
-        if _WATCH_REQUEST.search(text) and b.observations_enabled():
+        if b.observations_enabled():
             desktop = replace(desktop, prospective_available=True)
         if goal_step:
             desktop = replace(
@@ -300,7 +322,7 @@ class TurnCoordinator:
 
     def _dispatch_line(self, decision: BrainDecision, organ: OrganPlugin) -> str:
         """Keep the model's line unless it names a specialist that routing has replaced."""
-        proposed = self._brain._organs.get(decision.target_organ or "")
+        proposed = self._brain._organ_state.organs.get(decision.target_organ or "")
         renamed = proposed is not None and proposed is not organ and proposed.display_name in decision.dispatch_note
         return decision.reply_text if decision.dispatch_note and not renamed else f"交给{organ.display_name}处理。"
 
@@ -317,7 +339,7 @@ class TurnCoordinator:
             return True
 
         preference = explicit_organ_preference(text) if b._organ_records is not None and not goal_step else None
-        if preference and preference[0] in b._organs:
+        if preference and preference[0] in b._organ_state.organs:
             context.last_dynamic_pass.pop(desktop.topic_id, None)
             b._organ_records.set_user_profile(preference[0], text, preference[1])
             response = f"记住了。{text.strip()}"
@@ -331,14 +353,25 @@ class TurnCoordinator:
             return True
 
         continuation = context.pending_cli_topics.get(desktop.topic_id) if desktop.is_material_followup else None
-        if not goal_step and continuation is not None and (cli_organ := b._organs.get(continuation.organ_id)) is not None:
+        if not goal_step and continuation is not None and (cli_organ := b._organ_state.organs.get(continuation.organ_id)) is not None:
             context.last_dynamic_pass.pop(desktop.topic_id, None)
             context.desktop.append_turn("user", text, topic_id=desktop.topic_id, request_id=reply_to)
+            pack = continuation.context_pack
+            if pack:
+                pack = replace(pack, intuition_prompt="")
+            plan = continuation.limb_plan
+            suffix = continuation.routing.get("delivery", {}).get("hint_suffix", "")
+            if plan:
+                plan = replace(plan, context_pack=replace(plan.context_pack, intuition_prompt="") if plan.context_pack else None,
+                               steps=[replace(s, instruction=s.instruction.removesuffix(suffix)) for s in plan.steps])
+            routing = {k: v for k, v in continuation.routing.items()
+                       if k not in {"delivery", "experience", "intuition_item_ids", "intuition_prompt", "intuition_chars"}}
             ticket = replace(
                 continuation, task_id=f"task_{uuid.uuid4().hex[:16]}", session_id=session_id, request_id=reply_to,
-                instruction=f"{continuation.instruction}\n\n用户补充的材料\n{text}",
+                instruction=f"{continuation.instruction.removesuffix(suffix)}\n\n用户补充的材料\n{text}",
                 user_request=f"{continuation.user_request}\n\n{text}",
                 root_task_id=None, followup_round=0, previous_failure_fingerprint="",
+                context_pack=pack, limb_plan=plan, routing=routing, prior_attempts=[], activated_concepts=[],
             )
             context.pending_cli_topics.pop(desktop.topic_id)
             b._dispatch_or_hold(cli_organ, ticket, f"已把补充材料交给{cli_organ.display_name}。", "", reply_to)
@@ -346,7 +379,7 @@ class TurnCoordinator:
 
         # Immediate negative feedback reflex if user corrects previous turn
         credited = context.last_dynamic_pass.pop(desktop.topic_id, None)
-        if not goal_step and credited and _CORRECTION.match(text) and b.dynamic_organs:
+        if not goal_step and credited and _is_direct_correction(text) and b.dynamic_organs:
             b.dynamic_organs.correct_outcome(*credited)
             if b.goals:
                 b.goals.revoke(credited[1])
@@ -433,7 +466,7 @@ class TurnCoordinator:
         if decision.action == ActionType.MANAGE_SCHEDULE and decision.schedule_action is not None:
             reply_text = self.execute_schedule_action(decision.schedule_action, session_id)
             context.desktop.append_turn("assistant", reply_text, topic_id=desktop.topic_id, request_id=reply_to)
-            if b._context_epoch_mode == "on" and not goal_step:
+            if b._session_state.context_epoch_mode == "on" and not goal_step:
                 context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
             b._schedule_memory_ingest(
                 session_id=session_id,
@@ -447,28 +480,31 @@ class TurnCoordinator:
 
         # Step 4: Execute decision (fast reply vs non-blocking organ dispatch)
         known_tasks = [
-            task for task in (*b._active_tasks.values(), *b._recent_tasks)
+            task for task in (*b._task_state.active_tasks.values(), *b._task_state.recent_tasks)
             if task.task_id not in context.superseded_tasks
         ]
-        if decision.action == ActionType.DISPATCH_PLAN and b._plan_organ and decision.plan_steps:
+        if decision.action == ActionType.DISPATCH_PLAN and b._organ_state.plan_organ and decision.plan_steps:
             plan_id = f"plan_{uuid.uuid4().hex[:16]}"
             instructions = "\n".join(
                 f"{step.step_id} · {step.organ_id}\n{step.instruction}\n{step.verify_command or ''}"
                 for step in decision.plan_steps
             )
             context_pack = build_context_pack(desktop, decision, new_neuron, known_tasks, session_id, "")
+            _ctx = current_trace()
             plan = LimbPlan(
                 plan_id, text, decision.plan_steps, topic_id=desktop.topic_id,
-                verify_command=decision.verify_command, context_pack=context_pack, **scope,
+                verify_command=decision.verify_command, context_pack=context_pack,
+                trace_id=_ctx.trace_id if _ctx else "", parent_span_id=_ctx.span_id if _ctx else "", **scope,
             )
             ticket = OrganTicket(
-                plan_id, b._plan_organ.organ_id, f"{instructions}\n{plan.verify_command or ''}",
+                plan_id, b._organ_state.plan_organ.organ_id, f"{instructions}\n{plan.verify_command or ''}",
                 user_request=text, used_edge_ids=list(used_edges), topic_id=desktop.topic_id, limb_plan=plan,
                 session_id=session_id, request_id=reply_to, context_pack=context_pack, verify_command=plan.verify_command,
                 goal_step=goal_step,
                 expected_result="file" if plan.document_plan else (
                     "code_change" if any(step.expected_result == "code_change" for step in plan.steps) else "inspect"
                 ),
+                acceptance_criteria=list(decision.acceptance_criteria),
             )
             b._schedule_memory_ingest(
                 session_id=session_id,
@@ -477,29 +513,29 @@ class TurnCoordinator:
                 assistant_text=reply_text,
                 episode_id=f"ep_{reply_to}",
             )
-            if b._context_epoch_mode == "on" and not goal_step:
+            if b._session_state.context_epoch_mode == "on" and not goal_step:
                 context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
-            b._dispatch_or_hold(b._plan_organ, ticket, reply_text, saved_habit_summary, reply_to)
+            b._dispatch_or_hold(b._organ_state.plan_organ, ticket, reply_text, saved_habit_summary, reply_to)
             return
 
         organ = None
         peer_capability = None
         named = any(label and label.casefold() in text.casefold() for label in (
-            "代码专员", "检索专员", "Claude", "ACP", *b._organs, *CLI_ORGAN_LABELS.values(),
-            *(o.display_name for o in b._organs.values()),
+            "代码专员", "检索专员", "Claude", "ACP", *b._organ_state.organs, *CLI_ORGAN_LABELS.values(),
+            *(o.display_name for o in b._organ_state.organs.values()),
         ))
         locked = named or bool(decision.spawn_specialist or decision.spawn_rejected)
         if decision.action == ActionType.DISPATCH_ORGAN:
-            organ = b._organs.get(decision.target_organ or "")
+            organ = b._organ_state.organs.get(decision.target_organ or "")
             if decision.spawn_specialist or decision.spawn_rejected:
                 organ = b._fallback_organ(decision.expected_result, read_only_search)
                 matched = [
                     key for key in vertical_ids
-                    if trace.organ_energies.get(key, 0.0) >= 0.45 and key in b._organs
-                    and b._supports_expected_result(b._organs[key], decision.expected_result)
+                    if trace.organ_energies.get(key, 0.0) >= 0.45 and key in b._organ_state.organs
+                    and b._supports_expected_result(b._organ_state.organs[key], decision.expected_result)
                 ]
                 if matched:
-                    organ = b._organs[max(matched, key=lambda key: (trace.organ_energies[key], key))]
+                    organ = b._organ_state.organs[max(matched, key=lambda key: (trace.organ_energies[key], key))]
                 if not desktop.specialist_gap or decision.spawn_rejected:
                     b._note_spawn_rejected("现有专员可覆盖，或提议未通过校验。", scope)
                     decision.spawn_specialist = None
@@ -510,7 +546,7 @@ class TurnCoordinator:
                 and decision.expected_result in {"file", "code_change"} and not named
             ):
                 for tag in organ_task_tags(text):
-                    preferred = b._organs.get(b._organ_records.preferred_organ(tag) or "")
+                    preferred = b._organ_state.organs.get(b._organ_records.preferred_organ(tag) or "")
                     if preferred and b._organ_availability(preferred)["available"]:
                         organ = preferred
                         locked = True
@@ -550,24 +586,25 @@ class TurnCoordinator:
                 request_id=reply_to,
                 read_only=read_only_search, goal_step=goal_step,
                 context_pack=context_pack,
+                acceptance_criteria=list(decision.acceptance_criteria),
             )
             if decision.spawn_specialist and b._dispatch_trial(decision.spawn_specialist, ticket, organ):
                 return
             if b.dynamic_organs and not peer_capability:
                 available = {
-                    key for key, plugin in b._organs.items()
+                    key for key, plugin in b._organ_state.organs.items()
                     if b._organ_availability(plugin)["available"]
                     and (key == ticket.organ_id or b._supports_expected_result(plugin, ticket.expected_result))
                 }
                 route = b.dynamic_organs.routing.select(
-                    ticket, available_ids=available, specs=b._dynamic_specs,
+                    ticket, available_ids=available, specs=b._organ_state.dynamic_specs,
                     energies=trace.organ_energies, locked=locked,
                 )
                 ticket.routing = route.to_dict()
                 for row in ticket.routing["candidates"]:
-                    row["name"] = b._organs[row["organ_id"]].display_name
+                    row["name"] = b._organ_state.organs[row["organ_id"]].display_name
                 if route.organ_id != ticket.organ_id and route.organ_id in available:
-                    organ = b._organs[route.organ_id]
+                    organ = b._organ_state.organs[route.organ_id]
                     ticket = replace(ticket, organ_id=organ.organ_id, skill_doc_path=organ.skill_doc_path)
                     reply_text = self._dispatch_line(decision, organ)
             b._schedule_memory_ingest(
@@ -577,14 +614,14 @@ class TurnCoordinator:
                 assistant_text=reply_text,
                 episode_id=f"ep_{reply_to}",
             )
-            if b._context_epoch_mode == "on" and not goal_step:
+            if b._session_state.context_epoch_mode == "on" and not goal_step:
                 context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
             if b.delivery and not locked and not goal_step and ticket.expected_result == "file":
                 ticket.routing["allow_document_preference"] = True
             b._dispatch_or_hold(organ, ticket, reply_text, saved_habit_summary, reply_to)
         else:
             context.desktop.append_turn("assistant", reply_text, topic_id=desktop.topic_id, request_id=reply_to)
-            if b._context_epoch_mode == "on" and not goal_step:
+            if b._session_state.context_epoch_mode == "on" and not goal_step:
                 context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
             b._schedule_memory_ingest(
                 session_id=session_id,
@@ -642,7 +679,7 @@ class TurnCoordinator:
         """Revisit only open questions on the existing watchlist clock."""
         b = self._brain
         now = time.time()
-        for session, context in tuple(b._contexts.items()):
+        for session, context in tuple(b._session_state.contexts.items()):
             state = context.reflections
             if not state.pending:
                 continue

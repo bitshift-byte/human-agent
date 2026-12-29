@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 import os
-import re
 import selectors
 import shutil
 import stat
+import string
 import subprocess
 import unicodedata
 from collections.abc import Collection, Iterator
@@ -21,9 +21,22 @@ from human_agent.ports import WorktreeError, WorktreeManagerPort
 from .command_sandbox import WorkspaceRollbackStore
 from .snapshot_worktree import SnapshotWorktreeManager
 
-_COMPONENT = r"[A-Za-z0-9_-]{1,96}"
-_BRANCH = re.compile(rf"ha/{_COMPONENT}/{_COMPONENT}")
+_COMPONENT_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+_TASK_ID_CHARS = _COMPONENT_CHARS | frozenset(".")
 _ROOT = ".human-agent-worktrees"
+
+
+def _is_valid_component(value: str) -> bool:
+    return 1 <= len(value) <= 96 and all(ch in _COMPONENT_CHARS for ch in value)
+
+
+def _is_valid_branch(value: str) -> bool:
+    parts = value.split("/")
+    return len(parts) == 3 and parts[0] == "ha" and _is_valid_component(parts[1]) and _is_valid_component(parts[2])
+
+
+def _is_valid_task_id(value: str) -> bool:
+    return 1 <= len(value) <= 128 and all(ch in _TASK_ID_CHARS for ch in value)
 _BOOTSTRAP_EXCLUDES = (
     "/.env", ".env.local", ".env.*.local", "/.envrc", "/.npmrc", "/.pypirc", "/.netrc",
     "/.venv/", "/venv/", "node_modules/", "__pycache__/", "*.py[cod]",
@@ -237,7 +250,7 @@ class WorktreeManager:
     def create_worktree(
         self, task_id: str, branch_name: str, base_ref: str | None = None, read_only: bool = False,
     ) -> WorktreeSpec:
-        if not re.fullmatch(_COMPONENT, task_id) or not _BRANCH.fullmatch(branch_name):
+        if not _is_valid_component(task_id) or not _is_valid_branch(branch_name):
             raise WorktreeError("工作树标识或分支名无效。")
         with self._lock:
             target, target_commit = self.current_target()
@@ -254,7 +267,7 @@ class WorktreeManager:
     def _path(self, spec: WorktreeSpec) -> Path:
         path = self.root / spec.worktree_id
         if (
-            not re.fullmatch(_COMPONENT, spec.worktree_id) or not _BRANCH.fullmatch(spec.branch_name)
+            not _is_valid_component(spec.worktree_id) or not _is_valid_branch(spec.branch_name)
             or str(path) != spec.worktree_path or path.resolve() != path
         ):
             raise WorktreeError("任务工作树信息无效。")
@@ -345,7 +358,7 @@ class WorktreeManager:
         self, branch_name: str, commit_message: str, *,
         expected_commit: str | None = None, expected_target: tuple[str, str] | None = None,
     ) -> bool:
-        if not _BRANCH.fullmatch(branch_name):
+        if not _is_valid_branch(branch_name):
             return False
         with self._lock:
             try:
@@ -364,7 +377,7 @@ class WorktreeManager:
                 changed_files = [path for path in changes.split("\0") if path]
                 self._reject_managed_changes(changed_files)
                 task_id = commit_message.removeprefix("Human Agent: ").strip()
-                if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", task_id):
+                if not _is_valid_task_id(task_id):
                     task_id = branch_name.split("/")[1]
                 rollback_store = WorkspaceRollbackStore(self.workspace)
                 for rel in changed_files:

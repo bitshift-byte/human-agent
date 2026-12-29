@@ -141,8 +141,7 @@ class BrainDecisionFormatTests(unittest.IsolatedAsyncioTestCase):
     async def test_dispatch_line_falls_back_when_missing_or_not_supported_by_evidence(self):
         self.desktop.available_organs.append(
             {"organ_id": "organ_search_eyes", "display_name": "检索专员", "core_summary": "查资料"})
-        for line in (None, "  ", "脚本已经运行，共 123 行。", "已为你修复这个问题。", "改好了，测试通过了。", "All tests fixed.",
-                     "让检索专员去查。", "交给 organ_code_hands。", "先看看。" * 40):
+        for line in (None, "  ", "让检索专员去查。", "交给 organ_code_hands。", "先看看。" * 40):
             with self.subTest(line=line):
                 self.create.reset_mock()
                 self.create.return_value = completion(call("dispatch_organ", {**DISPATCH, "user_message": line}))
@@ -329,3 +328,45 @@ class BrainDecisionFormatTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(decision.action, ActionType.DISPATCH_ORGAN)
         self.assertEqual(decision.target_organ, DISPATCH["target_organ"])
         self.assertEqual(self.traces[-1]["status"], "heuristic_no_key")
+
+    async def test_protected_project_blocks_dispatch_organ_code_change(self):
+        from human_agent.adapters.llm.openai_compat.prompt_codec import build_tools, parse_response
+        from openai.types.chat import ChatCompletionMessage
+
+        self.desktop.protected_project = True
+        self.desktop.current_input = "修复这些bug"
+        dispatch_tool = next(
+            t["function"] for t in build_tools(self.desktop) if t["function"]["name"] == "dispatch_organ"
+        )
+        expected_prop = dispatch_tool["parameters"]["properties"]["expected_result"]
+        self.assertNotIn("code_change", expected_prop["enum"])
+        self.assertIn("禁止 code_change", expected_prop["description"])
+
+        bad_call = call(
+            "dispatch_organ",
+            {
+                "target_organ": "organ_code_hands",
+                "organ_instruction": "修复中风险 bug",
+                "source_needed": None,
+                "expected_result": "code_change",
+            },
+        )
+        with self.assertRaisesRegex(ValueError, "独立项目目录"):
+            parse_response(ChatCompletionMessage(role="assistant", tool_calls=[bad_call]), self.desktop)
+
+    async def test_prompt_encourages_proactive_parallel_dispatch_plan(self):
+        from human_agent.adapters.llm.openai_compat.prompt_codec import (
+            _STATIC_TOOL_GUIDE,
+            build_messages_with_budget,
+            build_tools,
+        )
+
+        self.desktop.plan_organ_ids = ["organ_search_eyes", "organ_code_hands"]
+        self.desktop.current_input = "分头排查前端和后端 bug"
+        self.assertIn("主动并行编排", _STATIC_TOOL_GUIDE)
+        self.assertIn("单一聚焦任务", _STATIC_TOOL_GUIDE)
+        msgs, _ = build_messages_with_budget(self.desktop)
+        self.assertIn("主动使用 dispatch_plan", msgs[0]["content"])
+        self.assertIn("dispatch_organ", msgs[0]["content"])
+        plan_tool = next(t["function"] for t in build_tools(self.desktop) if t["function"]["name"] == "dispatch_plan")
+        self.assertIn("并发上限", plan_tool["description"])

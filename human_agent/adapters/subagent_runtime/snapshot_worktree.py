@@ -6,10 +6,10 @@ import difflib
 import hashlib
 import json
 import os
-import re
 import shutil
-import sys
 import stat
+import string
+import sys
 import unicodedata
 from collections.abc import Collection, Iterator
 from contextlib import contextmanager, suppress
@@ -23,13 +23,40 @@ from human_agent.ports import WorktreeError
 
 from .command_sandbox import WorkspaceBoundaryError, WorkspaceFiles, WorkspaceRollbackStore
 
-_COMPONENT = r"[A-Za-z0-9_-]{1,96}"
-_BRANCH = re.compile(rf"ha/{_COMPONENT}/{_COMPONENT}")
-_HASH = re.compile(r"[a-f0-9]{64}")
+_COMPONENT_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+_TASK_ID_CHARS = _COMPONENT_CHARS | frozenset(".")
+_HEX_LOWER = frozenset("0123456789abcdef")
 _TARGET = "snapshot:workspace"
-_CONFLICT = re.compile(rb"^(<<<<<<< |=======\r?$|>>>>>>> )", re.M)
 Entry = tuple[str, int]
 Tree = dict[str, Entry]
+
+
+def _is_valid_component(value: str) -> bool:
+    return 1 <= len(value) <= 96 and all(ch in _COMPONENT_CHARS for ch in value)
+
+
+def _is_valid_branch(value: str) -> bool:
+    parts = value.split("/")
+    return len(parts) == 3 and parts[0] == "ha" and _is_valid_component(parts[1]) and _is_valid_component(parts[2])
+
+
+def _is_valid_hash(value: str) -> bool:
+    return len(value) == 64 and all(ch in _HEX_LOWER for ch in value)
+
+
+def _is_valid_task_id(value: str) -> bool:
+    return 1 <= len(value) <= 128 and all(ch in _TASK_ID_CHARS for ch in value)
+
+
+def _has_conflict_markers(content: bytes) -> bool:
+    for line in content.split(b"\n"):
+        if (
+            line.startswith(b"<<<<<<< ")
+            or line.startswith(b">>>>>>> ")
+            or line in (b"=======", b"=======\r")
+        ):
+            return True
+    return False
 
 
 @dataclass
@@ -136,7 +163,7 @@ class SnapshotWorktreeManager:
         return key
 
     def _object(self, bucket: str, key: str) -> Path:
-        if not _HASH.fullmatch(key):
+        if not _is_valid_hash(key):
             raise WorktreeError("快照版本标识无效。")
         path = self._directory(bucket) / key
         if not path.is_file() or path.is_symlink():
@@ -205,7 +232,7 @@ class SnapshotWorktreeManager:
             return _TARGET, self._revision(self._capture(self._files))
 
     def _read_checkout(self, task_id: str) -> _Checkout:
-        if not re.fullmatch(_COMPONENT, task_id):
+        if not _is_valid_component(task_id):
             raise WorktreeError("任务工作树标识无效。")
         folder = self._directory("tasks") / task_id
         if folder.resolve() != folder:
@@ -228,10 +255,10 @@ class SnapshotWorktreeManager:
         return saved
 
     def _branch(self, name: str) -> _Checkout:
-        if not _BRANCH.fullmatch(name):
+        if not _is_valid_branch(name):
             raise WorktreeError("任务分支标识无效。")
         for folder in self._directory("tasks").iterdir():
-            if not re.fullmatch(_COMPONENT, folder.name) or not (folder / "checkout.json").is_file():
+            if not _is_valid_component(folder.name) or not (folder / "checkout.json").is_file():
                 continue
             checkout = self._read_checkout(folder.name)
             if checkout.spec.branch_name == name:
@@ -239,12 +266,12 @@ class SnapshotWorktreeManager:
         raise WorktreeError("找不到指定的任务分支。")
 
     def _resolve(self, ref: str) -> str:
-        return self._branch(ref).head if _BRANCH.fullmatch(ref) else ref
+        return self._branch(ref).head if _is_valid_branch(ref) else ref
 
     def create_worktree(
         self, task_id: str, branch_name: str, base_ref: str | None = None, read_only: bool = False,
     ) -> WorktreeSpec:
-        if not re.fullmatch(_COMPONENT, task_id) or not _BRANCH.fullmatch(branch_name):
+        if not _is_valid_component(task_id) or not _is_valid_branch(branch_name):
             raise WorktreeError("工作树标识或分支名无效。")
         with self._lock:
             base = self._resolve(base_ref) if base_ref else self.current_target()[1]
@@ -326,7 +353,7 @@ class SnapshotWorktreeManager:
                 if name not in after and self._read_file(files, name) is not None:
                     raise WorktreeError("工作树读取期间有变化，请重新验收。")
             for name in checkout.conflicts:
-                if _CONFLICT.search(self._content(after.get(name)) or b""):
+                if _has_conflict_markers(self._content(after.get(name)) or b""):
                     raise WorktreeError(f"集成快照仍含未处理的冲突标记。{name}")
             if names or checkout.merge_parent:
                 parents = (checkout.head, checkout.merge_parent) if checkout.merge_parent else (checkout.head,)
@@ -483,7 +510,7 @@ class SnapshotWorktreeManager:
                     self._content(before.get(name))
                     self._content(after.get(name))
                 task_id = commit_message.removeprefix("Human Agent: ").strip()
-                if not re.fullmatch(r"[A-Za-z0-9._-]{1,128}", task_id):
+                if not _is_valid_task_id(task_id):
                     task_id = checkout.spec.worktree_id
                 rollback_store = WorkspaceRollbackStore(self.workspace)
                 for name in changed_names:

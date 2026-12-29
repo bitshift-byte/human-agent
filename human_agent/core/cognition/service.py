@@ -2,7 +2,7 @@
 
 import hashlib
 import json
-import re
+import logging
 import time
 from uuid import uuid4
 
@@ -10,7 +10,7 @@ from pydantic import ValidationError
 
 from human_agent.contracts import WorldObservation, ControlledStudy
 from human_agent.ports import CognitionJournal
-from .global_growth import global_action, global_view, reconcile_global
+from .global_growth import global_action, global_view, reconcile_global, replay_experiences
 from .practice import matches, reconcile, train
 from .reasoning import analyze, calibrate, compare_actions
 from .sources import Sources
@@ -20,6 +20,14 @@ from .learning import skill_action, skill_view, suspend_skills, train_skills
 from .trials import TrialError, Trials
 from .panel import Consultation
 from .development import Development, ACTIONS
+
+
+def _is_safe_token(value: object, *, max_len: int = 96) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= max_len
+        and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in value)
+    )
 
 
 class DecisionError(ValueError):
@@ -174,6 +182,12 @@ class Decisions:
                 for p in previews
                 if p.get("run_id")
             ]
+            growth = global_view(self.db, now) if self.advanced else {}
+            if growth.get("enabled"):
+                # Compare snapshots only within one workspace, session generation and consent period.
+                growth["observed_at"] = now
+                growth["cohort"] = digest([self.manager.project, session, generation,
+                                           self.db.decision_event("delivery_grant", "current")])
             return dict(
                 **state,
                 advanced=self.advanced,
@@ -183,7 +197,7 @@ class Decisions:
                 panels=self.db.decision_events("panel")[-10:][::-1],
                 **(skill_view(self.db, now, self.verifier) if self.advanced else {}),
                 generation=generation,
-                global_growth=global_view(self.db, now) if self.advanced else {},
+                global_growth=growth,
                 deliveries=self.db.deliveries(),
                 facts=facts, development=development,
                 previews=previews[-50:][::-1],
@@ -201,7 +215,7 @@ class Decisions:
         if not isinstance(data, dict) or not isinstance(data.get("generation"), str):
             raise DecisionError("请先刷新对话。")
         op = data.get("request_id")
-        if not isinstance(op, str) or not re.fullmatch("[a-zA-Z0-9_-]{1,96}", op):
+        if not _is_safe_token(op):
             raise DecisionError("请求编号无效。", 400)
         gen = data["generation"]
         if self.db.session_generation(session) != gen:
@@ -320,6 +334,9 @@ class Decisions:
                 for grant in self.db.decision_events("source_grant"):
                     if grant["status"] != "revoked":
                         self.sources.withdraw(grant["id"], now)
+            if state.get("global_learning") and not value.get("global_learning"):
+                self.db.put_decision("delivery_grant", "current", dict(id=uuid4().hex))
+                self.db.forget_decision("association", "current")
             self.db.put_decision("settings", "current", value)
             reconcile_global(self.db, now)
             policy = self.development.policy()
@@ -343,8 +360,7 @@ class Decisions:
             key = data.get("round_id")
             if (
                 not category
-                or not isinstance(key, str)
-                or not re.fullmatch("[A-Za-z0-9_-]{1,96}", key)
+                or not _is_safe_token(key)
                 or not self.db.correct_delivery(data.get("root"), category)
             ):
                 raise DecisionError("请从当前对话已交付的结果中选择。", 404)
@@ -669,6 +685,13 @@ class Decisions:
                 facts = facts_at(self.db, now)
                 evidence = self.db.practice_evidence()
                 batch = digest([(r["root"], r["corrected"], r["report"].get("outcome")) for r in evidence])
+                replay = {}
+                if self.advanced and settings(self.db).get("global_learning"):
+                    try:
+                        replay = replay_experiences(self.db, now)
+                    except Exception:
+                        logging.getLogger(__name__).exception("Cannot replay delivery evidence")
+                        replay = dict(status="unavailable")
                 self.db.put_decision(
                     "night",
                     night,
@@ -676,6 +699,7 @@ class Decisions:
                         night=night,
                         created=now,
                         new=len(items),
+                        replay=replay,
                         conflicts=sum(f["state"] == "conflict" for f in facts),
                         expired=sum(f["state"] == "expired" for f in facts),
                         evaluated=len(evidence),

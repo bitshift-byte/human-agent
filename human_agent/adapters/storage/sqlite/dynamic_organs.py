@@ -6,7 +6,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import stat
 from collections.abc import Iterator
 from contextlib import contextmanager
@@ -29,7 +28,15 @@ if TYPE_CHECKING:
     from .store import SQLiteGraphStore
 
 logger = logging.getLogger(__name__)
-_ORGAN_ID = re.compile(r"dyn_[a-z0-9_]{1,96}")
+_ORGAN_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+def _is_valid_organ_id(organ_id: str) -> bool:
+    return (
+        organ_id.startswith("dyn_")
+        and 1 <= len(organ_id) - 4 <= 96
+        and all(ch in _ORGAN_ID_CHARS for ch in organ_id[4:])
+    )
 _JSON_COLUMNS = {"trigger_cues": "trigger_cues_json", "allowed_tools": "allowed_tools_json", "config": "config_json"}
 _COLUMNS = tuple(_JSON_COLUMNS.get(field.name, field.name) for field in fields(DynamicOrganSpec))
 _SAVE_SPEC = (
@@ -368,7 +375,7 @@ class SQLiteDynamicOrganStore:
         self._graph._write_neuron(node, text, self._graph._embedder.embed_one(text))
 
     def _skill_relative(self, organ_id: str) -> Path:
-        if not _ORGAN_ID.fullmatch(organ_id):
+        if not _is_valid_organ_id(organ_id):
             raise ValueError("专员标识无效。")
         return self._relative / organ_id / "SKILL.md"
 

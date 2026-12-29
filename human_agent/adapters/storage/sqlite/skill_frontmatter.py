@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict
 
 import yaml
@@ -11,8 +10,6 @@ from human_agent.contracts import MAX_SKILL_CHARS, DynamicOrganSpec
 
 _MAX_HEADER_CHARS = 64 * 1024
 MAX_SKILL_DOCUMENT_CHARS = MAX_SKILL_CHARS + _MAX_HEADER_CHARS + 16
-_OPEN = re.compile(r"\A\ufeff?---[ \t]*\r?\n")
-_CLOSE = re.compile(r"^---[ \t]*(?:\r?\n|$)", re.MULTILINE)
 _JSON_TAGS = frozenset(f"tag:yaml.org,2002:{name}" for name in ("null", "bool", "int", "float", "str", "seq", "map"))
 
 
@@ -42,11 +39,35 @@ class _FrontmatterLoader(yaml.SafeLoader):
 
 def split_document(markdown: str) -> tuple[str | None, str]:
     """Separate the envelope from the body without interpreting its metadata."""
-    opening = _OPEN.match(markdown)
-    closing = _CLOSE.search(markdown, opening.end()) if opening else None
-    if opening is None or closing is None:
+    pos = 1 if markdown.startswith("\ufeff") else 0
+    if not markdown.startswith("---", pos):
         return None, markdown
-    return markdown[opening.end():closing.start()], markdown[closing.end():]
+    pos += 3
+    n = len(markdown)
+    while pos < n and markdown[pos] in " \t":
+        pos += 1
+    if pos < n and markdown[pos] == "\r":
+        pos += 1
+    if pos >= n or markdown[pos] != "\n":
+        return None, markdown
+    open_end = pos + 1
+
+    line_start = open_end
+    while line_start <= n:
+        nl = markdown.find("\n", line_start)
+        if nl == -1:
+            line_end = n
+            next_pos = n
+        else:
+            line_end = nl - 1 if nl > line_start and markdown[nl - 1] == "\r" else nl
+            next_pos = nl + 1
+        line = markdown[line_start:line_end]
+        if line.startswith("---") and all(ch in " \t" for ch in line[3:]):
+            return markdown[open_end:line_start], markdown[next_pos:]
+        if nl == -1:
+            break
+        line_start = next_pos
+    return None, markdown
 
 
 def parse_document(markdown: str) -> tuple[dict | None, str]:

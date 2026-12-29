@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections import OrderedDict, deque
 from dataclasses import asdict, replace
 from datetime import datetime, timezone
@@ -29,22 +28,72 @@ DEFAULT_BASELINE_RULES = (
     "用自然、简洁的语言回复。先给结果，需要补充信息时直接问。"
     "查文件、改代码和运行脚本可以交给专员。记住用户明确提出的长期偏好。"
 )
-_GREETING = re.compile(r"(?:你好|您好|嗨|hi|hello)[！!。.?？\s]*", re.I)
-_TOPIC_SWITCH = re.compile(r"^(?:换个话题|说件别的|另一个问题|另外我想问|new topic\b|another question\b)", re.I)
-_FOLLOW_UP = re.compile(
-    r"^(?:继续|刚才|刚刚|前面|上面|上次|按之前|沿用|这里|这个|那个|它|再|那|同样|"
-    r"对[，,。\s]|不对[，,。\s]|yes\b|no\b|that\b|same\b|continue\b|"
-    r"(?:请|能否|可以|能|把|针对)?\s*(?:刚才|刚刚|详细一点|展开说说|解释详细|画[^。！？?\n]{0,24}图|用\s*html|"
-    r"举个例子|具体说说|怎么理解|忘了|忘记了吗))|"
-    r"(?:刚才|刚刚|前面|上面)[^。！？?\n]{0,24}(?:忘了|忘记)",
-    re.I,
+_GREETING_WORDS = frozenset({"你好", "您好", "嗨", "hi", "hello"})
+_TOPIC_SWITCH_PREFIXES = ("换个话题", "说件别的", "另一个问题", "另外我想问", "new topic", "another question")
+_GOAL_CHANGE_TERMS = ("改成", "改为", "修改目标", "换个目标", "重新开始", "不做了", "算了")
+_MATERIAL_PREFIXES = ("在", "路径", "文件在", "原文", "以下是", "补充材料")
+_FOLLOWUP_PREFIXES = (
+    "继续", "刚才", "刚刚", "前面", "上面", "上次", "按之前", "沿用",
+    "这里", "这个", "那个", "它", "再", "那", "同样", "详细", "展开", "解释详细",
+    "对，", "对,", "对。", "不对", "yes", "no", "that", "same", "continue",
 )
-_MATERIAL_FOLLOW_UP = re.compile(r"https?://|[\w./-]+\.[A-Za-z]{2,5}\b|^(?:在|路径|文件在|原文|以下是|补充材料)[ \t：:]?", re.I)
-_GOAL_CHANGE = re.compile(r"改成|改为|修改目标|换个目标|重新开始|不做了|算了")
+_FOLLOWUP_CONTAINS = (
+    "刚才", "刚刚", "详细一点", "展开说说", "解释详细", "画图", "html 图", "html图",
+    "举个例子", "具体说说", "怎么理解", "忘记了吗", "忘了吗",
+)
 _MAX_TOPICS = 12
 _MAX_RECALLED_NOTES = 3
 _MAX_RECALLED_CHARS = 600
 _MAX_RECALLED_ARTIFACTS = 5
+
+
+def _is_greeting(text: str) -> bool:
+    return text.strip().rstrip("！!。.?？ \t\n").casefold() in _GREETING_WORDS
+
+
+def _is_topic_switch(text: str) -> bool:
+    lowered = text.strip().casefold()
+    return any(lowered.startswith(prefix) for prefix in _TOPIC_SWITCH_PREFIXES)
+
+
+def _is_followup(text: str) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.casefold()
+    for prefix in _FOLLOWUP_PREFIXES:
+        if lowered.startswith(prefix):
+            if prefix.isascii():
+                end = len(prefix)
+                if end == len(lowered) or not lowered[end].isalnum():
+                    return True
+            else:
+                return True
+    if any(cue in lowered for cue in _FOLLOWUP_CONTAINS):
+        return True
+    if "画" in cleaned and "图" in cleaned[cleaned.find("画") + 1:cleaned.find("画") + 26]:
+        return True
+    return False
+
+
+def _has_goal_change(text: str) -> bool:
+    return any(term in text for term in _GOAL_CHANGE_TERMS)
+
+
+def _looks_like_material_followup(text: str) -> bool:
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    lowered = cleaned.casefold()
+    if "http://" in lowered or "https://" in lowered:
+        return True
+    if any(cleaned.startswith(prefix) for prefix in _MATERIAL_PREFIXES):
+        return True
+    for token in cleaned.split():
+        stem, dot, ext = token.strip("()[]<>\"'`,，。；;：:").rpartition(".")
+        if dot and stem and 2 <= len(ext) <= 5 and ext.isascii() and ext.isalpha():
+            return True
+    return False
 
 
 def _one_line(text: str, limit: int) -> str:
@@ -302,19 +351,19 @@ class DesktopBuilder:
         if not self._topics:
             return False
         text = current_input.strip()
-        if not text or _GREETING.fullmatch(text) or _TOPIC_SWITCH.match(text):
+        if not text or _is_greeting(text) or _is_topic_switch(text):
             return False
         topic = next((
             node.neuron.neuron_id for node in lit_neurons
             if node.neuron.neuron_type in (NeuronType.CONCEPT, NeuronType.PEER) and node.energy >= 0.65
         ), None)
-        if (self._needs_input_topic is not None and _MATERIAL_FOLLOW_UP.search(text) and not _GOAL_CHANGE.search(text)
+        if (self._needs_input_topic is not None and _looks_like_material_followup(text) and not _has_goal_change(text)
                 and (topic is None or self._anchored_topics.get(topic) == self._needs_input_topic)):
             return False
         return True
 
     def _continues_topic(self, text: str) -> bool:
-        if len(text) < 8 or _FOLLOW_UP.search(text):
+        if len(text.strip()) < 8 or _is_followup(text):
             return True
         previous = next((turn["content"] for turn in reversed(self._topics.get(self._topic, ()))
                          if turn["role"] == "user"), "")
@@ -336,7 +385,7 @@ class DesktopBuilder:
             node.neuron.neuron_id for node in lit_neurons
             if node.neuron.neuron_type in (NeuronType.CONCEPT, NeuronType.PEER) and node.energy >= 0.65
         ), None)
-        switched = _TOPIC_SWITCH.match(current_input) is not None
+        switched = _is_topic_switch(current_input)
         supplements = False
         if route is not None:
             if route.relation == "new" or route.target_topic_id not in self._topics:
@@ -350,7 +399,7 @@ class DesktopBuilder:
                 assert route.target_topic_id is not None
                 self.switch_to_topic(route.target_topic_id)
                 if self._topic == self._needs_input_topic and (
-                    route.relation == "revise_goal" or _MATERIAL_FOLLOW_UP.search(current_input)
+                    route.relation == "revise_goal" or _looks_like_material_followup(current_input)
                 ):
                     self._needs_input_topic = None
                     supplements = route.relation != "revise_goal"
@@ -367,12 +416,12 @@ class DesktopBuilder:
                 meta["topic"] = route.topic or _one_line(meta["goal"], 32)
             elif route.goal and not meta["goal"]:
                 meta["goal"] = route.goal
-        elif (not switched and self._needs_input_topic is not None and _MATERIAL_FOLLOW_UP.search(current_input)
-                and not _GOAL_CHANGE.search(current_input)
+        elif (not switched and self._needs_input_topic is not None and _looks_like_material_followup(current_input)
+                and not _has_goal_change(current_input)
                 and (topic is None or self._anchored_topics.get(topic) == self._needs_input_topic)):
             self._topic, self._needs_input_topic = self._needs_input_topic, None
             supplements = True
-        elif not switched and self._topics.get(self._topic) and _FOLLOW_UP.search(current_input):
+        elif not switched and self._topics.get(self._topic) and _is_followup(current_input):
             self._topics.move_to_end(self._topic)
         elif topic is not None:
             self._topic = uuid4().hex if switched else self._anchored_topics.get(topic, topic)
@@ -382,7 +431,7 @@ class DesktopBuilder:
                 self._anchored_topics.popitem(last=False)
         elif switched or not self._topic or not self._continues_topic(current_input):
             self._topic = uuid4().hex
-        if route is None and current_input.strip() and not _GREETING.fullmatch(current_input.strip()):
+        if route is None and current_input.strip() and not _is_greeting(current_input):
             meta = self._topic_meta.setdefault(self._topic, {"topic": "", "goal": ""})
             if not meta["goal"]:
                 meta["goal"] = _one_line(current_input, 160)

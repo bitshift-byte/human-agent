@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
-import re
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -15,6 +14,23 @@ from openai import OpenAI
 
 _LOG = logging.getLogger(__name__)
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1"})
+_ASCII_WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+def _ascii_word_tokens(text: str) -> list[str]:
+    tokens: list[str] = []
+    start = -1
+    for idx, ch in enumerate(text):
+        if ch in _ASCII_WORD_CHARS:
+            if start < 0:
+                start = idx
+        elif start >= 0:
+            if idx - start >= 2:
+                tokens.append(text[start:idx])
+            start = -1
+    if start >= 0 and len(text) - start >= 2:
+        tokens.append(text[start:])
+    return tokens
 
 # Lightweight semantic synonym anchors bridging common Chinese/English workplace paraphrases
 SEMANTIC_CONCEPT_CLUSTERS: list[tuple[str, tuple[str, ...]]] = [
@@ -28,7 +44,7 @@ SEMANTIC_CONCEPT_CLUSTERS: list[tuple[str, tuple[str, ...]]] = [
 
 
 def semantic_cluster_ids(text: str) -> list[str]:
-    cleaned = re.sub(r"\s+", " ", text.lower()).strip()
+    cleaned = " ".join(text.lower().split())
     return [
         cluster_id for cluster_id, keywords in SEMANTIC_CONCEPT_CLUSTERS
         if any(keyword in cleaned for keyword in keywords)
@@ -134,7 +150,7 @@ class HybridEmbeddingProvider:
 
     def _local_semantic_vec(self, text: str) -> np.ndarray:
         vec = np.zeros(self._dim, dtype=np.float32)
-        cleaned = re.sub(r"\s+", " ", text.lower()).strip()
+        cleaned = " ".join(text.lower().split())
         if not cleaned:
             return vec
 
@@ -152,7 +168,7 @@ class HybridEmbeddingProvider:
                 sign = 1.0 if (hashlib.md5(gram.encode("utf-8")).digest()[0] & 1) == 0 else -1.0
                 vec[idx] += sign * (1.0 if n == 2 else 1.25)
 
-        for word in re.findall(r"[a-z0-9_]{2,}", cleaned):
+        for word in _ascii_word_tokens(cleaned):
             idx = self._hash_idx(f"w::{word}")
             vec[idx] += 1.8
 

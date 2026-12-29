@@ -7,7 +7,7 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pydantic import Field, PositiveInt
 
-from .paired import Digest, Record, fingerprint, validate_tasks
+from .paired import Digest, Record, Signature, fingerprint, validate_tasks
 from .phase5_pair import Count, FrozenControls, FrozenManifest, Version, import_phase5
 
 FLOORS = dict(first_pass=54, manual_rework=54, repeated_errors=12, autonomous_correction=12,
@@ -78,7 +78,7 @@ class Ballot(Record):
     packet: Digest
     reviewer: Digest
     labels: dict[Digest, Label]
-    signature: Annotated[str, Field(pattern=r"^[a-f0-9]{128}$")]
+    signature: Signature
 
 
 def _registered(data, manifest):

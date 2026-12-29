@@ -7,9 +7,8 @@ import hashlib
 import json
 import logging
 import os
-import re
 import subprocess
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
 from pathlib import Path
 
 from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceBoundaryError, WorkspaceFiles
@@ -17,11 +16,102 @@ from human_agent.contracts import ObservationEvent, ObservationSourceKind, obser
 
 
 logger = logging.getLogger(__name__)
-_ALARM = re.compile(r"\b(?:ERROR|CRITICAL|FATAL|Exception|Traceback)\b", re.I)
+_ALARM_WORDS = frozenset({"error", "critical", "fatal", "exception", "traceback"})
+_NUM_SEPS = frozenset("T:.-+")
 _TAIL_BYTES = 8192
-_INDEX_ENTRY = re.compile(
-    rb"([^\0]+)\0  ctime: [^\n]+\n  mtime: (\d+):(\d+)\n  dev: [^\n]+\n  uid: [^\n]+\n  size: (\d+)\tflags: [^\n]+\n"
-)
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _has_alarm_word(line: str) -> bool:
+    lowered = line.lower()
+    n = len(lowered)
+    i = 0
+    while i < n:
+        if _is_word_char(lowered[i]):
+            start = i
+            while i < n and _is_word_char(lowered[i]):
+                i += 1
+            if lowered[start:i] in _ALARM_WORDS:
+                return True
+        else:
+            i += 1
+    return False
+
+
+def _mask_numeric_tokens(text: str) -> str:
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i].isdecimal() and (i == 0 or not _is_word_char(text[i - 1])):
+            j = i
+            while j < n and text[j].isdecimal():
+                j += 1
+            best_end = j if (j == n or not _is_word_char(text[j])) else -1
+            while j + 1 < n and text[j] in _NUM_SEPS and text[j + 1].isdecimal():
+                j += 1
+                while j < n and text[j].isdecimal():
+                    j += 1
+                if j == n or not _is_word_char(text[j]):
+                    best_end = j
+            if best_end != -1:
+                out.append("#")
+                i = best_end
+                continue
+        out.append(text[i])
+        i += 1
+    return "".join(out)
+
+
+def _iter_git_index_entries(raw: bytes) -> Iterator[tuple[bytes, int, int, int]]:
+    pos = 0
+    total = len(raw)
+    while pos < total:
+        nul = raw.find(b"\0", pos)
+        if nul == -1:
+            break
+        path_bytes = raw[pos:nul]
+        cur = nul + 1
+        lines: list[bytes] = []
+        valid = True
+        for _ in range(5):
+            nl = raw.find(b"\n", cur)
+            if nl == -1:
+                valid = False
+                break
+            lines.append(raw[cur:nl])
+            cur = nl + 1
+        if not valid:
+            pos = nul + 1
+            continue
+        if (
+            path_bytes
+            and len(lines[0]) > 9
+            and lines[0].startswith(b"  ctime: ")
+            and lines[1].startswith(b"  mtime: ")
+            and len(lines[2]) > 7
+            and lines[2].startswith(b"  dev: ")
+            and len(lines[3]) > 7
+            and lines[3].startswith(b"  uid: ")
+            and lines[4].startswith(b"  size: ")
+        ):
+            sec_b, colon, nsec_b = lines[1][9:].partition(b":")
+            size_b, tab_sep, flags_b = lines[4][8:].partition(b"\tflags: ")
+            if (
+                colon
+                and tab_sep
+                and flags_b
+                and sec_b.isdigit()
+                and nsec_b.isdigit()
+                and size_b.isdigit()
+            ):
+                yield path_bytes, int(sec_b), int(nsec_b), int(size_b)
+                pos = cur
+                continue
+        pos = nul + 1
 
 
 class WorkspaceProbe:
@@ -79,17 +169,17 @@ class WorkspaceProbe:
         if index.returncode:
             return None
         changed = 0
-        for entry in _INDEX_ENTRY.finditer(index.stdout):
-            original = int(entry[2]) * 1_000_000_000 + int(entry[3])
+        for path_bytes, mtime_sec, mtime_nsec, expected_size in _iter_git_index_entries(index.stdout):
+            original = mtime_sec * 1_000_000_000 + mtime_nsec
             if not original:
                 continue
             try:
-                relative = self._files.relative_path(os.fsdecode(entry[1]))
+                relative = self._files.relative_path(os.fsdecode(path_bytes))
                 path = self._workspace / relative
                 if not path.parent.resolve().is_relative_to(self._workspace):
                     continue
                 stats = path.lstat()
-                changed += int(stats.st_mtime_ns != original or stats.st_size != int(entry[4]))
+                changed += int(stats.st_mtime_ns != original or stats.st_size != expected_size)
             except FileNotFoundError:
                 changed += 1
             except (OSError, WorkspaceBoundaryError):
@@ -127,11 +217,11 @@ class WorkspaceProbe:
                 f"{label} 记录测试失败，exit_code={code}。{detail}", raw_ref=ref,
                 severity_hint=0.92, incident_key=f"{code}:{detail}",
             )
-        lines = [line for line in raw.splitlines()[-40:] if _ALARM.search(line)]
+        lines = [line for line in raw.splitlines()[-40:] if _has_alarm_word(line)]
         if not self._changed(ref, "\n".join(lines)) or not lines:
             return None
         last = observation_text(lines[-1], 420)
-        signature = re.sub(r"\b\d+(?:[T:.\-+]\d+)*\b", "#", last)
+        signature = _mask_numeric_tokens(last)
         return ObservationEvent.create(
             ObservationSourceKind.LOG_ANOMALY, ref, "工作区日志出现错误",
             f"{label} | {last}", raw_ref=ref, severity_hint=0.94, incident_key=signature,

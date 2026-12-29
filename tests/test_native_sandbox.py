@@ -81,16 +81,15 @@ class NativeSandboxTest(unittest.TestCase):
         self.assertTrue(evidence["timed_out"], output)
 
     @unittest.skipUnless(sys.platform == "darwin", "Seatbelt-specific process lifetime policy")
-    def test_seatbelt_rejects_starting_any_child_process(self):
+    def test_seatbelt_allows_controlled_child_process_within_network_and_secret_limits(self):
         script = (
             "import subprocess\n"
-            "try:\n    subprocess.run(['/usr/bin/true'], check=True)\n"
-            "except OSError: print('child process denied')\n"
-            "else: raise RuntimeError('child process unexpectedly started')"
+            "res = subprocess.run(['/usr/bin/true'], check=True)\n"
+            "print('child process ok', res.returncode)\n"
         )
         output, evidence = self.python(script)
         self.assertEqual(evidence["exit_code"], 0, output)
-        self.assertIn("child process denied", output)
+        self.assertIn("child process ok 0", output)
 
     def test_writable_native_snapshot_is_disposable(self):
         output, evidence = self.python(

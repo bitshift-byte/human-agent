@@ -1,12 +1,20 @@
 """Public contract exports — the single shared vocabulary across all packages."""
 
 from .acceptance import (
+    AcceptanceLayer,
+    AcceptanceReceipt,
+    AcceptanceTier,
     AssertionRule,
-    SheetEvidence,
+    CriterionSeverity,
+    CriterionSpec,
+    CriterionVerdict,
     TargetedReplacement,
+    VerdictStatus,
     VerificationContract,
+    VerificationMode,
 )
 from .cognition import (
+    BrainState,
     IntuitionPack,
     ProceduralKnowledgeItem,
     TrustDecision,
@@ -26,6 +34,7 @@ from .assistant_models import (
 )
 from .command_models import CommandArtifact, is_test_command
 from .desktop_models import DesktopRuntimeConfig
+from .sandbox_models import ExecutionScope, MountSpec
 from .conversation_models import (
     DEFAULT_SESSION_ID, ChatApproval, ChatReply, ChatSession, ChatTurn, cjk_fts_tokens, conversation_keywords,
     conversation_literal_patterns, conversation_numbered_references, conversation_word_patterns,
@@ -61,6 +70,15 @@ from .dynamic_organ_models import (
     OrganOrigin, OrganOutcome, OrganRoutingReceipt, OrganRoutingStats, OrganRoutingDecision, OrganRuntimeConfig, SkillBindingConfig, SpecialistProposal,
 )
 from .event_models import EventKind, NeuralEvent, SignalLamp
+from .trace_context import (
+    TraceContext,
+    bind_trace,
+    current_trace,
+    format_trace_tag,
+    new_span_id,
+    new_trace_id,
+    trace_span,
+)
 from .proactive_models import (
     AppraisalDecision, AppraisalLevel, AttentionFeedback, AttentionThreshold, BudgetUsage, FeedbackVerdict,
     ObservationAdmission, ReflectionEvidence, ReflectionKind, ObservationEvent, ObservationSourceKind, ProactiveBudgetPolicy, ProactiveMode,
@@ -100,8 +118,10 @@ from .orchestration_models import (
     scope_contains, validate_limb_steps,
 )
 from .peer_models import (
+    A2AAuthType, A2APeerConfig, A2AServerConfig, A2ATaskRecord, A2ATaskState,
     PEER_CAPABILITIES, PEER_CAPABILITY_LABELS, PEER_EDGE_ID_PREFIX, PeerCandidate, PeerCapability,
-    PeerObservation, PeerProfile, PeerReply, PeerRequest,
+    PeerCapabilityReputation, PeerObservation, PeerProfile, PeerReply, PeerRequest, PeerSkill,
+    is_valid_peer_capability, peer_capability_label,
 )
 from .skill_evolution_models import (
     SkillDraftKind, SkillDraftProposal, SkillDraftStatus, TraceEvidence, WorkspaceBrief,
@@ -115,10 +135,18 @@ from .task_display import (
 )
 
 __all__ = [
+    "AcceptanceLayer",
+    "AcceptanceReceipt",
+    "AcceptanceTier",
     "AssertionRule",
+    "CriterionSeverity",
+    "CriterionSpec",
+    "CriterionVerdict",
+    "VerdictStatus",
+    "VerificationMode",
+    "BrainState",
     "IntuitionPack",
     "ProceduralKnowledgeItem",
-    "SheetEvidence",
     "TargetedReplacement",
     "TrustDecision",
     "TrustTier",
@@ -202,6 +230,13 @@ __all__ = [
     "DEFAULT_SESSION_ID",
     "DesktopSnapshot",
     "EventKind",
+    "TraceContext",
+    "bind_trace",
+    "current_trace",
+    "format_trace_tag",
+    "new_span_id",
+    "new_trace_id",
+    "trace_span",
     "HabitContextItem",
     "HandoffPacket",
     "LearnedHabitSpec",
@@ -226,6 +261,11 @@ __all__ = [
     "OrganExecutionRecord",
     "OrganTicket",
     "ORGAN_TASK_CUES",
+    "A2AAuthType",
+    "A2APeerConfig",
+    "A2AServerConfig",
+    "A2ATaskRecord",
+    "A2ATaskState",
     "PEER_CAPABILITIES",
     "PEER_CAPABILITY_LABELS",
     "PEER_EDGE_ID_PREFIX",
@@ -234,10 +274,14 @@ __all__ = [
     "PlanBoardSummary",
     "PeerCandidate",
     "PeerCapability",
+    "PeerCapabilityReputation",
     "PeerObservation",
     "PeerProfile",
     "PeerReply",
     "PeerRequest",
+    "PeerSkill",
+    "is_valid_peer_capability",
+    "peer_capability_label",
     "RecalledContextItem",
     "RecalledEpisode",
     "RecallRequest",
@@ -261,6 +305,8 @@ __all__ = [
     "WorkingStateCard",
     "WorkspaceBrief",
     "WorktreeSpec",
+    "ExecutionScope",
+    "MountSpec",
     "cjk_fts_tokens",
     "conversation_keywords",
     "conversation_literal_patterns",

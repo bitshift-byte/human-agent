@@ -11,13 +11,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from contextlib import ExitStack, contextmanager
 from functools import cache
 from pathlib import Path
 from uuid import uuid4
 
-from human_agent.contracts import CommandArtifact
+from human_agent.contracts import CommandArtifact, MountSpec
 
 from .command_support import MAX_CAPTURE_BYTES, command_receipt, command_refusal, invalid_request
 from .file_access import is_reparse_point
@@ -496,7 +496,10 @@ def _launch(
 
 def run(
     snapshot: Path, scratch: Path, command: str, *, allow_write: bool, timeout_s: int,
+    mounts: Collection[MountSpec] = (),
 ) -> tuple[str, CommandArtifact]:
+    if mounts:
+        return command_refusal(command, "Windows 原生沙箱暂不支持额外多目录挂载，请切换会话工作区后重试。")
     available, detail = availability()
     if not available:
         return command_refusal(command, detail)

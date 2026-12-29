@@ -24,9 +24,12 @@ def main() -> None:
     parser.add_argument("--port", type=int, default=8765, help="Port for Web EEG Dashboard (default: 8765)")
     parser.add_argument("--db-path", type=Path, help="SQLite database path (default: data/brain.db)")
     parser.add_argument("--workspace", type=Path, default=WORKSPACE, help="Separate workspace for this instance")
+    parser.add_argument("--agent-home", type=Path, help="Separate Agent Home directory for brain.db, memory, logs, and artifacts")
     args = parser.parse_args()
 
     try:
+        if args.agent_home is not None:
+            os.environ["HUMAN_AGENT_HOME"] = str(args.agent_home.expanduser().resolve())
         if os.environ.get("HUMAN_AGENT_DESKTOP") == "1":
             asyncio.run(run_desktop_application())
         else:

@@ -6,13 +6,13 @@ import asyncio
 import hashlib
 import json
 import logging
-import re
 from dataclasses import asdict, replace
 from typing import TYPE_CHECKING, Any
 
 from human_agent.contracts import (
     ActionType,
     BrainDecision,
+    BrainState,
     DesktopSnapshot,
     EventKind,
     HandoffPacket,
@@ -33,8 +33,6 @@ from human_agent.core.memory import strip_synced_section
 from .context_epoch import ContextEpochManager
 from .desktop_builder import DesktopBuilder
 from .recall_helpers import (
-    AFTER_LOOKUP_ACTION,
-    EXPLICIT_LOOKUP,
     MAX_RECALL_STEPS,
     fetch_memory_episode,
     has_memory_pointers,
@@ -48,6 +46,21 @@ if TYPE_CHECKING:
 logger = logging.getLogger("human_agent.core.supervisor.brain_loop")
 
 
+_POST_LOOKUP_SEQ = ("然后", "之后", "接着", "查到后", "找到后", "查完后", "再", "并", "顺便")
+_MUTATING_ACTION_VERBS = ("修改", "改掉", "改代码", "生成", "运行", "执行", "更新", "写入", "写文件", "删除", "提交", "部署")
+
+
+def _has_post_lookup_mutation(text: str) -> bool:
+    for connector in _POST_LOOKUP_SEQ:
+        idx = text.find(connector)
+        while idx != -1:
+            tail = text[idx + len(connector):idx + len(connector) + 40]
+            if any(verb in tail for verb in _MUTATING_ACTION_VERBS):
+                return True
+            idx = text.find(connector, idx + len(connector))
+    return False
+
+
 class ContextCoordinator:
     """Encapsulates conversation context lifecycle, memory assembly, epoch switching, and recall loops."""
 
@@ -57,13 +70,13 @@ class ContextCoordinator:
     def get_latest_funnel(self, session_id: str | None = None) -> dict[str, int]:
         b = self._brain
         if session_id:
-            funnel = b._latest_funnel.get(session_id)
+            funnel = b._session_state.latest_funnel.get(session_id)
             if funnel:
                 return dict(funnel)
-        default_funnel = b._latest_funnel.get("default")
+        default_funnel = b._session_state.latest_funnel.get("default")
         if default_funnel:
             return dict(default_funnel)
-        for value in reversed(list(b._latest_funnel.values())):
+        for value in reversed(list(b._session_state.latest_funnel.values())):
             if value:
                 return dict(value)
         return {}
@@ -77,16 +90,16 @@ class ContextCoordinator:
             return None
         saved = b._conversations.get_context(key) if b._conversations else None
         saved_desktop = saved.get("desktop") if isinstance(saved, dict) and isinstance(saved.get("desktop"), dict) else {}
-        if key in b._latest_memory_meta:
-            scoped_topic, last_query = b._latest_memory_meta[key]
+        if key in b._session_state.latest_memory_meta:
+            scoped_topic, last_query = b._session_state.latest_memory_meta[key]
             topic_id = scoped_topic.split("::", 1)[1] if "::" in scoped_topic else scoped_topic
         else:
             topic_id = saved_desktop.get("topic") or saved_desktop.get("topic_id") or key
             scoped_topic, last_query = f"{key}::{topic_id}", ""
-        if b._context_epoch_mode == "on":
+        if b._session_state.context_epoch_mode == "on":
             bundle = b._memory_engine.select_epoch_context(
                 session_id=key, topic_id=scoped_topic, project_key=b._project_key, query=last_query,
-                policy=b._window_policy, persist_new_topic=True,
+                policy=b._session_state.window_policy, persist_new_topic=True,
             )
         else:
             bundle = b._memory_engine.assemble_context(
@@ -94,7 +107,7 @@ class ContextCoordinator:
             )
         result = bundle.to_dict()
 
-        ctx = b._default_context if key == "default" else b._contexts.get(key)
+        ctx = b._session_state.default_context if key == "default" else b._session_state.contexts.get(key)
         epoch_dict: dict[str, Any] | None = None
         if ctx is not None:
             epoch_state = ctx.epoch.get_epoch(topic_id)
@@ -106,24 +119,24 @@ class ContextCoordinator:
                 candidate = raw_epoch["epochs"].get(topic_id)
                 if isinstance(candidate, dict):
                     epoch_dict = dict(candidate)
-        if epoch_dict is None and b._context_epoch_mode == "on":
+        if epoch_dict is None and b._session_state.context_epoch_mode == "on":
             epoch_dict = {
                 "epoch_id": "",
                 "topic_id": topic_id,
                 "epoch_event": "cold_start",
                 "estimated_tokens": bundle.budget.used_total,
-                "base_budget": b._window_policy.base_budget,
-                "high_water": b._window_policy.high_water,
+                "base_budget": b._session_state.window_policy.base_budget,
+                "high_water": b._session_state.window_policy.high_water,
                 "folded_episode_ids": list(bundle.folded_episode_ids),
                 "omitted_index": [item.to_dict() for item in bundle.omitted_index],
             }
 
         result["context_epoch"] = epoch_dict
-        result["context_epoch_mode"] = b._context_epoch_mode
+        result["context_epoch_mode"] = b._session_state.context_epoch_mode
         result["context_window"] = {
-            "model_window": b._window_policy.model_window,
-            "base_budget": b._window_policy.base_budget,
-            "high_water": b._window_policy.high_water,
+            "model_window": b._session_state.window_policy.model_window,
+            "base_budget": b._session_state.window_policy.base_budget,
+            "high_water": b._session_state.window_policy.high_water,
         }
         result["omitted_index"] = (
             list(epoch_dict.get("omitted_index") or []) if isinstance(epoch_dict, dict) else []
@@ -132,7 +145,7 @@ class ContextCoordinator:
             list(epoch_dict.get("folded_episode_ids") or []) if isinstance(epoch_dict, dict) else []
         ) or list(result.get("folded_episode_ids") or [])
         merged_funnel = dict(result.get("funnel") or {})
-        merged_funnel.update(b._latest_funnel.get(key) or {})
+        merged_funnel.update(b._session_state.latest_funnel.get(key) or {})
         result["funnel"] = merged_funnel
         result["desktop_context"] = {
             "other_topics": list(saved_desktop.get("other_topics") or []) if isinstance(saved_desktop.get("other_topics"), list) else [],
@@ -156,7 +169,7 @@ class ContextCoordinator:
             return
         sid = session_id or "default"
         scoped_topic = f"{sid}::{topic_id or sid}"
-        safe_sid = re.sub(r"[^A-Za-z0-9_-]", "_", sid)
+        safe_sid = "".join(ch if (ch.isascii() and ch.isalnum()) or ch in "_-" else "_" for ch in sid)
         scoped_episode_id = f"{episode_id}__{safe_sid}" if episode_id else None
         if episode_id and (
             "__" in episode_id or "__" in safe_sid or episode_id.endswith("_")
@@ -175,20 +188,20 @@ class ContextCoordinator:
                         engine.ingest_episode, session_id=sid, topic_id=scoped_topic,
                         project_key=b._project_key, user_text=user_text, assistant_text=assistant_text,
                         artifact_paths=artifact_paths, episode_id=scoped_episode_id,
-                        skip_milestone_compaction=(b._context_epoch_mode == "on"),
+                        skip_milestone_compaction=(b._session_state.context_epoch_mode == "on"),
                     )
             except Exception:
                 logger.exception("Async HCME v2 memory ingestion failed for %s", sid)
 
         task = asyncio.create_task(_run(), name=f"hcme-ingest-{sid}-{scoped_episode_id}")
-        b._memory_writes[task] = sid
-        task.add_done_callback(b._memory_writes.pop)
+        b._session_state.memory_writes[task] = sid
+        task.add_done_callback(b._session_state.memory_writes.pop)
 
     async def wait_for_memory_writes(self, session_id: str | None = None) -> None:
         b = self._brain
         # Cancelling a to_thread awaiter would leave the SQLite writer running.
         while pending := [
-            task for task, sid in b._memory_writes.items()
+            task for task, sid in b._session_state.memory_writes.items()
             if not task.done() and (session_id is None or sid == session_id)
         ]:
             await asyncio.wait(pending)
@@ -206,7 +219,7 @@ class ContextCoordinator:
                 logger.exception("Failed to invalidate workspace summaries for reason=%s", reason)
         purged = 0
         if retired_text.strip():
-            for ctx in (b._default_context, *b._contexts.values()):
+            for ctx in (b._session_state.default_context, *b._session_state.contexts.values()):
                 purged += ctx.desktop.purge_recalled_matching(retired_text)
         return {"invalidated_summaries": invalidated, "purged_notes": purged}
 
@@ -225,11 +238,11 @@ class ContextCoordinator:
     def context(self, session_id: str | None, context_cls: type[_ConversationContext]) -> _ConversationContext:
         b = self._brain
         if session_id is None:
-            return b._default_context
-        cached = b._contexts.get(session_id)
+            return b._session_state.default_context
+        cached = b._session_state.contexts.get(session_id)
         if cached is not None:
             return cached
-        context = context_cls(epoch=ContextEpochManager(b._window_policy))
+        context = context_cls(epoch=ContextEpochManager(b._session_state.window_policy))
         saved = b._conversations.get_context(session_id) if b._conversations is not None else None
         if saved is not None:
             self.restore_completed_plan_feedback(session_id, saved["desktop"])
@@ -239,6 +252,14 @@ class ContextCoordinator:
                 context.reflections = ReflectionState.restore(saved, b._learning_scope, session_id)
             except (ValueError, TypeError, KeyError, AttributeError):
                 logger.warning("Invalid reflection state for session %s", session_id, exc_info=True)
+            if isinstance(saved.get("brain_state"), dict):
+                try:
+                    state = BrainState(**saved["brain_state"])
+                    if state.phase in {"deciding", "held", "running", "reviewing"}:
+                        state = replace(state, phase="interrupted", outcome="unknown", first_pass=None)
+                    context.focus = state
+                except (TypeError, ValueError):
+                    logger.warning("Discarding invalid focus metadata")
             context.last_topic = saved["last_topic"]
             context.last_used_edges = saved["last_used_edges"]
             context.pending_peer_topics = {
@@ -264,7 +285,7 @@ class ContextCoordinator:
                         ),
                     },
                 )
-        b._contexts[session_id] = context
+        b._session_state.contexts[session_id] = context
         return context
 
     def restore_completed_plan_feedback(self, session_id: str, desktop: dict[str, Any]) -> None:
@@ -291,14 +312,15 @@ class ContextCoordinator:
 
     def save_context(self, session_id: str | None) -> None:
         b = self._brain
-        if session_id is None or b._conversations is None or session_id not in b._contexts:
+        if session_id is None or b._conversations is None or session_id not in b._session_state.contexts:
             return
-        context = b._contexts[session_id]
+        context = b._session_state.contexts[session_id]
         try:
             b._conversations.save_context(session_id, {
                 "desktop": context.desktop.export_state(),
                 "context_epoch": context.epoch.export_state(),
                 **context.reflections.export(),
+                "brain_state": asdict(context.focus) if context.focus else None,
                 "last_topic": context.last_topic,
                 "last_used_edges": context.last_used_edges,
                 "pending_peer_topics": context.pending_peer_topics,
@@ -340,9 +362,9 @@ class ContextCoordinator:
             return desktop
         sid = session_id or "default"
         scoped_topic = f"{sid}::{desktop.topic_id or sid}"
-        b._latest_memory_meta[sid] = (scoped_topic, desktop.current_input)
+        b._session_state.latest_memory_meta[sid] = (scoped_topic, desktop.current_input)
 
-        if b._context_epoch_mode == "on":
+        if b._session_state.context_epoch_mode == "on":
             ctx = context or b._context(session_id)
             action = ctx.epoch.decide_action(
                 desktop.topic_id,
@@ -358,7 +380,7 @@ class ContextCoordinator:
                         topic_id=scoped_topic,
                         project_key=b._project_key,
                         query=desktop.current_input,
-                        policy=b._window_policy,
+                        policy=b._session_state.window_policy,
                         recent_turns_fallback=desktop.recent_turns,
                         persist_new_topic=False,
                     )
@@ -380,7 +402,7 @@ class ContextCoordinator:
                 bundle.epoch_event = action
                 mc = bundle.to_dict()
                 mc["context_epoch"] = epoch_state.to_dict()
-                b._latest_funnel[sid] = dict(bundle.funnel)
+                b._session_state.latest_funnel[sid] = dict(bundle.funnel)
                 return replace(
                     desktop,
                     memory_context=mc,
@@ -412,7 +434,7 @@ class ContextCoordinator:
             mc["omitted_index"] = omitted_dicts
             mc["folded_episode_ids"] = list(epoch_state.folded_episode_ids)
             mc["context_epoch"] = epoch_state.to_dict()
-            b._latest_funnel[sid] = dict(bundle.funnel)
+            b._session_state.latest_funnel[sid] = dict(bundle.funnel)
             return replace(
                 desktop,
                 memory_context=mc,
@@ -434,7 +456,7 @@ class ContextCoordinator:
             logger.exception("HCME v2 fast-path context assembly failed")
             return replace(desktop, memory_context=None, memory_fetch_available=False)
         mc = bundle.to_dict()
-        if b._context_epoch_mode == "shadow":
+        if b._session_state.context_epoch_mode == "shadow":
             try:
                 shadow_bundle = await asyncio.to_thread(
                     b._memory_engine.select_epoch_context,
@@ -442,7 +464,7 @@ class ContextCoordinator:
                     topic_id=scoped_topic,
                     project_key=b._project_key,
                     query=desktop.current_input,
-                    policy=b._window_policy,
+                    policy=b._session_state.window_policy,
                     recent_turns_fallback=desktop.recent_turns,
                     persist_new_topic=False,
                 )
@@ -451,7 +473,7 @@ class ContextCoordinator:
                 mc["funnel"]["shadow_folded_count"] = len(shadow_bundle.folded_episode_ids)
             except Exception:
                 logger.debug("Shadow epoch context calculation skipped", exc_info=True)
-        b._latest_funnel[sid] = dict(mc["funnel"])
+        b._session_state.latest_funnel[sid] = dict(mc["funnel"])
         turns = bundle.hot_turns
         if not bundle.working_state.goal_after_seq and len(turns) < len(desktop.recent_turns):
             turns = desktop.recent_turns
@@ -514,7 +536,7 @@ class ContextCoordinator:
                 else:
                     seen.add(key)
                     desktop, outcome, notice = await fetch_memory_episode(
-                        b._memory_engine, b._latest_memory_meta, builder, desktop, uri, session_id, log=logger,
+                        b._memory_engine, b._session_state.latest_memory_meta, builder, desktop, uri, session_id, log=logger,
                     )
                     missing_context = outcome in {"miss", "unavailable"}
                     can_fetch = outcome == "memory_fetch" and len(seen) < MAX_RECALL_STEPS
@@ -539,6 +561,8 @@ class ContextCoordinator:
                         memory_engine=b._memory_engine, project_key=b._project_key, log=logger,
                     )
                     if outcome == "switch_topic":
+                        if desktop.unscoped_neurons is not None:
+                            desktop = replace(desktop, lit_neurons=desktop.unscoped_neurons, unscoped_neurons=None)
                         desktop = await b._with_memory_context(desktop, session_id, route_relation="return")
                     missing_context = outcome in {"miss", "unavailable", "recent_hint"}
                 can_recall = outcome in {"switch_topic", "pin_note", "recent_hint"} and len(seen) < MAX_RECALL_STEPS
@@ -555,7 +579,7 @@ class ContextCoordinator:
         read_only_search = bool(
             missing_context and decision.action == ActionType.DISPATCH_ORGAN and decision.expected_result == "inspect"
             and decision.target_organ == "organ_search_eyes" and not changes_habits and not decision.verify_command
-            and EXPLICIT_LOOKUP.match(desktop.current_input) and not AFTER_LOOKUP_ACTION.search(desktop.current_input)
+            and not _has_post_lookup_mutation(desktop.current_input)
         )
         if decision.action in {ActionType.RECALL_CONVERSATION, ActionType.FETCH_MEMORY} or (missing_context and (
             (decision.action != ActionType.REPLY_NOW and not read_only_search) or changes_habits

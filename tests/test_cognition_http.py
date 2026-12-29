@@ -12,7 +12,7 @@ class DecisionHttp(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         scratch = tempfile.TemporaryDirectory()
         self.addCleanup(scratch.cleanup)
-        with patch.dict(os.environ, {"OPENAI_API_KEY": "", "HUMAN_AGENT_ENHANCED": "1"}):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}):
             self.b = assemble_system(Path(scratch.name), port=0)
         self.b.bus.start()
         url = await self.b.dashboard.start()

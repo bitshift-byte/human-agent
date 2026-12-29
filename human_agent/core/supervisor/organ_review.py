@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from dataclasses import replace
 
 from human_agent.contracts import (
@@ -11,32 +10,164 @@ from human_agent.contracts import (
     compact_task_feedback, has_internal_collaboration_path, sanitize_deliverable_text, visible_task_text,
 )
 
+from human_agent.core.cognition import ExperienceLedger, PreDispatchIntuitionCompiler
+
 MAX_FOLLOWUP_ROUNDS = 2
 Action = BrainReviewAction
 _FINAL_ACTIONS = frozenset({Action.DELIVER, Action.ASK_USER})
 _ALL_ACTIONS = frozenset(Action)
-_LOG_FENCE = re.compile(r"```[^\n]*\n[\s\S]*?(?:```|$)")
-_EPHEMERAL = re.compile(r"\b(?:task_|plan_|approval_)[a-z0-9_-]+\b|\b0x[0-9a-f]+\b", re.I)
-_WORKFLOW_TERM = re.compile(r"小脑|编排器官|CerebellumOrchestrator|交接备忘|协作备忘|协作看板|交接笔记", re.I)
-_TABLE_DIVIDER = re.compile(r"[\s|:-]+")
-_LIST_PREFIX = re.compile(r"^(?:[-+*]|\d+[.)])\s+")
-_NUMBER = re.compile(r"[+\-−]?\d+(?:[.,]\d+)*(?:[ \t]*[%％])?")
-_ADVICE = re.compile(r"建议|推荐|请|应当|应该|需要|\b(?:should|recommend|consider|please)\b", re.I)
-_NEGATIVE_ADVICE = re.compile(r"无需|不必|不用|不需要|不建议|不推荐|不要|没有必要|\b(?:no need|should not|not recommended)\b", re.I)
+_WORKFLOW_TERMS = ("CerebellumOrchestrator", "小脑", "编排器官", "交接备忘", "协作备忘", "协作看板", "交接笔记")
+_ADVICE_TERMS = ("建议", "推荐", "请", "应当", "应该", "需要", "should", "recommend", "consider", "please")
+_NEGATIVE_ADVICE_TERMS = ("无需", "不必", "不用", "不需要", "不建议", "不推荐", "不要", "没有必要", "no need", "should not", "not recommended")
+_EPHEMERAL_PREFIXES = ("task_", "plan_", "approval_", "0x")
+_HEX_CHARS = frozenset("0123456789abcdef")
+_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_WORD_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+
+
+def _strip_code_fences(text: str) -> str:
+    out: list[str] = []
+    in_fence = False
+    for line in text.splitlines():
+        if line.lstrip().startswith("```"):
+            in_fence = not in_fence
+            continue
+        if not in_fence:
+            out.append(line)
+    return "\n".join(out)
+
+
+def _strip_ephemeral_tokens(text: str) -> str:
+    tokens: list[str] = []
+    for word in text.split():
+        lowered = word.strip(".,;:()[]{}\"'`")
+        if lowered.startswith(("task_", "plan_", "approval_")) and len(lowered) > 5 and all(ch in _ID_CHARS for ch in lowered):
+            continue
+        if lowered.startswith("0x") and len(lowered) > 2 and all(ch in _HEX_CHARS for ch in lowered[2:]):
+            continue
+        tokens.append(word)
+    return " ".join(tokens)
+
+
+def _is_table_divider(line: str) -> bool:
+    return bool(line) and all(ch in " \t|:-" for ch in line)
+
+
+def _strip_list_prefix(line: str) -> str:
+    if len(line) >= 2 and line[0] in "-+*" and line[1] in " \t":
+        return line[2:].lstrip()
+    idx = 0
+    while idx < len(line) and line[idx].isdigit():
+        idx += 1
+    if idx > 0 and idx + 1 < len(line) and line[idx] in ".)" and line[idx + 1] in " \t":
+        return line[idx + 2:].lstrip()
+    return line
+
+
+def _extract_numbers(text: str) -> set[str]:
+    result: set[str] = set()
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i].isdigit() or (text[i] in "+-−" and i + 1 < n and text[i + 1].isdigit()):
+            start = i
+            if text[i] in "+-−":
+                i += 1
+            while i < n and text[i].isdigit():
+                i += 1
+            while i + 1 < n and text[i] in ".," and text[i + 1].isdigit():
+                i += 1
+                while i < n and text[i].isdigit():
+                    i += 1
+            j = i
+            while j < n and text[j] in " \t":
+                j += 1
+            if j < n and text[j] in "%％":
+                i = j + 1
+            raw = text[start:i].replace(" ", "").replace("\t", "").replace("−", "-").replace("％", "%")
+            result.add(raw)
+        else:
+            i += 1
+    return result
+
+
+def _find_advice_pos(line: str) -> int:
+    lowered = line.casefold()
+    best = -1
+    for term in _ADVICE_TERMS:
+        idx = lowered.find(term)
+        if idx < 0:
+            continue
+        if term.isascii():
+            before_ok = idx == 0 or lowered[idx - 1] not in _WORD_CHARS
+            after = idx + len(term)
+            after_ok = after >= len(lowered) or lowered[after] not in _WORD_CHARS
+            if not (before_ok and after_ok):
+                continue
+        if best < 0 or idx < best:
+            best = idx
+    return best
+
+
+def _split_sentences(text: str) -> list[str]:
+    parts: list[str] = []
+    buf: list[str] = []
+    for ch in text:
+        if ch in "。！？!?\n":
+            if buf:
+                parts.append("".join(buf))
+                buf.clear()
+        else:
+            buf.append(ch)
+    if buf:
+        parts.append("".join(buf))
+    return parts
 
 
 def approval_rejected(result: OrganResult) -> bool:
     return result.approval_denied or False in (result.merge_approved, result.baseline_approved)
 
 
+def runtime_failure_reply(result: OrganResult, expected_result: str) -> str:
+    """Keep execution diagnostics in the review packet and attempt history."""
+    if not result.runtime_failure or result.success or result.needs_input:
+        return ""
+    if approval_rejected(result):
+        return "这项操作未获批准，已停止自动续做。"
+    if result.spinal_violation:
+        return "任务已被安全规则拦截。"
+    if result.runtime_failure == "retrieval_loop":
+        if expected_result == "file":
+            return "我没能核实足够的材料，这次未能交付文件。"
+        return "我没能从现有材料中核实结果。"
+    return "这次处理未能完成，暂无可交付的结果。"
+
+
 def _finding(value: str, limit: int) -> str:
-    text = _LOG_FENCE.sub("", visible_task_text(value))
+    text = _strip_code_fences(visible_task_text(value))
     return compact_task_feedback(sanitize_deliverable_text(text, limit=None), limit)
 
 
 def _user_facing_terms(text: str, request: str) -> str:
-    request = request.casefold()
-    return _WORKFLOW_TERM.sub(lambda match: match[0] if match[0].casefold() in request else "任务调度", text)
+    folded_request = request.casefold()
+    result = text
+    for term in _WORKFLOW_TERMS:
+        if term.casefold() in folded_request:
+            continue
+        lowered = result.casefold()
+        target = term.casefold()
+        out: list[str] = []
+        pos = 0
+        while True:
+            idx = lowered.find(target, pos)
+            if idx < 0:
+                out.append(result[pos:])
+                break
+            out.append(result[pos:idx])
+            out.append("任务调度")
+            pos = idx + len(term)
+        result = "".join(out)
+    return result
 
 
 def failure_fingerprint(result: OrganResult) -> str:
@@ -44,7 +175,7 @@ def failure_fingerprint(result: OrganResult) -> str:
     if code in (None, 0):
         return ""
     detail = result.verification_message or result.structured_findings or result.one_line_summary
-    normalized = _EPHEMERAL.sub("", " ".join(detail.casefold().split()))
+    normalized = _strip_ephemeral_tokens(" ".join(detail.casefold().split()))
     return hashlib.sha256(f"{code}:{normalized[:1200]}".encode()).hexdigest()
 
 
@@ -55,17 +186,22 @@ def allowed_review_actions(ticket: OrganTicket, result: OrganResult) -> tuple[fr
         return frozenset({Action.DELIVER}), "安全规则已拦截"
     if result.needs_input:
         return frozenset({Action.ASK_USER}), ""
+    # A runtime abort supplies no evidence that the user owes us materials.
+    final = frozenset({Action.DELIVER}) if result.runtime_failure else _FINAL_ACTIONS
+    if result.runtime_failure == "tool_loop":
+        return final, "工具调用已中止，不能确认重复执行是否安全"
     if ticket.limb_plan is not None and ticket.limb_plan.document_plan:
         # A generic engineering handoff loses the step's approved file and input scopes.
-        return _FINAL_ACTIONS, "文档协作必须保留每一步的材料与交付范围"
+        return final, "文档协作必须保留每一步的材料与交付范围"
     fingerprint = failure_fingerprint(result)
     if fingerprint and fingerprint == ticket.previous_failure_fingerprint:
-        return _FINAL_ACTIONS, "连续两轮出现同一错误"
+        return final, "连续两轮出现同一错误"
     if ticket.followup_round >= min(ticket.max_followup_rounds, MAX_FOLLOWUP_ROUNDS):
-        return _FINAL_ACTIONS, "已达到自动续做上限"
+        return final, "已达到自动续做上限"
+    available = _ALL_ACTIONS - {Action.ASK_USER} if result.runtime_failure else _ALL_ACTIONS
     if ticket.limb_plan is not None or ticket.peer_capability is not None:
-        return _ALL_ACTIONS - {Action.FOLLOWUP_SAME_ORGAN}, ""
-    return _ALL_ACTIONS, ""
+        return available - {Action.FOLLOWUP_SAME_ORGAN}, ""
+    return available, ""
 
 
 def build_report(
@@ -73,7 +209,9 @@ def build_report(
 ) -> OrganReportPacket:
     summary = _finding(result.one_line_summary, 240)
     findings = _finding(result.structured_findings, 800)
-    if (result.command_summary or ticket.expected_result in {"command", "tests"}) and not result.needs_input:
+    if (result.command_summary or ticket.expected_result in {"command", "tests"}) and not (
+        result.needs_input or result.runtime_failure
+    ):
         summary = result.command_summary or f"执行{'成功' if result.success else '未成功'}，退出码 {result.exit_code}。"
         findings = ""
     elif result.verification_passed is False and not approval_rejected(result) and not result.needs_input:
@@ -109,6 +247,7 @@ def build_report(
         followup_instruction=ticket.instruction[:800] if ticket.followup_round else "",
         merge_completed=merged, verification_exit_code=result.verification_exit_code,
         deliverable_text=deliverable, user_style_hint=user_style_hint.strip()[:400],
+        runtime_failure=result.runtime_failure,
     )
 
 
@@ -122,25 +261,41 @@ def ensure_valuable_delivery(reply: str, packet: OrganReportPacket) -> str:
     if has_internal_collaboration_path(reply) or _user_facing_terms(reply, packet.user_request) != reply:
         return report
     reply = sanitize_deliverable_text(reply, 4000)
-    added_negation = set(_NEGATIVE_ADVICE.findall(reply.casefold())) - set(_NEGATIVE_ADVICE.findall(report.casefold()))
+    reply_lower = reply.casefold()
+    report_lower = report.casefold()
+    added_negation = {
+        term for term in _NEGATIVE_ADVICE_TERMS
+        if term in reply_lower and term not in report_lower
+    }
     return reply if not added_negation and _covers_report(reply, report) else report
 
 
 def _coverage_terms(text: str) -> set[str]:
-    words = re.findall(r"[a-z][a-z0-9_]*", text.casefold())
-    pairs = re.findall(r"(?=([\u3400-\u9fff]{2}))", text)
-    return set(words + pairs)
+    lowered = text.casefold()
+    terms: set[str] = set()
+    buf: list[str] = []
+    for ch in lowered:
+        if ("a" <= ch <= "z") or (buf and (ch.isdigit() or ch == "_")):
+            buf.append(ch)
+        else:
+            if buf:
+                terms.add("".join(buf))
+                buf.clear()
+    if buf:
+        terms.add("".join(buf))
+    for i in range(len(text) - 1):
+        a, b = text[i], text[i + 1]
+        if "\u3400" <= a <= "\u9fff" and "\u3400" <= b <= "\u9fff":
+            terms.add(a + b)
+    return terms
 
 
 def _covers_report(reply: str, report: str) -> bool:
     def normalized(text: str) -> str:
-        return re.sub(r"[^\w+%.−\-]+", "", text.casefold()).replace("−", "-")
-
-    def numbers_in(text: str) -> set[str]:
-        return {
-            re.sub(r"[ \t]", "", number).replace("−", "-").replace("％", "%")
-            for number in _NUMBER.findall(text)
-        }
+        return "".join(
+            ch for ch in text.casefold().replace("−", "-")
+            if ch.isalnum() or ch in "_+%.-"
+        )
 
     def row(line: str) -> tuple[str, ...]:
         return tuple(normalized(cell) for cell in line.strip().strip("|").split("|"))
@@ -148,12 +303,12 @@ def _covers_report(reply: str, report: str) -> bool:
     if report in reply:
         return True
     terms = _coverage_terms(reply)
-    numbers = numbers_in(reply)
-    advice_terms = [_coverage_terms(line) for line in re.split(r"[。！？!?\n]+", reply) if _ADVICE.search(line)]
+    numbers = _extract_numbers(reply)
+    advice_terms = [_coverage_terms(line) for line in _split_sentences(reply) if _find_advice_pos(line) >= 0]
     lines = [
         line for raw in report.splitlines()
         if (line := raw.strip()) and not line.startswith(("#", "```", "~~~"))
-        and not _TABLE_DIVIDER.fullmatch(line) and not line.endswith((":", "："))
+        and not _is_table_divider(line) and not line.endswith((":", "："))
     ]
     if not lines:
         return bool(reply) and normalized(report) in normalized(reply)
@@ -164,8 +319,8 @@ def _covers_report(reply: str, report: str) -> bool:
             if row(line) not in reply_rows:
                 return False
             continue
-        line = _LIST_PREFIX.sub("", line)
-        values = numbers_in(line)
+        line = _strip_list_prefix(line)
+        values = _extract_numbers(line)
         if normalized(line) in compact_reply and not values - numbers:
             continue
         # Keep numeric statements together with their labels, as with a table row.
@@ -174,8 +329,9 @@ def _covers_report(reply: str, report: str) -> bool:
         expected = _coverage_terms(line)
         if not expected or len(terms & expected) * 3 < len(expected):
             return False
-        if advice := _ADVICE.search(line):
-            expected_advice = _coverage_terms(line[advice.start():])
+        advice_idx = _find_advice_pos(line)
+        if advice_idx >= 0:
+            expected_advice = _coverage_terms(line[advice_idx:])
             if not any(len(candidate & expected_advice) * 3 >= len(expected_advice) for candidate in advice_terms):
                 return False
     return True
@@ -205,6 +361,15 @@ def can_fast_deliver(ticket: OrganTicket, result: OrganResult, packet: OrganRepo
         and result.exit_code == 0
     ):
         return True
+    if (
+        ticket.limb_plan is not None
+        and not ticket.limb_plan.document_plan
+        and ticket.expected_result == "inspect"
+        and result.exit_code == 0
+        and bool(packet.deliverable_text)
+        and not result.one_line_summary.startswith("并行检查部分完成")
+    ):
+        return True
     return False
 
 
@@ -218,6 +383,8 @@ def continuation_ticket(
     ticket: OrganTicket, result: OrganResult, packet: OrganReportPacket,
     *, task_id: str, target_organ: str, skill_doc_path: str | None, instruction: str, handoff: bool = False,
 ) -> OrganTicket:
+    if result.task_id != ticket.task_id or result.organ_id != ticket.organ_id:
+        raise ValueError("续做回执与原任务不匹配。")
     same = target_organ == ticket.organ_id and not handoff
     # A successfully merged checkout no longer exists. Further edits start at the new main revision.
     worktree = (result.worktree or ticket.worktree) if same and not (result.success and result.merge_approved) else None
@@ -226,8 +393,12 @@ def continuation_ticket(
         summary += "。产物 " + "、".join(packet.artifact_paths[:3])
     previous = _finding(f"{summary}。补查要求 {instruction[:240]}", 450)
     context_pack = ticket.context_pack or TaskContextPack(user_request=ticket.user_request)
+    attempt = ExperienceLedger.attempt(ticket, result)
+    routing = {key: val for key, val in ticket.routing.items()
+               if key not in {"intuition_item_ids", "intuition_prompt", "intuition_chars"}}
     context_pack = replace(
         context_pack, recent_context=previous,
+        intuition_prompt=PreDispatchIntuitionCompiler.corrective_prompt(attempt["failed_checks"]),
         recent_artifacts=list(dict.fromkeys([*packet.artifact_paths, *context_pack.recent_artifacts]))[:5],
     )
     handoff = [] if same else [HandoffPacket(
@@ -244,4 +415,5 @@ def continuation_ticket(
         worktree_base_ref=ticket.worktree_base_ref if worktree else None, worktree_branch=None,
         handoff_packets=handoff, limb_plan=None, peer_capability=None, peer_id=None,
         previous_failure_fingerprint=failure_fingerprint(result),
+        prior_attempts=[*ticket.prior_attempts, attempt], routing=routing,
     )

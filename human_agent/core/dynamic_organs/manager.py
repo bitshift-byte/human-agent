@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from hashlib import sha256
 from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, replace
@@ -54,19 +53,105 @@ _YAML_CONFIG_FIELDS = {
     "execution": "execution", "extra": "extra",
 }
 _FIXED_FIELDS = frozenset({"topic_key", "capability_profile", "runtime_backend", "allowed_tools"})
-_CREATE_INTENT = re.compile(
-    r"^(?:请|麻烦|帮我|能否|能不能|可否|可以|[，,\s])*"
-    r"(?:创建|新建|建|添加|新增|生成|注册)[^。！？?\n]{0,80}专员"
-    r"|^(?:please\s+|can you\s+)?(?:create|add|register)\s+[^.!?\n]{0,80}\bspecialist\b", re.I,
-)
+_CREATE_CN_PREFIXES = ("请", "麻烦", "帮我", "能否", "能不能", "可否", "可以")
+_CREATE_CN_VERBS = ("创建", "新建", "建", "添加", "新增", "生成", "注册")
+_CREATE_EN_VERBS = ("create", "add", "register")
+_WAKE_PREFIXES = ("请", "麻烦", "帮我")
+_WAKE_VERBS = ("唤醒", "复活", "恢复", "调用", "使用", "用", "交给", "让")
+_TOPIC_FIRST = frozenset("abcdefghijklmnopqrstuvwxyz")
+_TOPIC_REST = _TOPIC_FIRST | frozenset("0123456789_")
 
-_WAKE_INTENT = re.compile(
-    r"^(?:请|麻烦|帮我|[，,\s])*(?P<verb>唤醒|复活|恢复|调用|使用|用|交给|让)[ \t「『“]*"
-)
+
+def _strip_leading_phrases(text: str, phrases: tuple[str, ...]) -> str:
+    pos = 0
+    length = len(text)
+    while pos < length:
+        if text[pos].isspace() or text[pos] in "，,":
+            pos += 1
+            continue
+        matched = False
+        for phrase in phrases:
+            if text.startswith(phrase, pos):
+                pos += len(phrase)
+                matched = True
+                break
+        if not matched:
+            break
+    return text[pos:]
+
+
+def _has_word_within(segment: str, word: str, max_offset: int) -> bool:
+    start = 0
+    wlen = len(word)
+    slen = len(segment)
+    while True:
+        idx = segment.find(word, start)
+        if idx == -1 or idx > max_offset:
+            return False
+        before_ok = idx == 0 or not (segment[idx - 1].isalnum() or segment[idx - 1] == "_")
+        end = idx + wlen
+        after_ok = end == slen or not (segment[end].isalnum() or segment[end] == "_")
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
 
 
 def explicit_specialist_creation(text: str) -> bool:
-    return _CREATE_INTENT.search(text.strip()) is not None
+    cleaned = text.strip()
+    if not cleaned:
+        return False
+    cn_body = _strip_leading_phrases(cleaned, _CREATE_CN_PREFIXES)
+    for verb in _CREATE_CN_VERBS:
+        if cn_body.startswith(verb):
+            rest = cn_body[len(verb) :]
+            end = len(rest)
+            for stop in "。！？?\n":
+                pos = rest.find(stop)
+                if pos != -1 and pos < end:
+                    end = pos
+            pos = rest[:end].find("专员")
+            if pos != -1 and pos <= 80:
+                return True
+            break
+    lower = cleaned.casefold()
+    for intro in ("please", "can you"):
+        if lower.startswith(intro) and len(lower) > len(intro) and lower[len(intro)].isspace():
+            lower = lower[len(intro) :].lstrip()
+            break
+    for verb in _CREATE_EN_VERBS:
+        if lower.startswith(verb) and len(lower) > len(verb) and lower[len(verb)].isspace():
+            rest = lower[len(verb) :].lstrip()
+            end = len(rest)
+            for stop in ".!?\n":
+                pos = rest.find(stop)
+                if pos != -1 and pos < end:
+                    end = pos
+            if _has_word_within(rest[:end], "specialist", 80):
+                return True
+            break
+    return False
+
+
+def _match_wake_intent(text: str) -> tuple[str, str] | None:
+    body = _strip_leading_phrases(text.strip(), _WAKE_PREFIXES)
+    for verb in _WAKE_VERBS:
+        if body.startswith(verb):
+            return verb, body[len(verb) :].lstrip(" \t「『“")
+    return None
+
+
+def _normalize_topic_key(raw_topic: str) -> str:
+    parts: list[str] = []
+    in_sep = False
+    for ch in raw_topic.lower():
+        if ch in " -":
+            if not in_sep:
+                parts.append("_")
+                in_sep = True
+        else:
+            parts.append(ch)
+            in_sep = False
+    return "".join(parts)
 
 
 def _text(value: object, label: str, limit: int) -> str:
@@ -111,9 +196,8 @@ def _allowed_tools(value: object, profile: Profile) -> list[str]:
 
 
 def validate_proposal(raw: Mapping) -> SpecialistProposal:
-    topic = _text(raw.get("topic_key"), "领域标识", 48).lower()
-    topic = re.sub(r"[ -]+", "_", topic)
-    if not re.fullmatch(r"[a-z][a-z0-9_]{0,47}", topic):
+    topic = _normalize_topic_key(_text(raw.get("topic_key"), "领域标识", 48))
+    if not (1 <= len(topic) <= 48 and topic[0] in _TOPIC_FIRST and all(ch in _TOPIC_REST for ch in topic[1:])):
         raise ValueError("领域标识须以英文字母开头，可包含字母、数字和下划线。")
     try:
         profile = Profile(raw.get("capability_profile"))
@@ -431,12 +515,12 @@ class DynamicOrganManager:
         return spec
 
     def wake_named(self, text: str) -> tuple[DynamicOrganSpec, bool] | None:
-        match = _WAKE_INTENT.match(text.strip())
-        if not match:
+        matched = _match_wake_intent(text)
+        if matched is None:
             return None
-        explicit = match.group("verb") in {"唤醒", "复活", "恢复"}
+        verb, tail = matched
+        explicit = verb in {"唤醒", "复活", "恢复"}
         statuses = {Status.DORMANT, Status.RETIRED} if explicit else {Status.DORMANT}
-        tail = text.strip()[match.end():]
         matches = [
             (spec, alias) for spec in self.store.list_specs(statuses=statuses)
             for alias in (spec.organ_id, spec.display_name) if tail.casefold().startswith(alias.casefold())

@@ -4,7 +4,6 @@ import hashlib
 import ipaddress
 import math
 import os
-import re
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Literal
@@ -13,11 +12,18 @@ from urllib.parse import urlsplit
 from human_agent.contracts import PEER_CAPABILITIES
 
 
-_IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
+_ID_FIRST = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_ID_REST = _ID_FIRST | frozenset("_.-")
+_ROOM_CHARS = _ID_FIRST | frozenset("_-")
 
 
 def valid_id(value: object, limit: int = 64) -> bool:
-    return isinstance(value, str) and len(value) <= limit and _IDENTIFIER.fullmatch(value) is not None
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= limit
+        and value[0] in _ID_FIRST
+        and all(ch in _ID_REST for ch in value[1:])
+    )
 
 
 def valid_text(value: object, limit: int) -> bool:
@@ -51,7 +57,7 @@ class PeerSpaceSettings:
                     or endpoint.username is not None or endpoint.password is not None or endpoint.query or endpoint.fragment
                     or (endpoint.scheme == "ws" and endpoint.hostname not in {"127.0.0.1", "::1"})):
                 raise ValueError("远程协作中继需要 WSS 地址。本机测试可用回环 WS。")
-            if not re.fullmatch(r"[a-zA-Z0-9_-]{6,64}", self.room_code):
+            if not (6 <= len(self.room_code) <= 64 and all(ch in _ROOM_CHARS for ch in self.room_code)):
                 raise ValueError("协作房间码需要 6 至 64 个字母、数字或连接符。")
         if not valid_id(self.space_name):
             raise ValueError("共享空间名称必须使用至多 64 个字母、数字、点、下划线或连字符。")

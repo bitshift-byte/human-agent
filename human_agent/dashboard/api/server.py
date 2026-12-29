@@ -26,6 +26,7 @@ from human_agent.contracts import (
 from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.ports import (
+    A2ACollaborationPort,
     ConversationStore,
     GraphStore,
     IMGatewayPort,
@@ -49,6 +50,7 @@ from .http_transport import (
     send_json,
     serve_static,
 )
+from .routes_a2a import handle_a2a_protocol_routes, is_a2a_protocol_path
 from .routes_admin import environment_summary, handle_admin_routes, read_offline_eval_report
 from .routes_goals import dispatch_goal, handle_goal_routes, settle_goal
 from .routes_sessions import enqueue_turn, handle_session_routes, list_workspace_files
@@ -89,6 +91,7 @@ class DashboardServer:
         user_schedules: UserSchedulePort | None = None,
         memory_markdown: MemoryMarkdownPort | None = None,
         im_gateway: IMGatewayPort | None = None,
+        peer_collaboration: A2ACollaborationPort | None = None,
         proactive_webhook: Callable[[dict[str, Any]], ObservationEvent] | None = None,
         proactive_webhook_token: str = "",
         proactive_store: ProactiveStore | None = None,
@@ -108,6 +111,7 @@ class DashboardServer:
         self._user_schedules = user_schedules
         self._memory_markdown = memory_markdown
         self._im_gateway = im_gateway
+        self._peer_collaboration = peer_collaboration
         self._proactive_webhook = proactive_webhook
         self._proactive_webhook_token = proactive_webhook_token.encode()
         self._proactive_store = proactive_store
@@ -267,6 +271,16 @@ class DashboardServer:
                 self._broadcast("turn", self._display_turn(turn), session_id=session_id)
                 if previous != turn.pending_approvals:
                     self._broadcast_session(session_id)
+        if event.kind == EventKind.SYNAPSE_UPDATED and payload.get("reason") in (
+            "a2a_inbound_started", "a2a_inbound_completed", "peer_space_changed", "peers_archived",
+        ):
+            sid = str(payload.get("session_id") or "")
+            rid = str(payload.get("request_id") or "")
+            if sid:
+                self._broadcast_session(sid)
+                if rid and (turn := self._history.get_turn(sid, rid)) is not None:
+                    self._broadcast("turn", self._display_turn(turn), session_id=sid)
+            self._broadcast("peer_space", self._brain.get_status_snapshot()["peer_space"])
         if not any(selected is not None for _, selected in self._sse_clients.values()):
             return
         if event.kind in (EventKind.SYNAPSE_UPDATED, EventKind.SLEEP_REPORT):
@@ -278,7 +292,7 @@ class DashboardServer:
     def _project_task_stream(self, session_id: str, payload: dict[str, Any]) -> None:
         assert self._history is not None
         task_id = payload["task_id"]
-        if payload["kind"] in ("tool_start", "tool_end", "note"):
+        if payload["kind"] in ("tool_start", "tool_end", "note", "thinking"):
             turn = self._history.get_turn(session_id, payload["request_id"])
             if turn is not None:
                 task = next((item for item in turn.tasks if item.task_id == task_id), None)
@@ -403,6 +417,7 @@ class DashboardServer:
             **self._graph_state(),
             **self._session_page(session_id),
             "sessions": [session.to_dict() for session in self._history.list_sessions()],
+            "default_workspace": str(self._workspace_dir) if self._workspace_dir is not None else "",
             "task_drafts": {
                 task_id: drafts for (owner, task_id), drafts in self._task_drafts.items()
                 if owner == session_id and drafts
@@ -455,6 +470,10 @@ class DashboardServer:
                 writer.close()
                 return
             method, path, query, headers = parsed
+
+            if is_a2a_protocol_path(path):
+                await handle_a2a_protocol_routes(self, reader, writer, method, path, headers)
+                return
 
             if not accepts_request(self, headers):
                 await send_json(writer, 403, {"error": "请从同源页面使用看板"})

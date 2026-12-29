@@ -1,233 +1,170 @@
-"""Deterministic checks on authorized snapshots. No file access or execution."""
+"""Shared deterministic acceptance receipt and test-evidence helpers."""
 
-import csv
-import io
-import re
-from collections import Counter
-from decimal import Decimal
+from __future__ import annotations
+
+import hashlib
+import json
+import shlex
+
+_ASCII_IDENT_START = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+_ASCII_IDENT_REST = _ASCII_IDENT_START | frozenset("0123456789")
+_SHELL_META = frozenset(";&|`$<>")
+_NONZERO_DIGITS = frozenset("123456789")
+
+
+def source_group(digests):
+    """Preserve the contract hash for sets of distinct source digests."""
+    unique = sorted(set(filter(None, digests)))
+    return hashlib.sha256(json.dumps(unique).encode()).hexdigest() if unique else ""
 
 
 def check(key, status, detail):
     return dict(key=key, status=status, detail=detail)
 
 
-def empty_test_run(output):
-    return bool(
-        re.search(
-            r"(?im)^\s*(?:=+\s*)?(?:Ran 0 tests?\b|no tests (?:ran|found|collected)\b|"
-            r"collected 0 items\b|0 passing\b|Tests:\s+0 total\b)",
-            output,
-        )
-    )
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
 
 
-def _check_step_table(section, messages):
-    """Only check an explicit Markdown step table attached to this diagram."""
-    table = re.search(
-        r"(?im)^\s*\|\s*(?:步骤|消息编号|步骤编号)\s*\|[^\n]*\n[ \t]*\|[ :|-]+\n((?:[ \t]*\|[^\n]*(?:\n|$))+)",
-        section,
-    )
-    if not table:
-        return []
-    expected = 1
-    for row in table[1].splitlines():
-        cell = row.split("|")[1].strip(" *`")
-        match = re.fullmatch(r"(\d{1,6})(?:\s*[-~—–至]\s*(\d{1,6}))?", cell)
-        if not match:
-            return [check("messages", "unknown", "步骤表的编号格式需要人工核对。")]
-        first, last = int(match[1]), int(match[2] or match[1])
-        if first != expected or last < first or last > messages:
-            return [
-                check(
-                    "messages",
-                    "failed",
-                    f"步骤表应从第 {expected} 条接续，实际为 {cell}。图中共有 {messages} 条消息。",
-                )
-            ]
-        expected = last + 1
-    passed = expected == messages + 1
-    return [
-        check(
-            "messages",
-            "passed" if passed else "failed",
-            f"步骤表覆盖 1–{expected - 1}，图中共有 {messages} 条消息。",
-        )
-    ]
+def _starts_with_word(text: str, prefix: str) -> bool:
+    if not text.startswith(prefix):
+        return False
+    end = len(prefix)
+    return end == len(text) or not _is_word_char(text[end])
 
 
-def diagram_checks(text):
-    """Check plain sequence syntax. Leave unsupported numbering explicitly unverified."""
-    blocks = re.findall(r"(?ims)^[ \t]*```mermaid[ \t]*\n(.*?)^[ \t]*```[ \t]*$", text)
-    if len(blocks) != len(re.findall(r"(?im)^[ \t]*```mermaid\b", text)):
-        return [check("diagram", "failed", "Mermaid 代码块没有闭合。")]
-    rows = []
-    for index, block in enumerate(blocks, 1):
-        lines = [
-            x.strip()
-            for x in block.splitlines()
-            if x.strip() and not x.strip().startswith("%%")
-        ]
-        prefix = f"图 {index} · "
-        if (
-            not lines
-            or re.search(r"(?im)^\s*(?:---|%%\{|click\s)", block)
-            or len(block) > 40000
-        ):
-            rows.append(
-                check(
-                    "diagram",
-                    "failed",
-                    prefix
-                    + "图为空或包含查看器禁止的指令。请移除 YAML 头、配置指令及 click，把标题移到代码块外。",
-                )
-            )
-            continue
-        if lines[0] != "sequenceDiagram":
-            continue
-        depth = messages = 0
-        unknown = False
-        for line in lines[1:]:
-            word = line.split()[0]
-            if word in {
-                "alt",
-                "loop",
-                "rect",
-                "par",
-                "opt",
-                "critical",
-                "break",
-                "box",
-            }:
-                depth += 1
-            elif line == "end":
-                depth -= 1
-                if depth < 0:
-                    break
-            elif re.match(
-                r"^[\w.]+\s*(?:--?>>?|--?x|--?\)|<<--?>>)[+-]?\s*[\w.]+\s*:", line
+def _is_env_assignment(token: str) -> bool:
+    name, sep, value = token.partition("=")
+    if not sep or not name or name[0] not in _ASCII_IDENT_START:
+        return False
+    if not all(ch in _ASCII_IDENT_REST for ch in name[1:]):
+        return False
+    return not any(ch.isspace() or ch in _SHELL_META for ch in value)
+
+
+def _is_python_executable(token: str) -> bool:
+    if token in ("python", "python3"):
+        return True
+    if token.startswith("python3."):
+        minor = token[8:]
+        return bool(minor) and minor.isascii() and minor.isdigit()
+    return False
+
+
+def _read_ascii_digits(text: str, start: int) -> tuple[str, int]:
+    pos = start
+    end = len(text)
+    while pos < end and text[pos].isascii() and text[pos].isdigit():
+        pos += 1
+    return text[start:pos], pos
+
+
+def _has_positive_word_count(output: str, label: str) -> bool:
+    needle = " " + label
+    start = 0
+    nlen = len(needle)
+    olen = len(output)
+    while True:
+        idx = output.find(needle, start)
+        if idx == -1:
+            return False
+        after = idx + nlen
+        if after == olen or not _is_word_char(output[after]):
+            dig_start = idx
+            while dig_start > 0 and output[dig_start - 1].isascii() and output[dig_start - 1].isdigit():
+                dig_start -= 1
+            if (
+                dig_start < idx
+                and output[dig_start] in _NONZERO_DIGITS
+                and (dig_start == 0 or not _is_word_char(output[dig_start - 1]))
             ):
-                messages += 1
-            elif line != "autonumber" and word.lower() not in {
-                "actor",
-                "participant",
-                "note",
-                "activate",
-                "deactivate",
-                "else",
-                "and",
-                "option",
-                "title",
-            }:
-                unknown = True
-        if unknown:
-            rows.append(
-                check(
-                    "messages",
-                    "unknown",
-                    prefix + "请人工核对特殊编号或未支持的时序语法。",
-                )
-            )
-        elif depth or not messages:
-            rows.append(check("messages", "failed", prefix + "分支未配对或没有消息。"))
-        else:
-            if "autonumber" in lines:
-                section = text.partition(block)[2].split("```mermaid", 1)[0]
-                rows.extend(_check_step_table(section, messages))
-            outside = text
-            for b in blocks:
-                outside = outside.replace(b, "")
-            counts = re.findall(r"(?:共|总计|合计|实际)\s*(\d{1,6})\s*条消息", outside)
-            conflict = any(int(n) != messages for n in counts)
-            if conflict and sum("sequenceDiagram" in b for b in blocks) > 1:
-                rows.append(
-                    check(
-                        "messages",
-                        "unknown",
-                        prefix + "多个时序图需要分别注明消息总数。",
-                    )
-                )
-            else:
-                rows.append(
-                    check(
-                        "messages",
-                        "failed" if conflict else "passed",
-                        prefix
-                        + f"静态计数 {messages} 条消息。"
-                        + ("请更正说明。" if conflict else ""),
-                    )
-                )
-    return rows
+                return True
+        start = idx + 1
 
 
-def order_checks(texts):
-    """Explicit order_id + amount_cents/amount_yuan tables only. Never guess units."""
-    tables = []
-    for text in texts:
-        header = text.partition("\n")[0].strip()
-        columns = header.split(",")
-        if "order_id" not in columns or not {
-            "amount_cents",
-            "amount_yuan",
-        }.intersection(columns):
+def _has_tap_positive(output: str, label: str) -> bool:
+    needle = f"# {label} "
+    start = 0
+    nlen = len(needle)
+    olen = len(output)
+    while True:
+        idx = output.find(needle, start)
+        if idx == -1:
+            return False
+        digits, after = _read_ascii_digits(output, idx + nlen)
+        if digits and digits[0] in _NONZERO_DIGITS and (after == olen or not _is_word_char(output[after])):
+            return True
+        start = idx + 1
+
+
+def _unittest_ran_count(output: str) -> int | None:
+    for line in output.splitlines():
+        if not line.startswith("Ran "):
             continue
-        units = set(columns) & {"amount_cents", "amount_yuan"}
-        if len(units) != 1 or len(set(columns)) != len(columns):
-            return [check("orders", "unknown", "订单版本或金额单位不唯一。")]
-        key = units.pop()
-        values, ids = {}, Counter()
-        try:
-            for row in csv.DictReader(io.StringIO(text), strict=True):
-                name = (row["order_id"] or "").strip()
-                amount = row[key] or ""
-                if (
-                    not name
-                    or None in row
-                    or not re.fullmatch(
-                        r"-?\d{1,18}"
-                        + (r"(?:\.\d{1,2})?" if key == "amount_yuan" else ""),
-                        amount,
-                    )
-                ):
-                    raise ValueError
-                ids[name] += 1
-                values[name] = Decimal(amount) / (100 if key == "amount_cents" else 1)
-        except (ValueError, csv.Error, KeyError):
-            return [check("orders", "unknown", "缺少可核对的订单号或金额。")]
-        tables.append((key, values, ids))
-    if not tables:
-        return []
-    base = tables[0][1]
-    errors = []
-    for _, values, ids in tables:
-        for label, keys in (
-            ("重复", {k for k, n in ids.items() if n > 1}),
-            ("缺失或多出", base.keys() ^ values.keys()),
-            (
-                "金额不符",
-                {k for k in base.keys() & values.keys() if base[k] != values[k]},
-            ),
+        digits, pos = _read_ascii_digits(line, 4)
+        if not digits:
+            continue
+        rest = line[pos:]
+        if _starts_with_word(rest, " tests") or _starts_with_word(rest, " test"):
+            return int(digits)
+    return None
+
+
+def _unittest_skipped_count(output: str) -> int:
+    start = 0
+    while True:
+        idx = output.find("skipped=", start)
+        if idx == -1:
+            return 0
+        if idx == 0 or not _is_word_char(output[idx - 1]):
+            digits, _ = _read_ascii_digits(output, idx + 8)
+            if digits:
+                return int(digits)
+        start = idx + 1
+
+
+def _unittest_status_matches(output: str, *, failed: bool) -> bool:
+    for line in output.splitlines():
+        if failed:
+            if not line.startswith("FAILED ("):
+                continue
+            for marker in ("failures=", "errors="):
+                idx = line.find(marker)
+                if idx != -1 and idx + len(marker) < len(line) and line[idx + len(marker)] in _NONZERO_DIGITS:
+                    return True
+        else:
+            if line == "OK" or (line.startswith("OK") and line[2].isspace()):
+                return True
+    return False
+
+
+def empty_test_run(output):
+    for line in output.splitlines():
+        cleaned = line.lstrip()
+        if cleaned.startswith("="):
+            cleaned = cleaned.lstrip("=").lstrip()
+        lower = cleaned.casefold()
+        for phrase in (
+            "ran 0 tests",
+            "ran 0 test",
+            "no tests ran",
+            "no tests found",
+            "no tests collected",
+            "collected 0 items",
+            "0 passing",
         ):
-            if keys:
-                errors.append(label + " " + ", ".join(sorted(keys)[:8])[:150])
-    if not base or errors:
-        return [check("orders", "failed", "。".join(errors)[:500] or "没有订单。")]
-    if len(tables) < 2:
-        return [
-            check("orders", "unknown", "需要另一份不同版本的订单材料才能逐笔对账。")
-        ]
-    return [
-        check(
-            "orders",
-            "passed",
-            f"逐笔核对 {len(base)} 笔，合计 {sum(base.values())} 元。",
-        )
-    ]
+            if _starts_with_word(lower, phrase):
+                return True
+        if lower.startswith("tests:"):
+            rest = lower[6:]
+            stripped = rest.lstrip()
+            if len(stripped) < len(rest) and _starts_with_word(stripped, "0 total"):
+                return True
+    return False
 
 
-def test_evidence(command, output):
-    """Recognize positive test discovery, not arbitrary command success."""
-    import shlex
-
+def test_evidence(command, output, *, failed=False):
+    """Recognize actual test results, not arbitrary process exit codes."""
     if not command or not output or empty_test_run(output):
         return False
     try:
@@ -238,27 +175,24 @@ def test_evidence(command, output):
         return False
     if argv[0] == "env":
         argv = argv[1:]
-    while argv and re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*=[^\s;&|`$<>]*", argv[0]):
+    while argv and _is_env_assignment(argv[0]):
         argv = argv[1:]
     if not argv:
         return False
-    if re.fullmatch(r"python(?:3(?:\.\d+)?)?", argv[0]) and argv[1:2] == ["-m"]:
+    if _is_python_executable(argv[0]) and argv[1:2] == ["-m"]:
         argv = argv[2:]
     if not argv:
         return False
     if argv[0] == "unittest":
-        count = re.search(r"(?m)^Ran (\d+) tests?\b", output)
-        skipped = re.search(r"\bskipped=(\d+)", output)
-        return bool(
-            count
-            and int(count[1]) > (int(skipped[1]) if skipped else 0)
-            and re.search(r"(?m)^OK(?:\s|$)", output)
-        )
+        count = _unittest_ran_count(output)
+        if count is None:
+            return False
+        skipped = _unittest_skipped_count(output)
+        return count > skipped and _unittest_status_matches(output, failed=failed)
+    if failed and (argv[0] in {"pytest", "vitest", "jest"} or argv[:2] in (["npm", "test"], ["node", "--test"])):
+        return _has_positive_word_count(output, "failed") or _has_tap_positive(output, "fail")
     if argv[0] == "pytest":
-        return bool(re.search(r"\b[1-9]\d* passed\b", output))
-    if argv[:2] in (["npm", "test"], ["node", "--test"]) or argv[0] in {
-        "vitest",
-        "jest",
-    }:
-        return bool(re.search(r"(?:\b[1-9]\d* passed\b|# pass [1-9]\d*\b)", output))
+        return _has_positive_word_count(output, "passed")
+    if argv[:2] in (["npm", "test"], ["node", "--test"]) or argv[0] in {"vitest", "jest"}:
+        return _has_positive_word_count(output, "passed") or _has_tap_positive(output, "pass")
     return False

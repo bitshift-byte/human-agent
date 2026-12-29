@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import tempfile
 import unittest
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import AsyncMock, patch
 
 from langchain_core.messages import AIMessage
 
@@ -19,6 +20,8 @@ from human_agent.contracts import (
     ActionType,
     ActiveTaskItem,
     BrainDecision,
+    BrainReviewAction,
+    BrainReviewDecision,
     DesktopSnapshot,
     EventKind,
     NeuralEvent,
@@ -33,6 +36,7 @@ from human_agent.core.bus import NerveBus
 from human_agent.core.cognition import GlobalDelivery
 from human_agent.core.memory import HippocampalMemoryEngine
 from human_agent.core.supervisor import SupervisorBrain
+from human_agent.organs.search_eyes import SearchEyesOrgan
 
 
 class _ScriptedChatModel:
@@ -319,6 +323,153 @@ class TestContextEpochAsyncDeliveryAndGoalAnchor(unittest.IsolatedAsyncioTestCas
                 {"text": "算了，改为仅输出三行摘要", "session_id": sid, "request_id": "req4"},
             ))
             self.assertEqual(llm.snapshots[-1].current_goal, "改为仅输出三行摘要")
+
+
+class TestRetrievalRecovery(unittest.IsolatedAsyncioTestCase):
+    target = "data/artifacts/req1/weekly.txt"
+
+    async def asyncSetUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.db = SQLiteGraphStore(self.root / "brain.db")
+        self.addCleanup(self.db.close)
+        store = self.db.open_conversations()
+        store.create_session("weekly")
+        self.bus = NerveBus()
+        self.llm = _ScriptedBrainLLM()
+        self.llm.review_enabled = True
+        self.llm.review_organ_result = AsyncMock()
+        self.brain = SupervisorBrain(self.bus, self.db, self.llm, context_epoch_mode="on")
+        self.brain.delivery = GlobalDelivery(store, "p", AcceptanceVerifier(self.root))
+        self.runtime = LangGraphSubAgentRuntime(self.root, api_key="test")
+        self.organ = SearchEyesOrgan(self.root, self.runtime)
+        self.brain.register_organ(self.organ)
+        self.ticket = OrganTicket(
+            "weekly_task", self.organ.organ_id, f"整理本周进展，保存到 {self.target}",
+            user_request="帮我整理一份本周项目的研发进展周报。", expected_result="file",
+            session_id="weekly", request_id="req1", topic_id="report",
+        )
+        self.replies = []
+        self.done = asyncio.Event()
+
+        def capture(event):
+            if event.kind == EventKind.BRAIN_REPLY:
+                self.replies.append(event.payload["text"])
+                self.done.set()
+
+        self.bus.tap(capture)
+        self.bus.start()
+        self.addAsyncCleanup(self.bus.stop)
+        self.addAsyncCleanup(self.brain.stop)
+
+    @staticmethod
+    def loop():
+        return _ScriptedChatModel([
+            AIMessage("", tool_calls=[{"name": "rg_search", "args": {"pattern": "进展"}, "id": f"dup{i}"}])
+            for i in range(5)
+        ])
+
+    async def run_report(self, models, reviews):
+        self.llm.review_organ_result.side_effect = reviews
+        with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", side_effect=models), \
+                patch.object(self.runtime, "run_task", wraps=self.runtime.run_task) as run:
+            self.brain._dispatch_or_hold(self.organ, self.ticket, "", "", "req1")
+            await asyncio.wait_for(self.done.wait(), 5)
+        self.calls = [call.kwargs for call in run.await_args_list]
+        self.assertEqual(len(self.replies), 1)
+        self.assertIn("rg_search", self.llm.review_organ_result.await_args_list[0].args[0].one_line_summary)
+        tasks = self.brain.get_status_snapshot("weekly")["recent_tasks"]
+        self.assertEqual(len(tasks), 1)
+        return tasks[0]
+
+    async def test_invalid_handoff_recovers_with_original_report_scope(self):
+        done = _ScriptedChatModel([
+            AIMessage("", tool_calls=[{"name": "write_workspace_file", "id": "save",
+                                       "args": {"rel_path": self.target, "content": "本周完成检索修复。"}}]),
+            AIMessage("已生成周报。"),
+        ])
+        task = await self.run_report([self.loop(), done], [
+            BrainReviewDecision(BrainReviewAction.HANDOFF_OTHER_ORGAN, target_organ="offline"),
+            BrainReviewDecision(BrainReviewAction.DELIVER),
+        ])
+        self.assertEqual(len(self.calls), 2, self.replies)
+        retry = self.calls[1]
+        self.assertEqual(retry["scope_paths"], [self.target])
+        self.assertFalse(retry.get("force_read_only"))
+        self.assertNotEqual(retry["instruction"], self.calls[0]["instruction"])
+        self.assertEqual(task["acceptance"]["outcome"], "passed")
+        self.assertEqual(task["artifact_paths"], [self.target])
+        self.assertEqual(self.replies, ["已生成周报。"])
+        self.assertEqual([row["status"] for row in task["followup_timeline"]], ["failed", "completed"])
+
+    async def test_identical_loop_stops_internally_without_asking_user_to_debug(self):
+        follow = BrainReviewDecision(BrainReviewAction.FOLLOWUP_SAME_ORGAN, followup_instruction="直接读取本周记录")
+        task = await self.run_report([self.loop(), self.loop()], [follow, follow])
+        self.assertEqual(len(self.calls), 2)
+        self.assertNotIn(BrainReviewAction.FOLLOWUP_SAME_ORGAN, self.llm.review_organ_result.await_args.args[1])
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["acceptance"]["outcome"], "failed")
+        self.assertIn("rg_search", task["followup_timeline"][0]["summary"])
+        self.assertEqual(task["final_text"], self.replies[0])
+        ctx = self.brain._context("weekly")
+        visible = str([self.replies, task["one_line_status"], ctx.epoch.active_turns("report"), ctx.desktop.export_state()])
+        for internal in ("rg_search", "请缩小", "重复调用", "未完成验收", "连续两轮"):
+            self.assertNotIn(internal, visible)
+
+    async def test_resumed_search_cannot_redirect_desktop_write_outside_original_scope(self):
+        artifacts = self.root / "desktop"
+        artifacts.mkdir()
+        runtime = LangGraphSubAgentRuntime(self.root, api_key="test", artifacts_dir=artifacts)
+        retry = replace(self.ticket, followup_round=1, scope_paths=[self.target])
+        model = _ScriptedChatModel([
+            AIMessage("", tool_calls=[{"name": "write_workspace_file", "id": "wrong",
+                                       "args": {"rel_path": "data/artifacts/other.txt", "content": "错误目标"}}]),
+            AIMessage("写入结束。"),
+        ])
+        with patch("human_agent.adapters.subagent_runtime.langgraph_runner.runner.ChatOpenAI", return_value=model):
+            result = await SearchEyesOrgan(self.root, runtime).execute(retry)
+        self.assertFalse((artifacts / "other.txt").exists())
+        self.assertFalse(result.success)
+
+    async def test_no_retry_budget_never_turns_a_loop_into_missing_materials(self):
+        self.ticket = replace(self.ticket, max_followup_rounds=0)
+        task = await self.run_report([self.loop()], [
+            BrainReviewDecision(BrainReviewAction.ASK_USER, user_reply="请缩小目录范围或重试。"),
+        ])
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(task["status"], "failed")
+        self.assertNotIn("请缩小", self.replies[0])
+        self.assertNotIn("rg_search", task["final_text"])
+
+    async def test_search_loop_after_write_cannot_repeat_the_write(self):
+        model = self.loop()
+        model._responses.insert(0, AIMessage("", tool_calls=[
+            {"name": "write_workspace_file", "id": "write", "args": {"rel_path": self.target, "content": "草稿"}},
+        ]))
+        task = await self.run_report([model], [
+            BrainReviewDecision(BrainReviewAction.FOLLOWUP_SAME_ORGAN, followup_instruction="重新写入"),
+        ])
+        packet, allowed, _ = self.llm.review_organ_result.await_args.args
+        self.assertEqual(packet.runtime_failure, "tool_loop")
+        self.assertEqual(allowed, {BrainReviewAction.DELIVER})
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn("rg_search", self.replies[0])
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["artifact_paths"], [])
+
+    async def test_recovery_can_still_ask_for_genuinely_missing_material(self):
+        question = "请提供本周的测试记录。"
+        missing = _ScriptedChatModel([AIMessage("", tool_calls=[
+            {"name": "request_missing_input", "id": "missing", "args": {"question": question}},
+        ])])
+        task = await self.run_report([self.loop(), missing], [
+            BrainReviewDecision(BrainReviewAction.DELIVER, user_reply="请缩小目录范围。"),
+            BrainReviewDecision(BrainReviewAction.ASK_USER, user_reply=question),
+        ])
+        self.assertEqual(self.replies, [question])
+        self.assertEqual(task["status"], "needs_input")
+        self.assertEqual(task["artifact_paths"], [])
 
 
 class TestSourceConfirmationLoopBreakerAndSnapshot(unittest.IsolatedAsyncioTestCase):

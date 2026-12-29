@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import threading
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -13,7 +12,16 @@ from urllib.parse import urlparse
 
 from human_agent.contracts import SECRET_MASK, IMChannelConfig, utc_now_iso
 
-_CHANNEL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_CHANNEL_ID_FIRST = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+_CHANNEL_ID_REST = _CHANNEL_ID_FIRST | frozenset("_-")
+
+
+def _is_valid_channel_id(value: str) -> bool:
+    return (
+        1 <= len(value) <= 48
+        and value[0] in _CHANNEL_ID_FIRST
+        and all(ch in _CHANNEL_ID_REST for ch in value[1:])
+    )
 
 
 def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -72,7 +80,7 @@ class JSONIMChannelStore:
 
     def upsert_channel(self, config: IMChannelConfig) -> IMChannelConfig:
         cid = config.channel_id.strip().lower()
-        if not _CHANNEL_ID_RE.fullmatch(cid):
+        if not _is_valid_channel_id(cid):
             raise ValueError("IM 渠道编号仅支持 1-48 位小写字母、数字、下划线或连字符，且须以字母或数字开头。")
         name = config.display_name.strip()[:80] or cid
         if config.webhook_url:

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Sequence
 from dataclasses import dataclass
 from decimal import Decimal
@@ -14,7 +13,26 @@ _OPTIONS = {
     "claude_code": {"--max-budget-usd": True},
     "opencode": {"--archived": False, "--title": True},
 }
-_MODEL = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,191}")
+_MODEL_FIRST = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_MODEL_REST = _MODEL_FIRST | frozenset("_.:/@-")
+
+
+def _is_valid_model_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 192
+        and value[0] in _MODEL_FIRST
+        and all(ch in _MODEL_REST for ch in value[1:])
+    )
+
+
+def _is_valid_budget_usd(value: str) -> bool:
+    whole, dot, frac = value.partition(".")
+    if not (1 <= len(whole) <= 8 and whole.isascii() and whole.isdigit()):
+        return False
+    if dot and not (1 <= len(frac) <= 8 and frac.isascii() and frac.isdigit()):
+        return False
+    return Decimal(value) > 0
 _TOOL_ACTIONS = {
     **dict.fromkeys(("bash", "shell", "command", "exec_command", "run_workspace_command"), "shell"),
     **dict.fromkeys(("read", "read_file", "read_file_slice", "view_file_outline"), "read"),
@@ -54,9 +72,7 @@ def validate_cli_extra_args(backend: str, args: Sequence[str]) -> tuple[str, ...
             value = next(remaining, None)
             if not isinstance(value, str):
                 raise ValueError(f"CLI 参数 {option} 缺少有效值。")
-            if option == "--max-budget-usd" and (
-                not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8})?", value) or Decimal(value) <= 0
-            ):
+            if option == "--max-budget-usd" and not _is_valid_budget_usd(value):
                 raise ValueError("CLI 金额上限须为正数，最多保留八位小数。")
             if option == "--title" and (
                 not 1 <= len(value) <= 80 or value != value.strip() or value.startswith("-") or not value.isprintable()
@@ -79,7 +95,7 @@ def validate_cli_runtime_config(backend: str, config: OrganRuntimeConfig) -> Cli
         backend not in _OPTIONS or model.reasoning_effort not in ("low", "medium", "high")
     ):
         raise ValueError("此 CLI 不支持指定的推理强度。")
-    if any(not isinstance(name, str) or not _MODEL.fullmatch(name)
+    if any(not _is_valid_model_name(name)
            for name in (model.model, execution.cli_model) if name is not None):
         raise ValueError("CLI 模型标识无效。")
     timeout = execution.timeout_sec

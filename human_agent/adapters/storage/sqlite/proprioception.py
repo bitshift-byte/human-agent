@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import sqlite3
 import stat
 from dataclasses import asdict
@@ -16,9 +15,15 @@ from human_agent.contracts import (
     BoardNoteRecord, LimbPlan, LimbStatusRecord, LimbStepSpec, PlanBoardSnapshot, PlanBoardSummary, utc_now_iso,
 )
 
-_COMPONENT = re.compile(r"[A-Za-z0-9_-]{1,96}")
+_COMPONENT_CHARS = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-"
+)
 _MAX_NOTE_BYTES = 4096
 _MAX_NOTE_CHARS = 800
+
+
+def _is_valid_component(value: str) -> bool:
+    return 1 <= len(value) <= 96 and all(ch in _COMPONENT_CHARS for ch in value)
 
 
 def _clean(value: str, limit: int = 240) -> str:
@@ -48,7 +53,7 @@ class SQLiteProprioceptionStore:
         self._synced_notes: dict[tuple[str, str], str] = {}
 
     def _directory(self, plan_id: str) -> Path:
-        if not _COMPONENT.fullmatch(plan_id):
+        if not _is_valid_component(plan_id):
             raise ValueError("编排标识无效。")
         chosen = self._root / plan_id
         if chosen.resolve() != chosen:
@@ -106,7 +111,7 @@ class SQLiteProprioceptionStore:
             self._render(plan_id)
 
     def note_path(self, plan_id: str, step_id: str) -> str:
-        if not _COMPONENT.fullmatch(step_id):
+        if not _is_valid_component(step_id):
             raise ValueError("步骤标识无效。")
         path = self._directory(plan_id) / "notes" / f"{step_id}.txt"
         if not path.exists():
@@ -265,7 +270,7 @@ class SQLiteProprioceptionStore:
             return summaries
 
     def get_board_snapshot(self, plan_id: str) -> PlanBoardSnapshot | None:
-        if not _COMPONENT.fullmatch(plan_id):
+        if not _is_valid_component(plan_id):
             return None
         with self._lock:
             plan_row = self._conn.execute(

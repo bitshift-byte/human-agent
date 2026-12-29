@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Button } from "@/components/ui/primitives";
 import { fetchJson } from "@/store/useNeuralStore";
 import type { ExtendedView } from "./DecisionTools";
@@ -100,6 +101,7 @@ type Props = {
   save: Save; goal?: string; query:string;
 };
 export function Development({view,save,goal,query}:Props) {
+  const [confirmStopLearning,setConfirmStopLearning]=useState(false);
   const d=view.development, policy=d.policy;
   const p=view.previews.find(row=>row.status==="pending"&&row.goal_id===goal);
   const skill=view.skill_versions?.find(s=>["pending","previewed","active"].includes(s.status));
@@ -109,7 +111,10 @@ export function Development({view,save,goal,query}:Props) {
       const why=k==="learning"&&!view.training?"先在下方开启空闲练习":k==="team"&&!view.exploration?"先开启主动寻找缺口":"";
       return <label key={k} className="block"><input type="checkbox" checked={policy[k]} disabled={!!why}
         onChange={e=>{
-          if(k==="learning"&&!e.target.checked&&!window.confirm("停止学习并清除相应试用和复测记录？")) return;
+          if(k==="learning"&&!e.target.checked) {
+            setConfirmStopLearning(true);
+            return;
+          }
           void save("development",{...policy,[k]:e.target.checked});
         }}/> {flags[k]}{why&&"（"+why+"）"}</label>;
     })}
@@ -177,5 +182,17 @@ export function Development({view,save,goal,query}:Props) {
     </div>)}
     {d.lessons.slice(0,5).map(l=><p key={l.id}>{l.night} · {names[l.metric]}复测 {l.evaluated??0} 题 · {states[l.status]}</p>)}
     {d.cleanups.slice(0,1).map(c=><p key={c.id}>{c.detail}</p>)}
+    <ConfirmDialog
+      open={confirmStopLearning}
+      onOpenChange={setConfirmStopLearning}
+      title="停止本地方法练习"
+      description="停止学习并清除相应试用和复测记录？"
+      confirmLabel="确认停止"
+      tone="danger"
+      onConfirm={()=>{
+        setConfirmStopLearning(false);
+        void save("development",{...policy,learning:false});
+      }}
+    />
   </details>;
 }

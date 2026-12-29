@@ -1,8 +1,135 @@
 import { useEffect, useState } from "react";
+import { ThumbsDown, ThumbsUp } from "lucide-react";
 import { Button } from "@/components/ui/primitives";
-import { fetchJson } from "@/store/useNeuralStore";
+import { cn } from "@/lib/utils";
+import { fetchJson, useNeuralStore } from "@/store/useNeuralStore";
 
 import { AcceptanceReceipt, DecisionEvidence, type Audit, type Match, type Risk } from "./AcceptanceReceipt";
+
+interface FeedbackResponse {
+  ok: boolean;
+  polarity: "positive" | "negative";
+  outcome: "accepted" | "corrected";
+  updated_habits: Array<{ task_id: string; habit_id: string }>;
+}
+
+export function TaskFeedbackButtons({
+  session,
+  request,
+  taskId,
+  compact = false,
+  onSubmitted,
+}: {
+  session: string;
+  request: string;
+  taskId: string;
+  compact?: boolean;
+  onSubmitted?: (polarity: "positive" | "negative") => void;
+}) {
+  const pushToast = useNeuralStore((s) => s.pushToast);
+  const [submitting, setSubmitting] = useState(false);
+  const [sent, setSent] = useState<"positive" | "negative" | null>(null);
+  const [error, setError] = useState("");
+
+  async function submit(polarity: "positive" | "negative") {
+    if (submitting || sent === polarity) return;
+    setSubmitting(true);
+    setError("");
+    try {
+      await fetchJson<FeedbackResponse>("/api/feedback", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          session_id: session,
+          request_id: request,
+          task_id: taskId,
+          polarity,
+        }),
+      });
+      setSent(polarity);
+      pushToast(polarity === "positive" ? "已记录点赞反馈" : "已记录待改进反馈", "ok");
+      onSubmitted?.(polarity);
+    } catch (failure) {
+      const message = failure instanceof Error ? failure.message : "反馈提交失败，请重试。";
+      if (compact) pushToast(message, "danger");
+      else setError(message);
+    } finally {
+      setSubmitting(false);
+    }
+  }
+
+  if (compact) {
+    const iconBtn = (active: boolean, activeClass: string) =>
+      cn(
+        "grid size-7 cursor-pointer place-items-center rounded-full text-[var(--fg-muted)] transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)] disabled:cursor-default",
+        active && activeClass
+      );
+    return (
+      <span className="inline-flex items-center" role="group" aria-label="任务结果反馈">
+        <button
+          type="button"
+          disabled={submitting}
+          aria-pressed={sent === "positive"}
+          aria-label="结果满意"
+          title="有用"
+          onClick={() => void submit("positive")}
+          className={iconBtn(sent === "positive", "text-[var(--status-ok)] hover:text-[var(--status-ok)]")}
+        >
+          <ThumbsUp className="size-3.5" aria-hidden="true" />
+        </button>
+        <button
+          type="button"
+          disabled={submitting}
+          aria-pressed={sent === "negative"}
+          aria-label="需要改进"
+          title="待改进"
+          onClick={() => void submit("negative")}
+          className={iconBtn(sent === "negative", "text-[var(--status-warn)] hover:text-[var(--status-warn)]")}
+        >
+          <ThumbsDown className="size-3.5" aria-hidden="true" />
+        </button>
+      </span>
+    );
+  }
+
+  return (
+    <div className="inline-flex flex-wrap items-center gap-1" role="group" aria-label="任务结果反馈">
+      <Button
+        type="button"
+        variant={sent === "positive" ? "secondary" : "ghost"}
+        size="xs"
+        disabled={submitting}
+        aria-pressed={sent === "positive"}
+        aria-label="结果满意"
+        title="点赞本次任务结果，强化相关经验"
+        onClick={() => void submit("positive")}
+        className={cn(sent === "positive" && "text-[var(--status-ok-ink)]")}
+      >
+        <ThumbsUp className="size-3" aria-hidden="true" />
+        <span>{sent === "positive" ? "已赞" : "有用"}</span>
+      </Button>
+      <Button
+        type="button"
+        variant={sent === "negative" ? "secondary" : "ghost"}
+        size="xs"
+        disabled={submitting}
+        aria-pressed={sent === "negative"}
+        aria-label="需要改进"
+        title="点踩本次任务结果，标记相关经验待纠正"
+        onClick={() => void submit("negative")}
+        className={cn(sent === "negative" && "text-[var(--status-warn-ink)]")}
+      >
+        <ThumbsDown className="size-3" aria-hidden="true" />
+        <span>{sent === "negative" ? "已标" : "待改进"}</span>
+      </Button>
+      {error && (
+        <span role="alert" className="text-[11px] text-[var(--status-danger)]">
+          {error}
+        </span>
+      )}
+    </div>
+  );
+}
 
 interface Habit {
   habit_id: string;
@@ -114,32 +241,65 @@ export function TaskLearning({ session, request, root, completed }: {
   if (!error && !route?.reason && !snapshot?.habits.length && !snapshot?.acceptance?.outcome
     && !route?.risk_profile?.length && !snapshot?.skill_match?.decision) return null;
   return (
-    <section aria-label="任务经验与派单" className="min-w-0 space-y-3 break-words border-t border-[var(--border-subtle)] pt-3 text-xs leading-relaxed text-[var(--fg-secondary)]">
+    <section aria-label="任务经验与派单" className="min-w-0 space-y-3 break-words pt-1 text-xs leading-relaxed text-[var(--fg-secondary)]">
       <AcceptanceReceipt audit={snapshot?.acceptance} />
-      {report && completed && <details className="space-y-2">
+      {report && completed && <details className="space-y-2.5 rounded-2xl bg-[var(--bg-recessed)] px-3.5 py-2.5">
         <summary className="cursor-pointer font-medium text-[var(--fg-primary)]">纠正这一处或保存月报偏好</summary>
-        <p>提交纠正后撤回原成绩，同一轮可选多项。只记错误类别，不保存数值。</p>
-        <div className="flex flex-wrap gap-2">
-          {Object.entries({region:"地区",amount:"金额",period:"期间"}).map(([action,name])=>
-            <label key={action}><input type="checkbox" disabled={saving} checked={fields.includes(action)}
-              onChange={e=>setFields(e.target.checked?[...fields,action]:fields.filter(f=>f!==action))}/> {name}有误</label>)}
+        <p className="text-[var(--fg-muted)]">提交纠正后撤回原成绩，同一轮可选多项。只记错误类别，不保存数值。</p>
+        <div className="flex flex-wrap items-center gap-1.5">
+          {Object.entries({region:"地区",amount:"金额",period:"期间"}).map(([action,name])=> {
+            const active = fields.includes(action);
+            return (
+              <button
+                key={action}
+                type="button"
+                disabled={saving}
+                aria-pressed={active}
+                onClick={() => setFields(active ? fields.filter(f => f !== action) : [...fields, action])}
+                className={cn(
+                  "cursor-pointer rounded-full px-3 py-1 text-xs transition-colors",
+                  active
+                    ? "bg-[var(--accent-neural-soft)] font-medium text-[var(--accent-neural-ink)]"
+                    : "bg-[var(--bg-elevated)] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                )}
+              >
+                {name}有误
+              </button>
+            );
+          })}
           <Button size="xs" disabled={saving||!fields.length} onClick={()=>void feedback("correction")}>提交纠正</Button>
-          <Button size="xs" disabled={saving} onClick={()=>void feedback("compare")}>比较我的修改</Button>
+          <Button size="xs" variant="ghost" disabled={saving} onClick={()=>void feedback("compare")}>比较我的修改</Button>
         </div>
-        <p>比较同一文件中单个金额的等值单位修改。三个独立任务有相同改动后才建议保留。</p>
+        <p className="text-[var(--fg-muted)]">比较同一文件中单个金额的等值单位修改。三个独立任务有相同改动后才建议保留。</p>
         {report.suggestion && <p>建议销售月报用{report.suggestion}，确认后生效。</p>}
-        <label>后续销售月报适用范围
-          <select className="ml-2 bg-[var(--bg-surface)]" value={scope} onChange={e=>setScope(e.target.value as Scope)}>
-            <option value="session">仅本对话</option><option value="project">本项目</option>
-          </select>
-        </label>
-        <div className="flex gap-2">{["万元","元"].map(unit=>
+        <div className="flex flex-wrap items-center gap-2">
+          <span className="text-[var(--fg-muted)]">后续适用范围</span>
+          <div className="inline-flex rounded-full bg-[var(--bg-elevated)] p-0.5" role="group" aria-label="后续销售月报适用范围">
+            {([["session", "仅本对话"], ["project", "本项目"]] as const).map(([val, label]) => (
+              <button
+                key={val}
+                type="button"
+                aria-pressed={scope === val}
+                onClick={() => setScope(val)}
+                className={cn(
+                  "cursor-pointer rounded-full px-2.5 py-0.5 text-[11px] transition-colors",
+                  scope === val
+                    ? "bg-[var(--bg-segment)] font-medium text-[var(--fg-primary)] shadow-2xs"
+                    : "text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
+                )}
+              >
+                {label}
+              </button>
+            ))}
+          </div>
+        </div>
+        <div className="flex flex-wrap gap-1.5">{["万元","元"].map(unit=>
           <Button key={unit} size="xs" disabled={saving} onClick={()=>void feedback("remember",unit)}>确认用{unit}</Button>)}</div>
         {report.rules.map(r=><div key={r.id} className="flex flex-wrap items-center gap-2">
           <span>{r.scope==="project"?"项目":"对话"} · {r.unit} · {r.state==="active"?"已启用":"已暂停"}</span>
           <Button size="xs" disabled={saving} onClick={()=>void feedback(r.state==="active"?"pause":"resume","",r.scope)}>
             {r.state==="active"?"暂停":"恢复"}</Button>
-          <Button size="xs" disabled={saving} onClick={()=>void feedback("revoke","",r.scope)}>撤回偏好</Button>
+          <Button size="xs" variant="ghost" disabled={saving} onClick={()=>void feedback("revoke","",r.scope)}>撤回偏好</Button>
         </div>)}
         {notice && <p role="status">{notice}</p>}
       </details>}

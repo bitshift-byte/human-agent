@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -30,6 +29,25 @@ _PATH_ACTIVITY = (
     "读取文件", "写入文件", "修改文件", "查看目录", "核对原文", "更新工作树文件", "更新文件",
     "已完成 read", "已完成 edit", "已完成 list", "已完成 glob",
 )
+_STEP_LABEL_FIRST = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_STEP_LABEL_REST = _STEP_LABEL_FIRST | frozenset("0123456789_-")
+
+
+def _is_valid_tool_title(value: str) -> bool:
+    return 1 <= len(value) <= 80 and all(ch.isalnum() or ch in {"_", " ", "-"} for ch in value)
+
+
+def _is_exit_code_detail(value: str) -> bool:
+    if not value.startswith("退出码 "):
+        return False
+    num = value[4:]
+    if num.startswith("-"):
+        num = num[1:]
+    return 1 <= len(num) <= 10 and num.isdecimal()
+
+
+def _is_step_label(value: str) -> bool:
+    return 1 <= len(value) <= 40 and value[0] in _STEP_LABEL_FIRST and all(ch in _STEP_LABEL_REST for ch in value[1:])
 
 
 def _display_path(value: str, workspace: Path | None) -> str:
@@ -49,17 +67,31 @@ def display_tool_step(entry: dict[str, Any], workspace: Path | None) -> dict[str
             "detail": "",
             "text": note_text,
             "status": "done",
-            **{key: entry[key] for key in ("step_id", "organ_name") if key in entry},
+            **{key: entry[key] for key in ("step_id", "organ_name", "span_id") if key in entry},
+        }
+    if entry.get("kind") == "thinking":
+        think_text = sanitize_tool_preview(str(entry.get("text") or ""), limit=16000)
+        is_running = entry.get("status") == "running"
+        return {
+            "id": entry["id"],
+            "kind": "thinking",
+            "ts": entry.get("ts", ""),
+            "tool": "thinking",
+            "title": "正在思考…" if is_running else "已思考",
+            "detail": "",
+            "text": think_text,
+            "status": "running" if is_running else "done",
+            **{key: entry[key] for key in ("step_id", "organ_name", "span_id") if key in entry},
         }
     tool = entry.get("tool")
     tool = tool if isinstance(tool, str) and tool in _TOOL_TYPES else "action"
     title = str(entry.get("title", "")).partition(" · ")[0]
-    title = title if re.fullmatch(r"[\w -]{1,80}", title) else "使用工具"
+    title = title if _is_valid_tool_title(title) else "使用工具"
     detail = str(entry.get("detail", ""))
     if tool == "command":
         detail = display_command_summary(detail)
     elif tool == "verify" and title != "核对原文":
-        detail = detail if re.fullmatch(r"退出码 -?\d{1,10}", detail) else display_command_summary(detail)
+        detail = detail if _is_exit_code_detail(detail) else display_command_summary(detail)
     elif tool in {"read", "write", "verify"} or (
         tool == "search" and any(label in title for label in ("查看目录", "查找文件", "glob", "list"))
     ):
@@ -72,7 +104,7 @@ def display_tool_step(entry: dict[str, Any], workspace: Path | None) -> dict[str
         "id": entry["id"], "kind": "tool", "ts": entry.get("ts", ""),
         "tool": tool, "title": title, "detail": detail[:240],
         "status": "error" if status in ("error", "failed") else "running" if status == "running" else "done",
-        **{key: entry[key] for key in ("step_id", "organ_name") if key in entry},
+        **{key: entry[key] for key in ("step_id", "organ_name", "span_id") if key in entry},
     }
     if isinstance(entry.get("input"), str) and entry["input"].strip():
         projected["input"] = sanitize_tool_preview(entry["input"], limit=1500)
@@ -92,7 +124,7 @@ def _display_activity(text: str, workspace: Path | None) -> str:
         detail = display_command_summary(value)
     elif any(action in label for action in _PATH_ACTIVITY):
         detail = _display_path(value, workspace)
-    elif re.fullmatch(r"[A-Za-z][A-Za-z0-9_-]{0,39}", label):
+    elif _is_step_label(label):
         detail = _display_activity(value, workspace)
     else:
         detail = ""
@@ -153,6 +185,10 @@ def _project_costs(turn: ChatTurn, event: NeuralEvent) -> None:
 
 def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspace: Path | None = None) -> None:
     payload = event.payload
+    if not turn.trace_id and event.trace_id:
+        turn.trace_id = event.trace_id
+    if event.kind == EventKind.USER_MESSAGE and not turn.root_span_id and event.span_id:
+        turn.root_span_id = event.span_id
     match event.kind:
         case EventKind.NEURON_ACTIVATED:
             traversed = graph.get_synapses(payload["traversed_edges"])
@@ -185,6 +221,7 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
                 event.event_id, payload["text"], event.created_at, event.lamp.name.lower(),
                 task_id=payload.get("task_id"), approval_id=payload.get("held_task_id"),
                 dispatched_task_id=payload.get("dispatched_task_id"),
+                trace_id=event.trace_id, span_id=event.span_id,
             ))
             if turn.status == "pending" and payload.get("reply_to") == turn.request_id:
                 if payload.get("interrupted"):
@@ -214,6 +251,7 @@ def project_turn(turn: ChatTurn, event: NeuralEvent, graph: GraphStore, workspac
                 matched_rule=str(payload.get("matched_rule") or ""),
                 approval_kind=kind,
                 allow_session_grant=bool(payload.get("allow_session_grant", False)),
+                trace_id=event.trace_id, span_id=event.span_id,
             ))
         case EventKind.SPINAL_RELEASED:
             for approval in turn.approvals:

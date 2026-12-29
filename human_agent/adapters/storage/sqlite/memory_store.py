@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import sqlite3
 from collections.abc import Collection
 from datetime import datetime, timedelta, timezone
@@ -98,7 +97,19 @@ CREATE TABLE IF NOT EXISTS memory_edges (
 );
 """
 
-_WEB_UUID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}")
+_LOWER_HEX = frozenset("0123456789abcdef")
+_UUID4_VARIANT = frozenset("89ab")
+
+
+def _is_web_uuid4(value: str) -> bool:
+    if len(value) != 36:
+        return False
+    if value[8] != "-" or value[13] != "-" or value[18] != "-" or value[23] != "-":
+        return False
+    if value[14] != "4" or value[19] not in _UUID4_VARIANT:
+        return False
+    hex_chars = value[:8] + value[9:13] + value[14:18] + value[19:23] + value[24:]
+    return all(ch in _LOWER_HEX for ch in hex_chars)
 _MEMORY_KEYS = {"episodes": "episode_id", "topics": "topic_id", "edges": "edge_id", "nodes": "node_id"}
 _SESSION_EDGES = """
     namespace = 'global' AND (
@@ -291,7 +302,7 @@ class SQLiteMemoryStore:
                   AND instr(topic_id, session_id || '::') = 1
             """)
             missing = {sid for sid, rid in rows
-                       if sid not in sessions and _WEB_UUID.fullmatch(sid) and _WEB_UUID.fullmatch(rid)}
+                       if sid not in sessions and _is_web_uuid4(sid) and _is_web_uuid4(rid)}
             for sid in missing:
                 self._conn.execute("""INSERT OR IGNORE INTO hidden_memory SELECT 'topics', topic_id FROM memory_topics
                     WHERE namespace = 'global' AND instr(topic_id, ? || '::') = 1""", (sid,))

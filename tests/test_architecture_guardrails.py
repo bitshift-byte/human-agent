@@ -101,10 +101,14 @@ class TestArchitectureGuardrails(unittest.TestCase):
         )
 
     def test_god_file_line_budgets(self) -> None:
-        """Prevent regression back into monolithic supervisor or HTTP server files."""
+        """Prevent regression back into monolithic supervisor, memory, orchestration, bootstrap, or HTTP server files."""
         budgets = {
             "human_agent/core/supervisor/brain_loop.py": 1100,
             "human_agent/dashboard/api/server.py": 750,
+            "human_agent/core/memory/engine.py": 1500,
+            "human_agent/core/orchestration/cerebellum.py": 900,
+            "human_agent/core/supervisor/dispatch_coordinator.py": 950,
+            "human_agent/bootstrap/app.py": 680,
         }
         for rel, limit in budgets.items():
             line_count = len((REPO_ROOT / rel).read_text(encoding="utf-8").splitlines())
@@ -142,6 +146,31 @@ class TestArchitectureGuardrails(unittest.TestCase):
             violations,
             [],
             "Silent broad exception handler detected:\n" + "\n".join(violations),
+        )
+
+    def test_zero_regex_across_entire_package(self) -> None:
+        """Entire `human_agent/` package must never import `re` or use regex `pattern=`."""
+        violations: list[str] = []
+        for py_file in sorted(PKG_ROOT.rglob("*.py")):
+            tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
+            rel = py_file.relative_to(REPO_ROOT)
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Import):
+                    for alias in node.names:
+                        if alias.name == "re" or alias.name.startswith("re."):
+                            violations.append(f"{rel}:{node.lineno}: forbidden 'import {alias.name}'")
+                elif isinstance(node, ast.ImportFrom) and node.module:
+                    if node.module == "re" or node.module.startswith("re."):
+                        violations.append(f"{rel}:{node.lineno}: forbidden 'from {node.module} import ...'")
+                elif isinstance(node, ast.Call):
+                    for kw in node.keywords:
+                        if kw.arg == "pattern":
+                            violations.append(f"{rel}:{node.lineno}: forbidden regex keyword 'pattern='")
+
+        self.assertEqual(
+            violations,
+            [],
+            "Zero-regex architecture guardrail violation:\n" + "\n".join(violations),
         )
 
 

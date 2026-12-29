@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
@@ -17,8 +16,25 @@ def is_short_ascii_cue(cue: str) -> bool:
     return 0 < len(cue) <= 2 and cue.isascii() and cue.isalpha()
 
 
+_ASCII_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz")
+
+
 def short_ascii_cues(text: str) -> set[str]:
-    return set(re.findall(r"(?<![a-z])[a-z]{1,2}(?![a-z])", text.lower()))
+    lower = text.lower()
+    cues: set[str] = set()
+    i = 0
+    n = len(lower)
+    while i < n:
+        if lower[i] in _ASCII_LOWER:
+            j = i + 1
+            while j < n and lower[j] in _ASCII_LOWER:
+                j += 1
+            if j - i <= 2:
+                cues.add(lower[i:j])
+            i = j
+        else:
+            i += 1
+    return cues
 
 
 class NeuronType(str, Enum):

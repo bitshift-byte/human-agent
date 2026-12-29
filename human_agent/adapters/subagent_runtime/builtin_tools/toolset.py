@@ -6,7 +6,6 @@ import base64
 import binascii
 import hashlib
 import os
-import re
 import shutil
 import stat
 import subprocess
@@ -20,7 +19,7 @@ from typing import Any, Literal
 from langchain_core.tools import ToolException, tool
 
 from human_agent.adapters.verified_delivery import active_draft
-from human_agent.contracts import VerifiedFile
+from human_agent.contracts import MountSpec, VerifiedFile
 from human_agent.ports import CommandSandboxPort
 
 from ..command_sandbox import (
@@ -42,55 +41,21 @@ _FILE_TYPES = {
     "typescript": ("ts", "tsx", "mts", "cts"), "js": ("js", "jsx", "mjs", "cjs"),
     "md": ("md", "markdown"), "markdown": ("md", "markdown"),
 }
-_PYTHON_SEARCH = """
-import re
-import sys
-from pathlib import Path
-from threading import Lock
+def _is_valid_extension(extension: str) -> bool:
+    return (
+        1 <= len(extension) <= 16
+        and extension.isascii()
+        and extension.isalnum()
+        and extension == extension.lower()
+    )
 
-pattern = re.compile(sys.argv[1], re.IGNORECASE)
-target = Path(sys.argv[2])
-context = int(sys.argv[3])
-extensions = sys.argv[4].split(",") if sys.argv[4] else []
-files = [target] if target.is_file() else sorted(target.rglob("*"))
-hits = 0
-for path in files:
-    if not path.is_file() or path.stat().st_size > 2 * 1024 * 1024:
-        continue
-    if extensions and path.suffix.lower().lstrip(".") not in extensions:
-        continue
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except (OSError, UnicodeError):
-        continue
-    matched = []
-    for index, line in enumerate(lines):
-        if pattern.search(line):
-            matched.append(index)
-            hits += 1
-            if hits >= 30:
-                break
-    shown = {line for index in matched for line in range(max(0, index-context), min(len(lines), index+context+1))}
-    for index in sorted(shown):
-        separator = ":" if index in matched else "-"
-        print(f"{path}{separator}{index + 1}{separator} {lines[index][:240]}")
-    if hits >= 30:
-        break
-sys.exit(0 if hits else 1)
-"""
-
-
-import time
 
 def _search_in_process(
     workspace: WorkspaceFiles, relative: Path, pattern: str,
     extensions: tuple[str, ...], context: int, *, deadline_s: float = 8.0,
 ) -> str:
-    """Fast zero-copy workspace regex search preserving all WorkspaceFiles boundaries."""
-    try:
-        compiled = re.compile(pattern, re.IGNORECASE)
-    except re.error as exc:
-        raise ToolException(f"搜索表达式无效：{exc}") from exc
+    """Fast zero-copy case-insensitive substring workspace search preserving WorkspaceFiles boundaries."""
+    needle = pattern.casefold()
     deadline = time.monotonic() + deadline_s
     ext_set = {ext.lower().lstrip(".") for ext in extensions if ext}
     candidates: list[Path] = []
@@ -103,7 +68,7 @@ def _search_in_process(
         visited_entries = 0
         while pending:
             if time.monotonic() > deadline:
-                raise ToolException("文件搜索超时，请缩小目录范围或简化搜索表达式。")
+                raise ToolException("文件搜索超时，请缩小目录范围或简化搜索词。")
             directory = pending.pop()
             items = entries if directory == relative else workspace.entries(directory)
             visited_entries += len(items)
@@ -128,7 +93,7 @@ def _search_in_process(
     out_lines: list[str] = []
     for path in sorted(candidates):
         if time.monotonic() > deadline:
-            raise ToolException("文件搜索超时，请缩小目录范围或简化搜索表达式。")
+            raise ToolException("文件搜索超时，请缩小目录范围或简化搜索词。")
         if ext_set and path.suffix.lower().lstrip(".") not in ext_set:
             continue
         try:
@@ -141,7 +106,7 @@ def _search_in_process(
             continue
         matched: list[int] = []
         for index, line in enumerate(lines):
-            if compiled.search(line):
+            if needle in line.casefold():
                 matched.append(index)
                 hits += 1
                 if hits >= 30:
@@ -198,15 +163,48 @@ def build_workspace_tools(
     rollback_store: WorkspaceRollbackStore | None = None,
     rollback_task_id: str | None = None,
     alias_roots: Collection[Path] = (),
+    allowed_files: Collection[Path] | None = None,
+    extra_mounts: Collection[MountSpec] = (),
 ) -> list[Any]:
     """Bind tools to a workspace and the current ticket's capability checks."""
-    workspace = WorkspaceFiles(workspace_dir, protected_paths, write_roots=write_roots, alias_roots=alias_roots)
+    workspace = WorkspaceFiles(
+        workspace_dir, protected_paths, write_roots=write_roots, alias_roots=alias_roots,
+        allowed_files=allowed_files,
+    )
     artifacts = WorkspaceFiles(artifacts_dir) if artifacts_dir is not None else None
+    mount_entries: list[tuple[str, MountSpec, WorkspaceFiles]] = []
+    for mount in extra_mounts:
+        m_root = Path(mount.path).resolve()
+        m_alias = (mount.alias or m_root.name).strip("/")
+        m_allowed = tuple(Path(p) for p in mount.allowed_files) if mount.allowed_files else None
+        m_files = WorkspaceFiles(
+            m_root, protected_paths,
+            write_roots=None if mount.mode == "rw" else (),
+            allowed_files=m_allowed,
+        )
+        mount_entries.append((m_alias, mount, m_files))
+        if m_alias == "artifacts" and artifacts is None and mount.mode == "rw":
+            artifacts = m_files
     web_urls = set(explicit_web_urls(allowed_web_urls))
     edit_lock = Lock()
     draft = active_draft.get()
 
     def location(value: str) -> tuple[WorkspaceFiles, Path]:
+        raw = value.strip()
+        if raw.startswith("@mount/"):
+            rest = raw.removeprefix("@mount/")
+            alias_name, _, sub = rest.partition("/")
+            for m_alias, _, m_files in mount_entries:
+                if m_alias == alias_name:
+                    return m_files, m_files.relative_path(sub or ".")
+            raise WorkspaceBoundaryError(f"未挂载的外部别名：@mount/{alias_name}")
+        candidate = Path(raw)
+        if candidate.is_absolute():
+            resolved = candidate.resolve()
+            for _, _, m_files in mount_entries:
+                if resolved.is_relative_to(m_files.root):
+                    rel = resolved.relative_to(m_files.root)
+                    return m_files, m_files.relative_path(rel.as_posix() or ".")
         relative = workspace.relative_path(value)
         if artifacts is not None:
             for prefix in (Path("data/artifacts"), Path("data/logs")):
@@ -220,11 +218,11 @@ def build_workspace_tools(
         """列出工作区子目录中的可访问文件和文件夹。max_depth 可填 1~3 以一次查看目录树。"""
         depth = max(1, min(3, int(max_depth)))
         try:
-            relative = workspace.relative_path(rel_path)
+            target_ws, relative = location(rel_path)
             try:
-                entries = workspace.entries(relative)
+                entries = target_ws.entries(relative)
             except NotADirectoryError:
-                with workspace.open_file(relative) as stream:
+                with target_ws.open_file(relative) as stream:
                     return f"{rel_path} 是单个文件（{os.fstat(stream.fileno()).st_size} bytes）"
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
@@ -232,8 +230,13 @@ def build_workspace_tools(
             return f"目录不存在: {rel_path}"
         except OSError as exc:
             raise ToolException("无法访问指定工作区目录。") from exc
+        mount_hint_rows = [
+            f"[MOUNT {m.mode}] @mount/{m_alias} -> {m.path}"
+            for m_alias, m, _ in mount_entries
+        ] if target_ws is workspace and relative == Path(".") else []
         if depth == 1:
             rows = [f"[{'DIR ' if stat.S_ISDIR(info.st_mode) else 'FILE'}] {path}" for path, info in entries[:120]]
+            rows.extend(mount_hint_rows)
             return "\n".join(rows) or "（空目录）"
         rows: list[str] = []
         queue: list[tuple[int, list[tuple[Path, os.stat_result]]]] = [(1, entries)]
@@ -252,10 +255,11 @@ def build_workspace_tools(
                     ):
                         continue
                     try:
-                        sub_entries = workspace.entries(path)
+                        sub_entries = target_ws.entries(path)
                     except (OSError, WorkspaceBoundaryError):
                         continue
                     queue.append((level + 1, sub_entries))
+        rows.extend(mount_hint_rows)
         return "\n".join(rows) or "（空目录）"
 
     @tool
@@ -265,13 +269,13 @@ def build_workspace_tools(
             raise ToolException("搜索表达式为空、包含无效字符或超过长度限制。")
         raw_ext = (file_type or "").strip().lower().lstrip("*").lstrip(".")
         extension = _FILE_TYPE_ALIASES.get(raw_ext, raw_ext)
-        if extension and not re.fullmatch(r"[a-z0-9]{1,16}", extension):
+        if extension and not _is_valid_extension(extension):
             raise ToolException("上下文行数或文件类型无效。")
         context = max(0, min(5, int(context)))
         extensions = _FILE_TYPES.get(extension, (extension,)) if extension else ()
         try:
-            relative = workspace.relative_path(rel_path)
-            return _search_in_process(workspace, relative, pattern, extensions, context)
+            target_ws, relative = location(rel_path)
+            return _search_in_process(target_ws, relative, pattern, extensions, context)
         except WorkspaceBoundaryError as exc:
             raise ToolException(str(exc)) from exc
         except OSError as exc:
@@ -418,9 +422,12 @@ def build_workspace_tools(
                 message = allowed if isinstance(allowed, str) and allowed else "本工单未授权执行此命令。"
                 return command_refusal(command, message)
         if command_sandbox is not None:
-            if command_timeout_s is None:
-                return command_sandbox.execute(workspace, command)
-            return command_sandbox.execute(workspace, command, timeout_s=command_timeout_s)
+            kwargs: dict[str, Any] = {}
+            if command_timeout_s is not None:
+                kwargs["timeout_s"] = command_timeout_s
+            if extra_mounts:
+                kwargs["mounts"] = tuple(extra_mounts)
+            return command_sandbox.execute(workspace, command, **kwargs)
         return execute_workspace_command(workspace, command, timeout_s=command_timeout_s)
 
     @tool

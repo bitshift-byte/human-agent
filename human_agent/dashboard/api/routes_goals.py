@@ -105,6 +105,13 @@ async def handle_goal_routes(
             )
             if server._brain.goals and server._brain.goals.decisions:
                 snapshot = await asyncio.to_thread(server._brain.goals.decisions.view, sessions[0])
+                growth = snapshot.get("global_growth") or {}
+                if growth.get("enabled") and growth.get("cohort"):
+                    metrics["learning"] = {
+                        "cohort": growth["cohort"],
+                        "observed_at": growth["observed_at"],
+                        "windows": growth["experience"]["windows"],
+                    }
                 metrics["phase6"] = {k: snapshot[k] for k in ("calibration", "enabled", "training")}
                 for k in ("facts", "previews", "nights", "candidates"):
                     metrics["phase6"][k] = len(snapshot[k])
@@ -159,7 +166,6 @@ async def _decision_request(
                 manager.decisions.view, session,
                 as_of=int(as_of) if as_of is not None else None, **opts,
             )
-            view["enhanced"] = bool(manager.review and manager.review.verifier.enhanced)
             await send_json(writer, 200, view)
         elif method == "POST" and path.startswith("/api/decisions/"):
             action = path.removeprefix("/api/decisions/")

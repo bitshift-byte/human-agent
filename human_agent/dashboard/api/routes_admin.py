@@ -7,7 +7,6 @@ import hmac
 import json
 import logging
 import os
-import re
 import subprocess
 import time
 from dataclasses import asdict
@@ -16,11 +15,14 @@ from urllib.parse import unquote
 
 from human_agent.contracts import (
     DEFAULT_SESSION_ID,
+    EventKind,
     FeedbackVerdict,
     IMChannelConfig,
     MCPServerConfig,
+    NeuralEvent,
     ObservationSourceKind,
     ProactiveMode,
+    SignalLamp,
     UserScheduleSpec,
     utc_now_iso,
 )
@@ -29,8 +31,10 @@ from human_agent.core.proactive import ProspectiveTracker
 from human_agent.ports import CredentialStoreError
 
 from .http_transport import is_identifier, send_json, serve_sse
+from .routes_a2a import handle_peer_admin_routes
 from .proactive import workbench
 from .specialist_growth import specialist_growth_request
+from .traces import handle_trace_routes
 
 if TYPE_CHECKING:
     from .server import DashboardServer
@@ -145,6 +149,9 @@ async def handle_admin_routes(
                 await send_json(writer, 202, {"observation_id": observation.observation_id})
         return True
 
+    if await handle_trace_routes(server, writer, method, path, query):
+        return True
+
     if path == "/api/organs/growth":
         code, result = specialist_growth_request(server._brain, method, data)
         await send_json(writer, code, result)
@@ -152,6 +159,10 @@ async def handle_admin_routes(
 
     if path == "/api/learning":
         await _learning_request(server, writer, method, query, data)
+        return True
+
+    if path == "/api/feedback":
+        await _feedback_request(server, writer, method, data)
         return True
 
     if path == "/api/proactive" or path.startswith("/api/proactive/"):
@@ -269,8 +280,7 @@ async def handle_admin_routes(
         await _im_request(server, writer, method, path, headers, data)
         return True
 
-    if method == "GET" and path == "/api/peers":
-        await send_json(writer, 200, server._brain.get_status_snapshot()["peer_space"])
+    if await handle_peer_admin_routes(server, writer, method, path, query, data):
         return True
 
     if path == "/api/collab/plans" or path.startswith("/api/collab/plans/"):
@@ -341,7 +351,7 @@ async def _collab_request(
             await send_json(writer, 400, {"error": "无效的会话编号"})
             return
         raw_limit = query.get("limit", ["20"])[0]
-        if not re.fullmatch(r"[0-9]{1,3}", raw_limit):
+        if not (1 <= len(raw_limit) <= 3 and raw_limit.isascii() and raw_limit.isdecimal()):
             await send_json(writer, 400, {"error": "无效的数量限制"})
             return
         plans = server._proprioception.list_plans(session_id=raw_session or None, limit=int(raw_limit))
@@ -483,7 +493,11 @@ async def _organ_request(
                 content, revision = data.get("memory_markdown"), data.get("expected_revision")
                 if set(data) - {"memory_markdown", "expected_revision"} or not isinstance(content, str):
                     raise ValueError("请提供专员记忆 Markdown。")
-                if revision is not None and (not isinstance(revision, str) or not re.fullmatch(r"[0-9a-f]{64}", revision)):
+                if revision is not None and (
+                    not isinstance(revision, str)
+                    or len(revision) != 64
+                    or any(ch not in "0123456789abcdef" for ch in revision)
+                ):
                     raise ValueError("记忆修订编号无效。")
                 await asyncio.to_thread(manager.write_memory, parts[0], content, expected_revision=revision)
             else:
@@ -813,6 +827,88 @@ async def _learning_request(
         "habits": habits, "routing": task.routing,
         "report": server._history.report_experience(manager.project, session) if reports else None,
         "acceptance": task.acceptance, "skill_match": task.skill_match,
+    })
+
+
+async def _feedback_request(
+    server: DashboardServer, writer: asyncio.StreamWriter, method: str, data: dict[str, Any],
+) -> None:
+    if method != "POST":
+        await send_json(writer, 405, {"error": "请用 POST 提交反馈。"})
+        return
+    session_id = data.get("session_id")
+    request_id = data.get("request_id")
+    task_id = data.get("task_id")
+    polarity = data.get("polarity")
+    habit_id = data.get("habit_id")
+    note = data.get("note")
+    if not is_identifier(session_id) or not is_identifier(request_id):
+        await send_json(writer, 400, {"error": "需要有效的会话和消息编号。"})
+        return
+    if task_id is not None and not is_identifier(task_id):
+        await send_json(writer, 400, {"error": "无效的任务编号。"})
+        return
+    if polarity not in ("positive", "negative"):
+        await send_json(writer, 400, {"error": "polarity 必须是 positive 或 negative。"})
+        return
+    if habit_id is not None and (not isinstance(habit_id, str) or not 0 < len(habit_id) <= 512):
+        await send_json(writer, 400, {"error": "无效的规则编号。"})
+        return
+    if note is not None and not isinstance(note, str):
+        await send_json(writer, 400, {"error": "note 须为字符串。"})
+        return
+    turn = server._history.get_turn(session_id, request_id) if server._history else None
+    if turn is None:
+        await send_json(writer, 404, {"error": "找不到对应的对话轮次。"})
+        return
+    if task_id is not None:
+        targets = [task for task in turn.tasks if task.task_id == task_id]
+        if not targets:
+            await send_json(writer, 404, {"error": "当前轮次中找不到这项任务。"})
+            return
+    else:
+        targets = [task for task in turn.tasks if task.status == "completed"]
+    outcome = "accepted" if polarity == "positive" else "corrected"
+    updated_habits: list[dict[str, str]] = []
+    skipped_habits: list[dict[str, str]] = []
+    for task in targets:
+        if task.status != "completed":
+            skipped_habits.append({"task_id": task.task_id, "reason": "task_not_completed"})
+            continue
+        for row in server._brain.task_experience(task.task_id):
+            hid = str(row.get("habit_id") or "")
+            if not hid or (habit_id is not None and hid != habit_id):
+                continue
+            if not row.get("reviewable"):
+                skipped_habits.append({"task_id": task.task_id, "habit_id": hid, "reason": "not_reviewable"})
+                continue
+            if server._brain.review_habit(task.task_id, hid, outcome):
+                updated_habits.append({"task_id": task.task_id, "habit_id": hid})
+            else:
+                skipped_habits.append({"task_id": task.task_id, "habit_id": hid, "reason": "conflict"})
+    has_note = bool(note and note.strip())
+    server._bus.emit_nowait(NeuralEvent(
+        EventKind.SYNAPSE_UPDATED,
+        SignalLamp.GREEN if polarity == "positive" else SignalLamp.YELLOW,
+        "user_feedback",
+        {
+            "reason": "user_feedback",
+            "session_id": session_id,
+            "request_id": request_id,
+            "task_id": task_id or "",
+            "polarity": polarity,
+            "outcome": outcome,
+            "updated_count": len(updated_habits),
+            "has_note": has_note,
+        },
+    ))
+    await send_json(writer, 200, {
+        "ok": True,
+        "polarity": polarity,
+        "outcome": outcome,
+        "task_ids": [t.task_id for t in targets],
+        "updated_habits": updated_habits,
+        "skipped_habits": skipped_habits,
     })
 
 

@@ -4,10 +4,10 @@ from __future__ import annotations
 
 import ast
 import csv
+import fnmatch
 import io
 import json
 import math
-import re
 from collections.abc import Sequence
 from typing import Any
 
@@ -18,6 +18,40 @@ from human_agent.contracts import (
     VerificationContract,
 )
 from human_agent.ports import DomainVerifierPack
+
+
+def _match_text_spec(spec: str, text: str) -> bool:
+    """Match a literal substring or line-oriented glob pattern without regex."""
+    if not spec:
+        return False
+    if "*" in spec or "?" in spec:
+        return any(fnmatch.fnmatchcase(line, spec) for line in text.splitlines()) or fnmatch.fnmatchcase(text, spec)
+    return spec in text
+
+
+def _extract_labeled_numbers(label: str, text: str) -> list[str]:
+    """Find numbers immediately following `label` (optional colon/space separator)."""
+    found: list[str] = []
+    start = 0
+    while True:
+        idx = text.find(label, start)
+        if idx == -1:
+            break
+        pos = idx + len(label)
+        while pos < len(text) and text[pos] in " \t:：=¥￥$":
+            pos += 1
+        num_start = pos
+        if pos < len(text) and text[pos] in "+-":
+            pos += 1
+        has_digit = False
+        while pos < len(text) and (text[pos].isdigit() or text[pos] in ",."):
+            if text[pos].isdigit():
+                has_digit = True
+            pos += 1
+        if has_digit:
+            found.append(text[num_start:pos].rstrip(".,"))
+        start = idx + len(label)
+    return found
 
 
 def _eval_rule(
@@ -58,23 +92,19 @@ def _eval_rule(
             return ok, f"行数范围检查（实际 {count} 行，期望 {expected}）。"
         return None, "line_count 规则缺少有效 expected。"
 
-    if kind == "regex_match":
-        if not rule.pattern:
-            return None, "regex_match 规则缺少 pattern。"
-        try:
-            hit = re.search(rule.pattern, text, re.M) is not None
-        except re.error as exc:
-            return None, f"无效正则：{exc}"
-        return hit, "已命中要求模式。" if hit else f"未命中要求模式：{rule.pattern}"
+    if kind in ("text_contains", "regex_match"):
+        spec = rule.pattern or (str(rule.expected) if rule.expected is not None else "")
+        if not spec:
+            return None, f"{kind} 规则缺少匹配目标。"
+        hit = _match_text_spec(spec, text)
+        return hit, "已命中要求内容。" if hit else f"未命中要求内容：{spec}"
 
-    if kind == "regex_forbid":
-        if not rule.pattern:
-            return None, "regex_forbid 规则缺少 pattern。"
-        try:
-            hit = re.search(rule.pattern, text, re.M) is not None
-        except re.error as exc:
-            return None, f"无效正则：{exc}"
-        return not hit, "未发现禁用模式。" if not hit else f"命中了禁用模式：{rule.pattern}"
+    if kind in ("text_forbid", "regex_forbid"):
+        spec = rule.pattern or (str(rule.expected) if rule.expected is not None else "")
+        if not spec:
+            return None, f"{kind} 规则缺少禁用目标。"
+        hit = _match_text_spec(spec, text)
+        return not hit, "未发现禁用内容。" if not hit else f"命中了禁用内容：{spec}"
 
     if kind == "json_keys":
         try:
@@ -130,16 +160,11 @@ def _eval_rule(
 
     if kind == "numeric_tolerance":
         if not rule.pattern or rule.expected is None:
-            return None, "numeric_tolerance 规则缺少 pattern 或 expected。"
-        try:
-            matches = re.findall(rule.pattern, text, re.M)
-        except re.error as exc:
-            return None, f"无效正则：{exc}"
+            return None, "numeric_tolerance 规则缺少定位标签或 expected。"
+        matches = _extract_labeled_numbers(rule.pattern, text)
         if len(matches) != 1:
             return None, f"数值定位不唯一（命中 {len(matches)} 处）。"
         raw = matches[0]
-        if isinstance(raw, tuple):
-            raw = next((g for g in raw if g), "")
         try:
             actual = float(str(raw).replace(",", "").strip())
             expected_val = float(rule.expected)
@@ -154,18 +179,9 @@ def _eval_rule(
     if kind == "source_contains":
         if not sources or rule.target not in sources:
             return None, f"缺少授权来源：{rule.target or '未指定'}"
-        needle = str(rule.expected or "")
+        needle = str(rule.expected or rule.pattern or "")
         if not needle:
-            if not rule.pattern:
-                return None, "source_contains 缺少 expected 或 pattern。"
-            found = re.findall(rule.pattern, text, re.M)
-            if not found:
-                return False, f"产物未命中来源比对模式：{rule.pattern}"
-            src_text = sources[rule.target]
-            missing = [m for m in found if (m if isinstance(m, str) else m[0]) not in src_text]
-            if missing:
-                return False, f"产物引用在来源 {rule.target} 中未找到：{missing[0]}"
-            return True, f"产物命中内容均可在来源 {rule.target} 中核实。"
+            return None, "source_contains 缺少 expected。"
         ok = needle in text and needle in sources[rule.target]
         return ok, "产物与授权来源均包含指定内容。" if ok else f"产物或来源 {rule.target} 缺少：{needle}"
 

@@ -1,4 +1,5 @@
 import { useState } from "react";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Button } from "@/components/ui/primitives";
 
 type Save = (action:string, data:Record<string,unknown>)=>Promise<boolean>;
@@ -69,6 +70,7 @@ export function Branches({plan}:{plan:Comparison}) {
 }
 
 export function Sources({view,goal,save}:{view:ExtendedView;goal?:Scope;save:Save}) {
+  const [revokeTarget,setRevokeTarget]=useState<ExtendedView["sources"][number]|null>(null);
   return <details className={card}>
     <summary className={"cursor-pointer "+heading}>自动观察 · {view.sources.filter(x=>x.status==="active").length} 个授权来源</summary>
     {goal && <form className="space-y-2" key={goal.id} onSubmit={async e=>{
@@ -95,8 +97,22 @@ export function Sources({view,goal,save}:{view:ExtendedView;goal?:Scope;save:Sav
     {view.sources.filter(s=>s.status!=="revoked").map(s=><div className={card} key={s.id}>
       <p>{s.goal_title??s.goal_id} · {s.path||"验收回执"} {s.path&&"第 "+s.first_line+"–"+s.last_line+" 行"} · {names[s.status]} · {s.count} 条</p>
       <p>核对于 {time(s.checked)}，到期于 {time(s.expires)}</p>
-      <Button size="xs" variant="ghost" onClick={()=>{if(window.confirm("撤回「"+(s.goal_title??s.goal_id)+"」的"+(s.path?s.path+" 第 "+s.first_line+"–"+s.last_line+" 行":"验收回执")+"并移除历次观察？相关预演和实验将停止使用。")) void save("revoke_source",{grant_id:s.id});}}>撤回来源</Button>
+      <Button size="xs" variant="ghost" onClick={()=>setRevokeTarget(s)}>撤回来源</Button>
     </div>)}
+    <ConfirmDialog
+      open={revokeTarget !== null}
+      onOpenChange={(open)=>{ if(!open) setRevokeTarget(null); }}
+      title="撤回授权来源"
+      description={revokeTarget ? "撤回「"+(revokeTarget.goal_title??revokeTarget.goal_id)+"」的"+(revokeTarget.path?revokeTarget.path+" 第 "+revokeTarget.first_line+"–"+revokeTarget.last_line+" 行":"验收回执")+"并移除历次观察？相关预演和实验将停止使用。" : ""}
+      confirmLabel="撤回来源"
+      tone="danger"
+      onConfirm={()=>{
+        if(!revokeTarget) return;
+        const id = revokeTarget.id;
+        setRevokeTarget(null);
+        void save("revoke_source",{grant_id:id});
+      }}
+    />
   </details>;
 }
 

@@ -66,6 +66,10 @@ class SpinalGuard:
             verdict = SafetyVerdict(False, "批准后会调用已配置的外部 MCP 工具执行操作。", rule)
         elif rule == "organ_extra_tool_approval":
             verdict = SafetyVerdict(False, "这个专员的配置要求在使用该工具前进行人工审批。", rule)
+        elif rule == "external_directory_read":
+            verdict = SafetyVerdict(False, "批准后仅本次任务可只读访问该工作区外路径，不会修改其中文件。", rule)
+        elif rule == "external_directory_write":
+            verdict = SafetyVerdict(False, "批准后本会话可在隔离工作树中修改该工作区外项目，合并前仍需审批 Diff。", rule)
         elif verdict.allowed and ticket.peer_capability is not None:
             verdict = SafetyVerdict(False, "批准后会把下方工单发送给共享空间里的同伴。", "peer_consultation")
         elif verdict.allowed and self._approval_mode == ApprovalMode.UNTRUSTED and rule in {"workspace_write", "shell_command"}:

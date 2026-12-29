@@ -15,7 +15,7 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from uuid import uuid4
 
-from human_agent.contracts import CommandArtifact
+from human_agent.contracts import CommandArtifact, MountSpec
 from human_agent.ports import CommandWorkspace
 
 from .command_support import MAX_CAPTURE_BYTES, command_receipt, command_refusal, invalid_request
@@ -56,45 +56,70 @@ def _quoted(path: Path | str) -> str:
     return json.dumps(os.fspath(path), ensure_ascii=False)
 
 
-def _resolve_sandbox_python() -> tuple[Path, list[Path]]:
-    """Resolve optional read-only HUMAN_AGENT_SANDBOX_PYTHON venv interpreter."""
+def _resolve_sandbox_python(target_root: Path | None = None) -> tuple[Path, list[Path]]:
+    """Resolve optional read-only HUMAN_AGENT_SANDBOX_PYTHON or target project .venv interpreter."""
+    candidates: list[Path] = []
     configured = os.environ.get("HUMAN_AGENT_SANDBOX_PYTHON", "").strip()
     if configured:
-        candidate = Path(configured)
-        if candidate.is_file() and os.access(candidate, os.X_OK):
-            extra: list[Path] = []
-            venv_root = candidate.parent.parent
-            if venv_root != Path("/") and venv_root != Path.home():
-                extra.append(venv_root.resolve())
-            resolved = candidate.resolve()
-            base_root = resolved.parent.parent
-            if base_root != Path("/") and base_root != Path.home() and base_root not in extra:
-                extra.append(base_root)
-            return candidate, extra
+        candidates.append(Path(configured))
+    if target_root is not None:
+        for venv_name in (".venv", "venv"):
+            candidates.append(target_root / venv_name / "bin" / "python3")
+            candidates.append(target_root / venv_name / "bin" / "python")
+    for candidate in candidates:
+        try:
+            if not candidate.is_file() or not os.access(candidate, os.X_OK):
+                continue
+        except OSError:
+            continue
+        extra: list[Path] = []
+        venv_root = candidate.parent.parent
+        if venv_root != Path("/") and venv_root != Path.home():
+            extra.append(venv_root.resolve())
+        resolved = candidate.resolve()
+        base_root = resolved.parent.parent
+        if base_root != Path("/") and base_root != Path.home() and base_root not in extra:
+            extra.append(base_root)
+        return candidate, extra
     return Path(sys._base_executable).resolve(), []
 
 
-def _mac_profile(snapshot: Path, scratch: Path, *, allow_write: bool, extra_reads: Collection[Path] = ()) -> str:
+def _mac_profile(
+    snapshot: Path,
+    scratch: Path,
+    *,
+    allow_write: bool,
+    extra_reads: Collection[Path] = (),
+    mounts: Collection[MountSpec] = (),
+    extra_denies: Collection[Path] = (),
+) -> str:
     python = Path(sys._base_executable).resolve()
     base = Path(sys.base_prefix).resolve()
     runtime = base if base.parent != base and base != Path.home() and not base.is_relative_to(snapshot) else python.parent
     filtered_extra = [p.resolve() for p in extra_reads if p != Path("/") and not p.resolve().is_relative_to(snapshot)]
-    readable = (*map(Path, _MAC_RUNTIME), runtime, *filtered_extra, snapshot, scratch)
+    mount_reads = [Path(m.path).resolve() for m in mounts if Path(m.path).exists()]
+    mount_writes = [Path(m.path).resolve() for m in mounts if m.mode == "rw" and Path(m.path).exists()]
+    readable = (*map(Path, _MAC_RUNTIME), runtime, *filtered_extra, *mount_reads, snapshot, scratch)
     reads = " ".join(f"(subpath {_quoted(path)})" for path in readable)
-    parents = sorted({str(parent) for path in (*readable, *extra_reads) for parent in path.parents})
+    parents = sorted({str(parent) for path in (*readable, *extra_reads, *mount_reads) for parent in path.parents})
     metadata = " ".join(f"(literal {_quoted(path)})" for path in parents)
     tmp_alias = ' (literal "/tmp") (literal "/private/tmp")' if any(
-        str(p).startswith("/private/tmp/") or str(p).startswith("/tmp/") for p in extra_reads
+        str(p).startswith("/private/tmp/") or str(p).startswith("/tmp/") for p in (*extra_reads, *mount_reads)
     ) else ""
-    writes = f"(subpath {_quoted(scratch)})"
+    writes = " ".join(f"(subpath {_quoted(path)})" for path in (scratch, *mount_writes))
     if allow_write:
         writes += f" (subpath {_quoted(snapshot)})"
+    deny_extra = ""
+    if extra_denies:
+        deny_filters = " ".join(f"(subpath {_quoted(p)})" for p in sorted(set(extra_denies)))
+        deny_extra = f"\n        (deny file-read* file-write* {deny_filters})"
     return f"""
         (version 1)
         (deny default)
         (allow process-exec)
-        (deny process-fork)
+        (allow process-fork)
         (allow sysctl-read)
+        (allow signal (target same-sandbox))
         (allow signal (target self))
         (allow file-read-metadata {metadata} (literal "/private/var/select/developer_dir") (literal "/var/select/developer_dir"){tmp_alias})
         (allow file-read* {reads}{tmp_alias}
@@ -105,7 +130,7 @@ def _mac_profile(snapshot: Path, scratch: Path, *, allow_write: bool, extra_read
             (literal "/System/Volumes/Data"))
         (allow file-write* {writes} (literal "/dev/null"))
         (deny network*)
-        (deny file-read* file-write* (regex #"/(\\.git|\\.env[^/]*|\\.ssh|\\.aws|\\.docker|\\.netrc|\\.npmrc|[Kk]eychains|brain\\.db[^/]*)(/|$)"))
+        (deny file-read* file-write* (regex #"/(\\.git|\\.env[^/]*|\\.ssh|\\.aws|\\.docker|\\.netrc|\\.npmrc|[Kk]eychains|brain\\.db[^/]*|memory\\.db[^/]*|shadow\\.db[^/]*)(/|$)")){deny_extra}
     """
 
 
@@ -161,6 +186,43 @@ def _memory_exceeded(pgid: int) -> bool:
     return kib > _MAC_MEMORY_KIB
 
 
+def _kill_process_tree(root_pid: int) -> None:
+    """Terminate the sandbox process group and any descendant that detached via setsid."""
+    targets: set[int] = set()
+    try:
+        ps = subprocess.run(
+            ["/bin/ps", "-axo", "pid=,ppid=,pgid="],
+            capture_output=True, text=True, timeout=0.8, check=True,
+        )
+        children: dict[int, list[int]] = {}
+        for line in ps.stdout.splitlines():
+            parts = line.split()
+            if len(parts) != 3:
+                continue
+            try:
+                pid, ppid, pgid = int(parts[0]), int(parts[1]), int(parts[2])
+            except ValueError:
+                continue
+            children.setdefault(ppid, []).append(pid)
+            if pgid == root_pid:
+                targets.add(pid)
+        stack = [root_pid]
+        while stack:
+            current = stack.pop()
+            for child in children.get(current, ()):
+                if child not in targets:
+                    targets.add(child)
+                    stack.append(child)
+    except (OSError, subprocess.SubprocessError):
+        targets.add(root_pid)
+    with suppress(ProcessLookupError):
+        os.killpg(root_pid, signal.SIGKILL)
+    for pid in targets:
+        if pid != os.getpid():
+            with suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+
+
 def _run_posix(
     launch: list[str], cwd: Path, env: dict[str, str], timeout_s: int,
 ) -> tuple[bytes, int | None, str | None]:
@@ -197,8 +259,7 @@ def _run_posix(
         except subprocess.TimeoutExpired:
             stopped = "timeout"
         finally:
-            with suppress(ProcessLookupError):
-                os.killpg(process.pid, signal.SIGKILL)
+            _kill_process_tree(process.pid)
     return bytes(captured), status, stopped
 
 
@@ -232,6 +293,7 @@ class NativeOsSandboxBackend:
 
     def execute(
         self, workspace: CommandWorkspace, command: str, *, allow_write: bool = False, timeout_s: int = 15,
+        mounts: Collection[MountSpec] = (),
     ) -> tuple[str, CommandArtifact]:
         if invalid_request(command, timeout_s):
             return command_refusal(command, "命令或超时参数无效。")
@@ -244,25 +306,45 @@ class NativeOsSandboxBackend:
             available, detail = self.is_available()
         if not available:
             return command_refusal(command, detail)
+        from contextlib import nullcontext
+        use_direct_ro = (
+            sys.platform == "darwin"
+            and not allow_write
+            and getattr(workspace, "_allowed_files", None) is None
+            and hasattr(workspace, "root")
+            and Path(workspace.root).is_dir()
+        )
+        root_ctx = nullcontext(Path(workspace.root).resolve()) if use_direct_ro else workspace.snapshot()
+        extra_denies: list[Path] = []
+        if use_direct_ro:
+            private_parts = getattr(workspace, "_private_paths", ()) or ()
+            ws_root = Path(workspace.root).resolve()
+            for parts in private_parts:
+                if parts:
+                    candidate = ws_root.joinpath(*parts)
+                    extra_denies.append(candidate)
         try:
-            with workspace.snapshot() as snapshot, TemporaryDirectory(prefix="human-agent-command-") as temporary:
+            with root_ctx as snapshot, TemporaryDirectory(prefix="human-agent-command-") as temporary:
                 scratch = Path(temporary).resolve()
                 if sys.platform == "win32":
                     from .windows_native import run
-                    return run(snapshot, scratch, command, allow_write=allow_write, timeout_s=timeout_s)
+                    return run(snapshot, scratch, command, allow_write=allow_write, timeout_s=timeout_s, mounts=mounts)
                 marker = "human-agent-started-" + uuid4().hex
                 shell = ["/bin/sh", "-c", _SHELL_ENTRY, "human-agent", marker, command]
-                sandbox_python, extra_reads = _resolve_sandbox_python()
+                sandbox_python, extra_reads = _resolve_sandbox_python(Path(workspace.root).resolve())
                 if sys.platform == "darwin":
                     launch = [
                         str(_SEATBELT), "-p",
-                        _mac_profile(snapshot, scratch, allow_write=allow_write, extra_reads=extra_reads),
+                        _mac_profile(
+                            snapshot, scratch, allow_write=allow_write,
+                            extra_reads=extra_reads, mounts=mounts, extra_denies=extra_denies,
+                        ),
                         *shell,
                     ]
                 else:
                     from .linux_native import command_line
                     assert bwrap is not None
-                    launch = command_line(bwrap, snapshot, scratch, shell, allow_write=allow_write)
+                    launch = command_line(bwrap, snapshot, scratch, shell, allow_write=allow_write, mounts=mounts)
                 python = Path(sys._base_executable).resolve()
                 path_entries = [str(sandbox_python.parent)]
                 if str(python.parent) not in path_entries:
@@ -289,11 +371,6 @@ class NativeOsSandboxBackend:
             return command_refusal(command, f"原生命令隔离启动失败。{text[:320]}")
         if stopped == "memory":
             return command_receipt("native", command, "达到原生隔离内存上限，已终止进程组。", -signal.SIGKILL)
-        if sys.platform == "darwin" and status not in (0, None) and "fork: Operation not permitted" in stdout:
-            stdout += (
-                "\n[提示：原生沙箱禁止子进程 fork，请改用单条直接命令（例如 python3 -m unittest <测试模块>），"
-                "不要用 &&、| 或 ; 拼接。]"
-            )
         if _looks_like_offline_failure(command, status, stdout):
             stdout += (
                 "\n[提示：命令沙箱默认断网、环境变量已清空且 HOME 为临时目录，无法访问外网或读取宿主机真实代理/配置。"

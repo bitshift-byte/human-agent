@@ -4,19 +4,27 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from pathlib import Path
 from threading import RLock
 from urllib.parse import urlsplit
 
 from human_agent.contracts import MCPServerConfig, utc_now_iso
 
-_SERVER_ID = re.compile(r"^[a-z][a-z0-9_-]{0,47}$")
+_LOWER_ALPHA = frozenset("abcdefghijklmnopqrstuvwxyz")
+_SERVER_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+
+
+def _is_valid_server_id(sid: str) -> bool:
+    return (
+        1 <= len(sid) <= 48
+        and sid[0] in _LOWER_ALPHA
+        and all(ch in _SERVER_ID_CHARS for ch in sid[1:])
+    )
 
 
 def validate_server_config(config: MCPServerConfig) -> MCPServerConfig:
     sid = config.server_id.strip()
-    if not _SERVER_ID.fullmatch(sid):
+    if not _is_valid_server_id(sid):
         raise ValueError("MCP 服务 ID 须以小写字母开头，仅含小写字母、数字、下划线或连字符（1~48 位）。")
     if "\0" in config.display_name or not config.display_name.strip():
         raise ValueError("MCP 服务显示名称不能为空。")

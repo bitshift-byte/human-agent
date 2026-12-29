@@ -3,11 +3,42 @@
 import hashlib
 import json
 from pathlib import Path
-import re
 import shlex
 import time
 
 from ..command_sandbox import WorkspaceFiles, execute_workspace_command
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+
+def _is_valid_module_segment(seg: str) -> bool:
+    return bool(seg) and seg[0].isascii() and (seg[0].isalpha() or seg[0] == "_") and all(_is_word_char(ch) for ch in seg[1:])
+
+
+def _is_valid_python_relpath(rel_path: str) -> bool:
+    if not isinstance(rel_path, str) or not rel_path.endswith(".py"):
+        return False
+    parts = rel_path[:-3].split("/")
+    return bool(parts) and all(_is_valid_module_segment(part) for part in parts)
+
+
+def _is_valid_function_name(name: str) -> bool:
+    return bool(name) and name[0].isascii() and name[0].isalpha() and all(_is_word_char(ch) for ch in name[1:])
+
+
+def _is_test_or_setup_path(rel_path: str) -> bool:
+    if rel_path.endswith("_test.py"):
+        return True
+    parts = rel_path.split("/")
+    for part in parts[:-1]:
+        if part in ("test", "tests"):
+            return True
+    for part in parts:
+        if part.startswith("test_") or part in ("conftest.py", "setup.py"):
+            return True
+    return False
 
 
 def canonical(value):
@@ -28,9 +59,9 @@ class RegressionSuite:
             raise ValueError("请提供目标、回归和独立反例。")
         if (
             scope != [data["file"]]
-            or not re.fullmatch(r"(?:[A-Za-z_]\w*/)*[A-Za-z_]\w*\.py", scope[0])
-            or not re.fullmatch(r"[A-Za-z]\w*", str(data["function"]))
-            or re.search(r"(^|/)(tests?/|test_|conftest\.py|setup\.py)|_test\.py$", scope[0])
+            or not _is_valid_python_relpath(scope[0])
+            or not _is_valid_function_name(str(data["function"]))
+            or _is_test_or_setup_path(scope[0])
         ):
             raise ValueError("测试与已批准的变更范围不符。")
         known = set()

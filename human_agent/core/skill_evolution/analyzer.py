@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections import defaultdict
 from typing import Any
 
@@ -18,22 +17,39 @@ from human_agent.contracts import (
     utc_now_iso,
 )
 
-_ERROR_PATTERNS: tuple[re.Pattern[str], ...] = (
-    re.compile(r"\b([A-Za-z_]*(?:Error|Exception))\s*:\s*([^\n]{1,80})"),
-    re.compile(r"(Operation not permitted[^\n]{0,60})", re.IGNORECASE),
-    re.compile(r"(command not found[^\n]{0,60}|No such file or directory[^\n]{0,60})", re.IGNORECASE),
-    re.compile(r"(Traceback \(most recent call last\))"),
+_FATAL_SUMMARY_CUES = ("无法完成", "执行失败", "任务失败", "致命错误")
+_TITLE_PREFIXES = ("用户要求", "请帮我", "请", "帮我", "查看", "执行")
+_SUBSTRING_ERROR_CUES = (
+    "operation not permitted",
+    "command not found",
+    "no such file or directory",
 )
-_FATAL_SUMMARY_RE = re.compile(r"(?:^\s*\[ERROR\]|无法完成|执行失败|任务失败|致命错误)")
-_SAFE_SKILL_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+
+
+def _is_safe_skill_id(candidate: str) -> bool:
+    return (
+        1 <= len(candidate) <= 48
+        and candidate[0].isascii()
+        and candidate[0].isalnum()
+        and all(ch.isascii() and (ch.isalnum() or ch in "_-") for ch in candidate)
+    )
 
 
 def sanitize_skill_id(raw: str, *, fallback_seed: str = "") -> str:
     """Normalize arbitrary text into a safe directory/skill identifier."""
-    ascii_only = re.sub(r"[^a-z0-9_-]+", "_", raw.casefold()).strip("_-")
+    chars: list[str] = []
+    prev_sep = False
+    for ch in raw.casefold():
+        if ch.isascii() and (ch.isalnum() or ch in "_-"):
+            chars.append(ch)
+            prev_sep = False
+        elif not prev_sep:
+            chars.append("_")
+            prev_sep = True
+    ascii_only = "".join(chars).strip("_-")
     if ascii_only and ascii_only[0].isalnum():
         candidate = ascii_only[:48].rstrip("_-")
-        if _SAFE_SKILL_ID_RE.fullmatch(candidate):
+        if _is_safe_skill_id(candidate):
             return candidate
     seed = fallback_seed or raw or "workflow"
     digest = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:8]
@@ -52,20 +68,135 @@ def _jaccard(left: str, right: str) -> float:
     return len(a & b) / len(a | b)
 
 
+def _collapse_paths_to_basename(text: str) -> str:
+    out: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        if text[i] == "/":
+            j = i + 1
+            while j < n and not text[j].isspace() and text[j] not in "'\"":
+                j += 1
+            token = text[i:j]
+            last_slash = token.rfind("/")
+            if last_slash > 0 and last_slash < len(token) - 1:
+                out.append(token[last_slash + 1 :])
+            else:
+                out.append(token)
+            i = j
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
+
+def _normalize_line_numbers(text: str) -> str:
+    out: list[str] = []
+    n = len(text)
+    pos = 0
+    while True:
+        idx = text.find("line ", pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        left_ok = idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == "_")
+        d_start = idx + 5
+        d_end = d_start
+        while d_end < n and "0" <= text[d_end] <= "9":
+            d_end += 1
+        right_ok = d_end > d_start and (d_end == n or not (text[d_end].isalnum() or text[d_end] == "_"))
+        if left_ok and right_ok:
+            out.append(text[pos:idx])
+            out.append("line N")
+            pos = d_end
+        else:
+            out.append(text[pos : idx + 5])
+            pos = idx + 5
+    return "".join(out)
+
+
+def _normalize_error_sig(raw_sig: str) -> str:
+    norm = _collapse_paths_to_basename(raw_sig.strip())
+    norm = _normalize_line_numbers(norm)
+    return _one_line(norm, 90)
+
+
+def _is_ident_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalpha() or ch == "_")
+
+
+def _find_typed_errors(text: str) -> list[str]:
+    found: list[str] = []
+    for line in text.splitlines():
+        n = len(line)
+        i = 0
+        while i < n:
+            if not _is_ident_char(line[i]):
+                i += 1
+                continue
+            j = i + 1
+            while j < n and _is_ident_char(line[j]):
+                j += 1
+            ident = line[i:j]
+            left_ok = i == 0 or not (line[i - 1].isalnum() or line[i - 1] == "_")
+            if left_ok and (ident.endswith("Error") or ident.endswith("Exception")):
+                k = j
+                while k < n and line[k].isspace():
+                    k += 1
+                if k < n and line[k] == ":":
+                    m = k + 1
+                    while m < n and line[m].isspace():
+                        m += 1
+                    if m < n:
+                        found.append(line[i : min(n, m + 80)])
+                        i = min(n, m + 80)
+                        continue
+            i = j
+    return found
+
+
 def _extract_error_signatures(text: str, *, exit_code: int | None = None) -> list[str]:
+    raw_sigs: list[str] = []
+    raw_sigs.extend(_find_typed_errors(text))
+    for line in text.splitlines():
+        low = line.casefold()
+        for cue in _SUBSTRING_ERROR_CUES:
+            idx = low.find(cue)
+            if idx != -1:
+                raw_sigs.append(line[idx : idx + len(cue) + 60])
+        tb = "Traceback (most recent call last)"
+        if tb in line:
+            raw_sigs.append(tb)
     sigs: list[str] = []
-    for pattern in _ERROR_PATTERNS:
-        for match in pattern.finditer(text):
-            raw_sig = match.group(0).strip()
-            # Normalize volatile numbers/paths inside error detail so identical causes cluster reliably.
-            norm = re.sub(r"/[^\s'\"]+/([^/\s'\"]+)", r"\1", raw_sig)
-            norm = re.sub(r"\bline \d+\b", "line N", norm)
-            norm = _one_line(norm, 90)
-            if norm and norm not in sigs:
-                sigs.append(norm)
+    for raw_sig in raw_sigs:
+        norm = _normalize_error_sig(raw_sig)
+        if norm and norm not in sigs:
+            sigs.append(norm)
     if exit_code is not None and exit_code != 0 and not sigs:
         sigs.append(f"exit_code={exit_code}")
     return sigs[:4]
+
+
+def _has_ran_zero_tests(content: str) -> bool:
+    for needle in ("Ran 0 tests", "Ran 0 test"):
+        pos = 0
+        nlen = len(needle)
+        clen = len(content)
+        while True:
+            idx = content.find(needle, pos)
+            if idx == -1:
+                break
+            end = idx + nlen
+            left_ok = idx == 0 or not (content[idx - 1].isalnum() or content[idx - 1] == "_")
+            right_ok = end == clen or not (content[end].isalnum() or content[end] == "_")
+            if left_ok and right_ok:
+                return True
+            pos = idx + 1
+    return False
+
+
+def _is_fatal_summary(summary: str) -> bool:
+    return summary.lstrip().startswith("[ERROR]") or any(cue in summary for cue in _FATAL_SUMMARY_CUES)
 
 
 def _yaml_scalar(value: str) -> str:
@@ -127,7 +258,7 @@ def extract_trace_evidence(trace_data: dict[str, Any], trace_name: str) -> Trace
             if code != 0:
                 error_signatures.extend(_extract_error_signatures(content, exit_code=code))
                 continue
-            if expected == "tests" and re.search(r"\bRan 0 tests?\b", content):
+            if expected == "tests" and _has_ran_zero_tests(content):
                 blocked = True
                 continue
         elif status != "success" or not name or not content:
@@ -149,7 +280,7 @@ def extract_trace_evidence(trace_data: dict[str, Any], trace_name: str) -> Trace
     # A successful retry supersedes only that same command's failure.
     if failed or any(command_results.values()):
         ev.verification_status = "failure_observed"
-    elif not blocked and not trace_data.get("error") and final_summary and not _FATAL_SUMMARY_RE.search(final_summary):
+    elif not blocked and not trace_data.get("error") and final_summary and not _is_fatal_summary(final_summary):
         if expected == "inspect" and _READ_TOOLS.intersection(tool_sequence):
             ev.verification_status = "read_observed"
         elif (expected == "file" and "write_workspace_file" in tool_sequence
@@ -164,7 +295,12 @@ def extract_trace_evidence(trace_data: dict[str, Any], trace_name: str) -> Trace
 def _derive_skill_title(instruction: str, tool_sequence: list[str]) -> str:
     first_line = _one_line(instruction.splitlines()[0] if instruction else "", 52)
     if first_line:
-        cleaned = re.sub(r"^(?:用户要求|请帮我|请|帮我|查看|执行)\s*", "", first_line).strip("「」\"'：: ")
+        cleaned = first_line
+        for prefix in _TITLE_PREFIXES:
+            if cleaned.startswith(prefix):
+                cleaned = cleaned[len(prefix) :].lstrip()
+                break
+        cleaned = cleaned.strip("「」\"'：: ")
         if cleaned:
             return cleaned[:48]
     if tool_sequence:

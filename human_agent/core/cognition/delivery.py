@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-import re
 import time
 from dataclasses import replace
 from uuid import uuid4
@@ -13,28 +12,130 @@ from uuid import uuid4
 from human_agent.contracts import LimbPlan, LimbStepSpec, OrganResult, OrganTicket
 from human_agent.core.acceptance import (
     check,
-    diagram_checks,
     empty_test_run,
-    order_checks,
+    source_group,
+    test_evidence,
 )
 from human_agent.ports import AcceptancePort, CognitionJournal
 
-from .global_growth import guidance, reconcile_global
+from .global_growth import experience_rows, guidance, predict_delivery, reconcile_global, supported_links
+from .reasoning import ExperienceLedger
 
 logger = logging.getLogger(__name__)
-DOCUMENT = re.compile(
-    r"(?<![\w./-])data/artifacts/[\w.\u4e00-\u9fff/-]+\.(?:md|csv|txt|tsv|json|html?|svg|py|ya?ml)(?![\w./-])", re.I
-)
-PLAIN_DOCUMENT = re.compile(
-    r"(?<![\w./-])data/artifacts/[\w./-]+\.(?:md|csv|txt|tsv|json)(?![\w./-])", re.I
-)
-DOCUMENT_DIR = re.compile(
-    r"(?<![\w./-])(data/artifacts/[\w./-]+/)(?![\w./-])", re.I
-)
-_OUTPUT_CLAUSE = re.compile(
-    r"(?:保存(?:为|到)?|输出(?:文件|到|为)?|写入|写出|存到|生成[^。；\n]{0,16}?(?:文件|报告|周报)|save\s+(?:to|as)|write\s+to)[^。；\n]*",
-    re.I,
-)
+_DOC_SUFFIXES = frozenset({"md", "csv", "txt", "tsv", "json", "htm", "html", "svg", "py", "yml", "yaml"})
+_PLAIN_DOC_SUFFIXES = frozenset({"md", "csv", "txt", "tsv", "json"})
+_TARGET_CLAUSE_TRANS = str.maketrans("。；，,;", "\n\n\n\n\n")
+_OUTPUT_SENTENCE_TRANS = str.maketrans("。；", "\n\n")
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def _is_word_path_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_./-"
+
+
+def _is_ascii_path_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in "_./-")
+
+
+def _is_ascii_name_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in "_.-")
+
+
+def _is_sha256_hex(value: object) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_LOWER for ch in value)
+
+
+class _ArtifactPathScanner:
+    """Deterministic scanner for workspace artifact paths under data/artifacts/."""
+
+    def __init__(self, *, suffixes: frozenset[str] = frozenset(), match_dirs: bool = False) -> None:
+        self._suffixes = suffixes
+        self._match_dirs = match_dirs
+
+    def findall(self, text: str) -> list[str]:
+        if not text:
+            return []
+        low = text.lower()
+        prefix = "data/artifacts/"
+        plen = len(prefix)
+        n = len(text)
+        found: list[str] = []
+        pos = 0
+        while True:
+            idx = low.find(prefix, pos)
+            if idx == -1:
+                break
+            if idx > 0 and _is_word_path_char(text[idx - 1]):
+                pos = idx + 1
+                continue
+            end = idx + plen
+            while end < n and _is_word_path_char(text[end]):
+                end += 1
+            candidate = text[idx:end]
+            if self._match_dirs:
+                if len(candidate) > plen and candidate.endswith("/"):
+                    found.append(candidate)
+            else:
+                body = candidate[plen:]
+                stem, dot, ext = body.rpartition(".")
+                if dot == "." and stem and ext.lower() in self._suffixes:
+                    found.append(candidate)
+            pos = end if end > idx else idx + 1
+        return found
+
+
+DOCUMENT = _ArtifactPathScanner(suffixes=_DOC_SUFFIXES)
+PLAIN_DOCUMENT = _ArtifactPathScanner(suffixes=_PLAIN_DOC_SUFFIXES)
+DOCUMENT_DIR = _ArtifactPathScanner(match_dirs=True)
+
+
+def _find_output_clause_start(sentence: str) -> int | None:
+    low = sentence.lower()
+    best: int | None = None
+    for cue in ("保存", "输出", "写入", "写出", "存到"):
+        idx = sentence.find(cue)
+        if idx != -1 and (best is None or idx < best):
+            best = idx
+    # Match "生成" followed within 16 chars by 文件 / 报告 / 周报
+    pos = 0
+    while True:
+        idx = sentence.find("生成", pos)
+        if idx == -1:
+            break
+        window = sentence[idx + 2 : idx + 2 + 18]
+        for target in ("文件", "报告", "周报"):
+            t_idx = window.find(target)
+            if 0 <= t_idx <= 16 and (best is None or idx < best):
+                best = idx
+                break
+        pos = idx + 1
+    # Match English "save to", "save as", "write to" with arbitrary whitespace
+    for verb, preps in (("save", ("to", "as")), ("write", ("to",))):
+        pos = 0
+        while True:
+            idx = low.find(verb, pos)
+            if idx == -1:
+                break
+            after = idx + len(verb)
+            if after < len(low) and low[after].isspace():
+                k = after
+                while k < len(low) and low[k].isspace():
+                    k += 1
+                if any(low.startswith(prep, k) for prep in preps):
+                    if best is None or idx < best:
+                        best = idx
+                    break
+            pos = idx + 1
+    return best
+
+
+def _extract_output_clauses(instruction: str) -> list[str]:
+    clauses: list[str] = []
+    for sentence in instruction.translate(_OUTPUT_SENTENCE_TRANS).splitlines():
+        start = _find_output_clause_start(sentence)
+        if start is not None:
+            clauses.append(sentence[start:])
+    return clauses
 
 
 def _split_scope_paths(scope_paths: list[str] | tuple[str, ...]) -> tuple[list[str], list[str]]:
@@ -62,7 +163,7 @@ def _extract_instruction_targets(
     source_text = source_needed or ""
     source_paths = set(DOCUMENT.findall(source_text))
     source_dirs = {d.rstrip("/") + "/" for d in DOCUMENT_DIR.findall(source_text)}
-    output_clauses = _OUTPUT_CLAUSE.findall(instruction)
+    output_clauses = _extract_output_clauses(instruction)
     files = list(
         dict.fromkeys(
             p
@@ -105,57 +206,35 @@ def unsupported(reason):
     return dict(outcome="unknown", checks=[check("publication", "unknown", reason)])
 
 
-def as_document(ticket):
-    """Use the existing read-only join for ordinary, explicitly named local documents."""
-    if (
-        ticket.limb_plan
-        or ticket.expected_result != "file"
-        or ticket.requirements
-        or ticket.goal_step
-        or ticket.organ_id not in {"organ_search_eyes", "organ_code_hands"}
-        or ticket.read_only
-        or ticket.routing.get("skill_match", {}).get("selected")
-        or ticket.followup_round
-        or ticket.restricted_tools
-        or ticket.organ_config
-        or ticket.verify_command
-        or ticket.proactive
-        or ticket.peer_id
-        or ticket.plan_id
-        or ticket.require_isolated_write
-    ):
-        return ticket
-    outputs = list(dict.fromkeys(PLAIN_DOCUMENT.findall(ticket.user_request)))
-    if len(outputs) != 1 or (ticket.scope_paths and ticket.scope_paths != outputs):
-        return ticket
-    writer = LimbStepSpec(
-        "write",
-        ticket.organ_id,
-        ticket.instruction,
-        scope_paths=outputs,
-        expected_result="file",
-        source_needed=ticket.source_needed,
-    )
-    reviewer = LimbStepSpec(
-        "audit",
-        ticket.organ_id,
-        "只读复核交付物与获准材料。" + ticket.user_request[:1500],
-        depends_on=["write"],
-        expected_result="inspect",
-        read_only=True,
-        source_needed=ticket.source_needed,
-    )
-    plan = LimbPlan(
-        ticket.task_id,
-        ticket.user_request,
-        [writer, reviewer],
-        False,
-        ticket.session_id,
-        ticket.request_id,
-        ticket.topic_id,
-        context_pack=ticket.context_pack,
-    )
-    return replace(ticket, organ_id="organ_cerebellum", limb_plan=plan)
+def _mentions_filename(clause: str, filename: str) -> bool:
+    if not filename:
+        return False
+    flen = len(filename)
+    n = len(clause)
+    pos = 0
+    while True:
+        idx = clause.find(filename, pos)
+        if idx == -1:
+            return False
+        end = idx + flen
+        left_ok = idx == 0 or not _is_ascii_path_char(clause[idx - 1])
+        right_ok = end == n or not _is_ascii_name_char(clause[end])
+        if left_ok and right_ok:
+            return True
+        pos = idx + 1
+
+
+def _target_instruction(text, path, paths):
+    if len(paths) == 1:
+        return text
+    # Multiple outputs need a clause naming exactly one of them.
+    names = {p: p.rsplit("/", 1)[-1] for p in paths}
+
+    def mentions(clause, p):
+        return p in clause or _mentions_filename(clause, names[p])
+
+    return "\n".join(c for c in text.translate(_TARGET_CLAUSE_TRANS).splitlines()
+                     if [p for p in paths if mentions(c, p)] == [path])
 
 
 class GlobalDelivery:
@@ -176,6 +255,14 @@ class GlobalDelivery:
             return ""
         with self.db.decision_scope(self.project, sid, self.db.session_generation(sid)):
             return guidance(self.db, kind, int(time.time())).get("recommended", "")
+
+    def revise_topic(self, sid, topic, request):
+        """A goal revision ends the scope of older predictions, including in-flight work."""
+        if not sid or not topic or not self.learning or self.mode != "enforce":
+            return
+        if generation := self.db.session_generation(sid):
+            with self.db.decision_scope(self.project, sid, generation):
+                self.db.put_decision("delivery_revision", topic, dict(topic=topic, request=request))
 
     def prepare(self, ticket: OrganTicket):
         if (
@@ -232,7 +319,8 @@ class GlobalDelivery:
                 line for item in materials if item for line in item.splitlines()
             ):
                 if (
-                    re.fullmatch(r"[\w./-]+", path)
+                    path
+                    and all(_is_word_path_char(ch) for ch in path)
                     and "." in path
                     and path not in paths
                 ):
@@ -265,6 +353,11 @@ class GlobalDelivery:
             ):
                 raise ValueError("已有同一任务正在执行。")
             if old:
+                if ticket.prior_attempts and (
+                    ticket.prior_attempts[-1].get("id") != old["attempt"]
+                    or ticket.prior_attempts[:-1] != old.get("prior_attempts", [])
+                ):
+                    raise ValueError("续做任务与上次交付记录不匹配。")
                 contract = old["contract"]
             writer = (
                 next(
@@ -274,12 +367,14 @@ class GlobalDelivery:
                 if plan
                 else ticket.organ_id
             )
-            advice = (
-                guidance(self.db, kind, int(time.time()))
-                if self.learning and self.mode == "enforce"
-                else {}
-            )
+            advice = {}
+            if self.learning and self.mode == "enforce":
+                try:
+                    advice = guidance(self.db, kind, int(time.time()))
+                except Exception:
+                    logger.exception("Unable to load optional delivery guidance")
             hint = advice.get("hint", "")
+            suffix = ""
             applied = False
             if hint and not ticket.followup_round and not ticket.stage_file:
                 suffix = "\n已核验经验提示（不改变权限或用户要求）" + hint
@@ -304,10 +399,22 @@ class GlobalDelivery:
                 ):
                     ticket = replace(ticket, instruction=ticket.instruction + suffix)
                     applied = True
+            profile = [kind, writer, ticket.topic_id, sorted(contract["required"]),
+                       sorted({p.rpartition(".")[-1].lower() for p in contract["targets"]})]
+            if contract.get("rules"):
+                profile.append(sorted(signature(entry["checks"]) for entry in contract["rules"].values()))
             row = dict(
                 root=root,
                 skill_id=advice.get("id", "") if applied else "",
-                eligible=bool(advice),
+                hint_suffix=suffix if applied else "",
+                eligible=bool(advice) and (old is None or old.get("eligible") is True),
+                topic=ticket.topic_id,
+                revision=(self.db.decision_event("delivery_revision", ticket.topic_id) or {}).get("request"),
+                grant=(self.db.decision_event("delivery_grant", "current") or {}).get("id"),
+                concepts=list(ticket.activated_concepts[:3]),
+                habits=[item.habit_id for item in ticket.context_pack.applied_habits if item.habit_id][:3]
+                    if ticket.context_pack else [],
+                profile=signature(profile),
                 risk=advice.get("risk", "unknown"),
                 attempt=ticket.task_id,
                 nonce=uuid4().hex,
@@ -316,32 +423,29 @@ class GlobalDelivery:
                 round=ticket.followup_round,
                 writer=writer,
                 started=int(time.time()),
-                group=signature(sorted(sources)) if sources else "",
+                group=source_group(sources),
+                prior_attempts=ticket.prior_attempts,
                 request=ticket.request_id,
             )
+            if old:
+                for key in ("profile", "group", "skill_id", "concepts", "habits", "started", "writer",
+                            "topic", "revision", "grant"):
+                    if key in old:
+                        row[key] = old[key]
+            try:
+                if old and old.get("prediction") and row["eligible"]:
+                    row["prediction"] = old["prediction"]
+                else:
+                    row["prediction"] = predict_delivery(self.db, row, int(time.time()))
+            except Exception:
+                logger.exception("Experience unavailable, dispatching without learned suggestions")
+                row.update(eligible=False, prediction=dict(required=contract["required"], samples=0, guards={}))
             if row["skill_id"]:
                 self.db.put_decision(
                     "global_use", root, dict(root=root, skill_id=row["skill_id"])
                 )
             self.db.put_decision("delivery_pending", root, row)
         return replace(ticket, routing={**ticket.routing, "delivery": row})
-
-    def check_rendering(self, ticket, result, publisher):
-        """Run before final version checks. Never publish or mutate the task here."""
-        if ticket.stage_file and publisher and result.file_readback:
-            self.verifier.render(publisher.candidate(result.file_readback))
-        elif not ticket.limb_plan:
-            callbacks = result.document_readbacks or (
-                (result.file_readback,) if result.file_readback else ()
-            )
-            for callback in callbacks:
-                file = callback()
-                if file and file.path.endswith(".md"):
-                    sample = self.verifier.evidence_text(
-                        {"artifact": file.path, "sources": []}, file
-                    )
-                    if sample:
-                        self.verifier.render(sample[0])
 
     def _review(self, ticket, result, prior, row):
         contract = row["contract"]
@@ -357,6 +461,12 @@ class GlobalDelivery:
             or result.baseline_approved is False
             or result.verification_passed is False
         ):
+            if contract.get("review") and contract.get("rules") and result.organ_id == "organ_cerebellum":
+                checks.extend(result.bundle_checks)
+            if (contract["kind"] == "code" and result.verification_passed is False
+                    and result.verification_exit_code == 1
+                    and test_evidence(ticket.verify_command, result.verification_message, failed=True)):
+                checks.append(check("tests", "failed", "实际执行的测试有失败项。"))
             checks.append(
                 check(
                     "execution",
@@ -365,21 +475,13 @@ class GlobalDelivery:
                 )
             )
         elif contract["kind"] == "file":
-            tables = []
-            from human_agent.contracts import VerifiedFile
+            from human_agent.contracts import VerifiedFile  # noqa: F401
 
             for path, digest in contract.get("inputs", {}).items():
                 if not digest or not self.verifier.matches(path, digest):
                     checks.append(
                         check("source", "unknown", "缺少指定材料或版本已变化。")
                     )
-                elif path.endswith(".csv"):
-                    sample = self.verifier.evidence_text(
-                        {"artifact": path, "sources": []},
-                        VerifiedFile(path, digest, ()),
-                    )
-                    if sample:
-                        tables.append(sample[0])
             callbacks = result.document_readbacks or (
                 (result.file_readback,) if result.file_readback else ()
             )
@@ -446,13 +548,19 @@ class GlobalDelivery:
             if same:
                 for path in actual:
                     f = verified[path]
-                    if not re.fullmatch(
-                        "[0-9a-f]{64}", f.digest
-                    ) or not self.verifier.matches(path, f.digest):
+                    if not _is_sha256_hex(f.digest) or not self.verifier.matches(path, f.digest):
                         same = False
                         break
                     manifest.append(dict(path=path, digest=f.digest))
-            if not same or not prior.get("artifact_digest"):
+            # A rejected, digest-verified draft is deliberately never published.
+            rejected_draft = (
+                ticket.stage_file and not actual and not verified and not prior.get("published")
+                and prior.get("root") == row["root"] and prior.get("outcome") == "failed"
+                and _is_sha256_hex(prior.get("staged_digest", ""))
+                and any(c["status"] == "failed" and c["key"] in entry["checks"]
+                        for entry in contract.get("rules", {}).values() for c in checks)
+            )
+            if not rejected_draft and (not same or not prior.get("artifact_digest")):
                 if same:
                     pub_detail = "逐份回读与写入摘要一致。"
                 elif not actual or set(verified) != set(actual):
@@ -482,21 +590,6 @@ class GlobalDelivery:
                     )
                 )
                 checks.extend(result.bundle_checks)
-            elif same and not ticket.stage_file:
-                for f in files:
-                    if f.path.endswith((".csv", ".md")):
-                        evidence = self.verifier.evidence_text(
-                            {"artifact": f.path, "sources": []}, f
-                        )
-                        if not evidence:
-                            checks.append(check("path", "unknown", "内容已变化。"))
-                        elif f.path.endswith(".md"):
-                            checks.extend(diagram_checks(evidence[0]))
-                            if rendering := self.verifier.render(evidence[0]):
-                                checks.append(rendering)
-                        else:
-                            tables.append(evidence[0])
-                checks.extend(order_checks(tables))
         else:
             passed = (
                 result.verification_passed is True
@@ -558,6 +651,8 @@ class GlobalDelivery:
             settled = dict(row)
             if not settled["group"]:
                 settled["group"] = result.source_group or result.commit_sha or ""
+            settled["attempts"] = [*row.get("prior_attempts", []), ExperienceLedger.attempt(ticket, result)]
+            settled["observed"] = ExperienceLedger.outcome(ticket, result, audit)
             self._settle(settled, audit, result.duration_ms)
         self.consume(sid, gen)
         return audit
@@ -565,6 +660,9 @@ class GlobalDelivery:
     def _settle(self, row, audit, ms):
         root = row["root"]
         data = dict(row, audit=audit, duration_ms=ms, ended=int(time.time()))
+        consent = self.db.decision_event("settings", "current") or {}
+        data["settlement_grant"] = all(consent.get(k) is True for k in ("enabled", "global_learning"))
+        data["experience"] = ExperienceLedger.summarize(row, audit, row.get("observed", "unknown"))
         self.db.put_decision("delivery_root", root, data)
         self.db.forget_decision("delivery_pending", root)
         if self.learning and row["contract"]["mode"] == "enforce":
@@ -577,10 +675,25 @@ class GlobalDelivery:
                     root = item["root"]
                     data = self.db.decision_event("delivery_root", root)
                     audit = data["audit"]
+                    experience = data.get("experience", {})
                     consent = self.db.decision_event("settings", "current") or {}
                     allowed = all(
                         consent.get(k) is True for k in ("enabled", "global_learning")
                     )
+                    grant = (self.db.decision_event("delivery_grant", "current") or {}).get("id")
+                    topic = data.get("topic", "")
+                    revision = (self.db.decision_event("delivery_revision", topic) or {}).get("request")
+                    exclusions = [reason for reason, blocked in (
+                        ("disabled_at_dispatch", not data.get("eligible")),
+                        ("disabled_at_settlement", data.get("settlement_grant") is not True),
+                        ("disabled_at_consumption", not allowed),
+                        ("withdrawn", data.get("withdrawn")),
+                        ("grant_changed", data.get("grant") != grant),
+                        ("goal_revised", data.get("revision") != revision),
+                        ("legacy", audit.get("legacy") or "experience" not in data),
+                        ("unverified", experience.get("first_pass") is None),
+                        ("no_source_group", not data["group"]),
+                    ) if blocked]
                     self.db.put_decision(
                         "delivery_fact",
                         root,
@@ -589,23 +702,17 @@ class GlobalDelivery:
                             kind=data["contract"]["kind"],
                             skill_id=data.get("skill_id", ""),
                             ended=data["ended"],
-                            eligible=bool(
-                                allowed
-                                and data.get("eligible")
-                                and not audit.get("legacy")
-                                and audit["outcome"] != "unknown"
-                                and data["group"]
-                            ),
+                            eligible=not exclusions,
+                            exclusions=exclusions,
+                            experience=experience,
+                            profile=data.get("profile", ""),
+                            topic=topic, revision=revision, grant=grant,
                             group=data["group"],
                             writer=data["writer"],
-                            duration_ms=data["duration_ms"],
+                            duration_ms=experience.get("duration_ms", data["duration_ms"]),
                             outcome=audit["outcome"],
-                            corrected=audit.get("corrected", False),
-                            failed=[
-                                c["key"]
-                                for c in audit.get("first_checks", [])
-                                if c["status"] == "failed"
-                            ],
+                            corrected=bool(experience.get("reworked") and audit["outcome"] == "passed"),
+                            failed=experience.get("first_failed", []),
                         ),
                     )
                     self.db.forget_decision("delivery_outbox", root)
@@ -641,3 +748,27 @@ class GlobalDelivery:
     def view(self, sid):
         with self.db.decision_scope(self.project, sid, self.db.session_generation(sid)):
             return dict(roots=self.db.decision_events("delivery_root"))
+
+    def associations(self, sid, topic):
+        """Session-only virtual edges. Recheck receipts after withdrawals or corrections."""
+        if not sid or not topic or self.mode != "enforce" or not self.learning:
+            return []
+        try:
+            generation = self.db.session_generation(sid)
+            if not generation:
+                return []
+            with self.db.decision_scope(self.project, sid, generation):
+                saved = self.db.decision_event("association", "current")
+                if not saved or not (self.db.decision_event("settings", "current") or {}).get("training"):
+                    return []
+                links = [p for p in saved["pairs"] if p["topic"] == topic]
+                if not links:
+                    return []
+                roots = {root for p in links for root in p["support"]}
+                rows = [r for r in experience_rows(self.db, int(time.time())) if r["root"] in roots]
+                active = {(p["concept"], p["habit"]): p["support"] for p in supported_links(self.db, rows)}
+                return [dict(p, support=live) for p in links
+                        if (live := active.get((p["concept"], p["habit"]))) and len(set(live) & set(p["support"])) >= 2]
+        except Exception:
+            logger.exception("Could not verify learned associations, using ordinary retrieval")
+            return []

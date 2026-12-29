@@ -1,9 +1,16 @@
 """Bounded observations and study designs. Predictions cannot be supplied as verdicts."""
 
 from typing import Annotated, Literal
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AfterValidator, BaseModel, ConfigDict, Field, model_validator
 
-Label = Annotated[str, Field(min_length=1, max_length=90, pattern=r"^[^\x00-\x1f]+$")]
+
+def _check_label_chars(value: str) -> str:
+    if any(ord(ch) < 32 for ch in value):
+        raise ValueError("标签不能包含控制字符。")
+    return value
+
+
+Label = Annotated[str, Field(min_length=1, max_length=90), AfterValidator(_check_label_chars)]
 Number = Annotated[float, Field(ge=-1e12, le=1e12, allow_inf_nan=False)]
 
 
@@ -57,10 +64,9 @@ class SourceGrant(StrictModel):
 
     @model_validator(mode="after")
     def confined(self):
-        import re
         if self.kind == "file":
             if (not self.path.endswith((".txt", ".csv", ".md")) or
-                    re.search(r"[\\:\x00-\x1f]", self.path) or
+                    any(ch in "\\:" or ord(ch) < 32 for ch in self.path) or
                     any(not s or s.startswith(".") for s in self.path.split("/")) or
                     self.first_line > self.last_line):
                 raise ValueError("请选择工作区内的文本或指标表。")
@@ -172,3 +178,26 @@ class IntuitionPack:
             lines.append("【提交前自查清单】")
             lines.extend(f"- {item}" for item in self.check_before_submit)
         return "\n".join(lines)
+
+
+@dataclass(frozen=True, slots=True)
+class BrainState:
+    """Current focus only. Tasks, topic history and facts retain their own authorities."""
+
+    request_id: str
+    topic_id: str
+    goal: str
+    phase: str
+    action: str = ""
+    active_ids: tuple[str, ...] = ()
+    concepts: tuple[str, ...] = ()
+    recalled: int = 0
+    missing: str = ""
+    root: str = ""
+    attempt: str = ""
+    organ: str = ""
+    expected: tuple[str, ...] = ()
+    risks: tuple[str, ...] = ()
+    outcome: str = ""
+    first_pass: bool | None = None
+    used_tokens: int | None = None

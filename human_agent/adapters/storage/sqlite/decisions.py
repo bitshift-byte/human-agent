@@ -162,6 +162,14 @@ class DecisionStorage:
             )
 
     def withdraw_observation(self, project, root):
+        # Cover both the committed learning record and a pending outbox retry.
+        self._conn.execute(
+            """UPDATE decision_events SET payload=json_set(payload,
+                       '$.withdrawn',json('true'),'$.eligible',json('false'),
+                       '$.exclusions',json_array('withdrawn'))
+               WHERE project_key=? AND event_key=? AND kind IN ('delivery_root','delivery_fact')""",
+            (project, root),
+        )
         self._conn.execute(
             """UPDATE decision_events SET payload=json_set(payload,
                         '$.status','unobserved','$.withdrawn_at',unixepoch())
@@ -219,3 +227,24 @@ class DecisionStorage:
             raise ValueError("文件编号已被占用。")
         self._conn.executemany("INSERT INTO workspace_artifacts(task_id,file_index,path,revision) VALUES(?,?,?,?)",
                                [(task,i,item["path"],"sha256:"+item["digest"]) for i,item in enumerate(manifest)])
+
+    def verified_habit_pairs(self, roots):
+        """Join applied rules to live, digest-bound file evidence inside decision_scope."""
+        project, session, generation = self._decision_key
+        rows = self._conn.execute("""
+            SELECT d.event_key, h.habit_id
+              FROM decision_events AS d
+              JOIN habit_feedback AS h
+                ON h.project_key=d.project_key AND h.root_task_id=d.event_key
+              JOIN neurons AS n ON n.neuron_id=h.habit_id AND n.retired_at IS NULL
+                AND n.neuron_type='habit' AND n.core_summary=h.rule_summary
+              LEFT JOIN habit_reviews AS r USING(project_key, root_task_id, habit_id)
+             WHERE d.project_key=? AND d.session_id=? AND d.generation=? AND d.kind='delivery_root'
+               AND d.event_key IN (SELECT value FROM json_each(?))
+               AND h.task_id=json_extract(d.payload,'$.attempt')
+               AND h.verdict='met' AND h.verification!='failed'
+               AND r.outcome IS NOT 'corrected'
+               AND h.artifact_digest=json_extract(d.payload,'$.audit.manifest[0].digest')
+               AND json_array_length(d.payload,'$.audit.manifest')=1
+        """, (project, session, generation, json.dumps(list(roots))))
+        return {(r[0], r[1]) for r in rows}

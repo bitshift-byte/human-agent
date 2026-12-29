@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import math
-import re
 from dataclasses import dataclass, field
 from enum import StrEnum
 from typing import Any
@@ -71,18 +70,109 @@ class FeedbackVerdict(StrEnum):
     MUTE_SOURCE = "mute_source"
 
 
-_SECRET = re.compile(
-    r"(?i)(\b(?:authorization|api[_-]?key|(?:access|bot|verification)[_-]?token|"
-    r"(?:client[_-]?)?secret|password|(?:set-)?cookie)[\"']?\s*[=:]\s*)"
-    r"(?:bearer\s+)?(?:\"[^\"\r\n]*\"|'[^'\r\n]*'|[^\s,;]+)"
-    r"|\b(?:sk-|gh[pousr]_|github_pat_|xox[bpar]-)[a-zA-Z0-9_-]{12,}"
-    r"|(?<=://)[^\s/@]+:[^\s/@]+(?=@)"
+_SECRET_KEYS = (
+    "verification_token", "verification-token", "verificationtoken",
+    "authorization", "client_secret", "client-secret", "clientsecret",
+    "access_token", "access-token", "accesstoken",
+    "set-cookie", "bot_token", "bot-token", "bottoken",
+    "password", "api_key", "api-key", "apikey", "secret", "cookie",
 )
+_TOKEN_PREFIXES = (
+    "github_pat_", "xoxb-", "xoxp-", "xoxa-", "xoxr-",
+    "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-",
+)
+_TOKEN_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def _mask_secrets(value: str) -> str:
+    out: list[str] = []
+    n = len(value)
+    i = 0
+    while i < n:
+        if value[i : i + 3] == "://":
+            out.append("://")
+            i += 3
+            j = i
+            while j < n and not value[j].isspace() and value[j] not in "/@":
+                j += 1
+            if j < n and value[j] == "@":
+                userinfo = value[i:j]
+                colon = userinfo.find(":")
+                if 0 < colon < len(userinfo) - 1:
+                    out.append("[已隐藏]")
+                    i = j
+                    continue
+            continue
+
+        at_word_start = i == 0 or not _is_word_char(value[i - 1])
+        if at_word_start:
+            matched_token = False
+            for prefix in _TOKEN_PREFIXES:
+                plen = len(prefix)
+                if i + plen <= n and value[i : i + plen].lower() == prefix:
+                    end = i + plen
+                    while end < n and value[end] in _TOKEN_CHARS:
+                        end += 1
+                    if end - (i + plen) >= 12:
+                        out.append("[已隐藏]")
+                        i = end
+                        matched_token = True
+                    break
+            if matched_token:
+                continue
+
+            matched_kv = False
+            for key in _SECRET_KEYS:
+                klen = len(key)
+                if i + klen <= n and value[i : i + klen].lower() == key:
+                    pos = i + klen
+                    if pos < n and value[pos] in "\"'":
+                        pos += 1
+                    while pos < n and value[pos].isspace():
+                        pos += 1
+                    if pos < n and value[pos] in "=:":
+                        pos += 1
+                        while pos < n and value[pos].isspace():
+                            pos += 1
+                        prefix_end = pos
+                        val_pos = pos
+                        if val_pos + 6 < n and value[val_pos : val_pos + 6].lower() == "bearer" and value[val_pos + 6].isspace():
+                            val_pos += 6
+                            while val_pos < n and value[val_pos].isspace():
+                                val_pos += 1
+                        if val_pos < n:
+                            end = val_pos
+                            if value[val_pos] in "\"'":
+                                quote = value[val_pos]
+                                q_end = val_pos + 1
+                                while q_end < n and value[q_end] not in (quote, "\r", "\n"):
+                                    q_end += 1
+                                if q_end < n and value[q_end] == quote:
+                                    end = q_end + 1
+                            if end == val_pos:
+                                while end < n and not value[end].isspace() and value[end] not in ",;":
+                                    end += 1
+                            if end > val_pos:
+                                out.append(value[i:prefix_end])
+                                out.append("[已隐藏]")
+                                i = end
+                                matched_kv = True
+                    break
+            if matched_kv:
+                continue
+
+        out.append(value[i])
+        i += 1
+    return "".join(out)
 
 
 def observation_text(value: str, limit: int = 600) -> str:
     """Keep a compact display and prompt excerpt and mask common credential forms."""
-    sanitized = _SECRET.sub(lambda m: (m.group(1) or "") + "[已隐藏]", value[: limit * 4])
+    sanitized = _mask_secrets(value[: limit * 4])
     return " ".join(sanitized.split())[:limit]
 
 

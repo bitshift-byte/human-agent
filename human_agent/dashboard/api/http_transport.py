@@ -9,7 +9,6 @@ import json
 import logging
 import mimetypes
 import os
-import re
 import stat
 from http import HTTPStatus
 from pathlib import Path
@@ -20,7 +19,7 @@ if TYPE_CHECKING:
     from .server import DashboardServer, StreamQueue
 
 logger = logging.getLogger(__name__)
-IDENTIFIER_RE = re.compile(r"[a-zA-Z0-9_-]{1,64}")
+_IDENTIFIER_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 MAX_REQUEST_BYTES = 768 * 1024
 MAX_ATTACHMENT_REQUEST_BYTES = 10 * 1024 * 1024
 DESKTOP_CSP = (
@@ -32,7 +31,7 @@ DESKTOP_CSP = (
 
 
 def is_identifier(value: Any) -> bool:
-    return isinstance(value, str) and IDENTIFIER_RE.fullmatch(value) is not None
+    return isinstance(value, str) and 1 <= len(value) <= 64 and all(ch in _IDENTIFIER_CHARS for ch in value)
 
 
 def file_revision(info: os.stat_result) -> str:

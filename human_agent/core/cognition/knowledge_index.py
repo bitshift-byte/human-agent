@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from typing import Any
@@ -14,11 +13,16 @@ from human_agent.contracts import (
     conversation_keywords,
 )
 
-_OVERRIDE_RE = re.compile(
-    r"(?:不要|别|不用|无需|跳过|忽略|取消|改用|改为|只用|这次不|本次不|临时改|override|ignore|skip|without)",
-    re.I,
+_OVERRIDE_CUES = (
+    "不要", "别", "不用", "无需", "跳过", "忽略", "取消", "改用", "改为",
+    "只用", "这次不", "本次不", "临时改", "override", "ignore", "skip", "without",
 )
+_CLAUSE_TRANS = str.maketrans("，,。；;", "\n\n\n\n\n")
 _SOURCE_PRIORITY = {"method": 4, "skill": 3, "habit": 2, "lesson": 1}
+
+
+def _has_override_cue(text_lower: str) -> bool:
+    return any(cue in text_lower for cue in _OVERRIDE_CUES)
 
 
 def _clean_text(value: object, limit: int = 240) -> str:
@@ -175,7 +179,7 @@ class UnifiedKnowledgeIndex:
         if organ_id:
             q_tokens.add(organ_id.casefold())
         override_tokens = {tok.casefold() for tok in user_overrides if tok and tok.strip()}
-        has_override_cue = bool(_OVERRIDE_RE.search(query))
+        has_override_cue = _has_override_cue(q_lower)
 
         scored: list[tuple[float, ProceduralKnowledgeItem]] = []
         for item in items:
@@ -193,8 +197,8 @@ class UnifiedKnowledgeIndex:
                 rule_terms = set(item.trigger_tags) | {
                     t for t in conversation_keywords(guidance_cf) if len(t) >= 2
                 }
-                for clause in re.split(r"[，,。；;\n]", q_lower):
-                    if _OVERRIDE_RE.search(clause):
+                for clause in q_lower.translate(_CLAUSE_TRANS).splitlines():
+                    if _has_override_cue(clause):
                         clause_tokens = {t for t in conversation_keywords(clause) if len(t) >= 2}
                         if (clause_tokens & rule_terms) or any(
                             len(term) >= 2 and term in clause for term in rule_terms

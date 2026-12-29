@@ -4,13 +4,21 @@ import { fetchJson, useNeuralStore } from "@/store/useNeuralStore";
 import { PRESENCE_DOT, usePresence } from "@/lib/presence";
 import { cn, formatModelLabel, formatRelativeTime } from "@/lib/utils";
 import { ActionTooltip } from "@/components/ui/primitives";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { PersonaAvatar } from "@/components/ui/PersonaAvatar";
 import type { WorkspaceSession } from "@/types/neural";
 
 interface PeerSpaceStatus {
   enabled: boolean;
   connected?: boolean;
-  online_peers?: { peer_id: string; name: string; title: string; capabilities: string[] }[];
+  online_peers?: {
+    peer_id: string;
+    name: string;
+    title: string;
+    capabilities: string[];
+    protocol?: "mesh" | "a2a";
+    reputation?: { score: number }[];
+  }[];
 }
 
 const capabilityLabels: Record<string, string> = {
@@ -28,6 +36,7 @@ function SidebarPeers() {
 
   useEffect(() => {
     const lifetime = new AbortController();
+    let timer: number | undefined;
     let pending = false;
     async function refresh() {
       if (pending) return;
@@ -38,7 +47,13 @@ function SidebarPeers() {
       lifetime.signal.addEventListener("abort", cancel, { once: true });
       try {
         const next = await fetchJson<PeerSpaceStatus>("/api/peers", { signal: request.signal });
-        if (!lifetime.signal.aborted) setSpace(next);
+        if (!lifetime.signal.aborted) {
+          setSpace(next);
+          if (!next.enabled && timer !== undefined) {
+            window.clearInterval(timer);
+            timer = undefined;
+          }
+        }
       } catch {
         if (!lifetime.signal.aborted) {
           setSpace((previous) => previous?.enabled ? { enabled: true, connected: false } : previous);
@@ -50,10 +65,10 @@ function SidebarPeers() {
       }
     }
     void refresh();
-    const timer = window.setInterval(() => void refresh(), 5000);
+    timer = window.setInterval(() => void refresh(), 5000);
     return () => {
       lifetime.abort();
-      window.clearInterval(timer);
+      if (timer !== undefined) window.clearInterval(timer);
     };
   }, []);
 
@@ -84,11 +99,18 @@ function SidebarPeers() {
       {peers.length ? (
         <ul aria-label="同伴列表" className="mt-1.5 max-h-24 space-y-1 overflow-y-auto border-t border-[var(--border-subtle)] pt-1.5">
           {peers.map((peer) => {
-            const detail = [peer.title, ...peer.capabilities.map((c) => capabilityLabels[c])]
+            const detail = [peer.title, ...peer.capabilities.map((c) => capabilityLabels[c] ?? c)]
               .filter(Boolean).join(" · ");
+            const topScore = peer.reputation?.[0]?.score;
             return (
               <li key={peer.peer_id} className="flex flex-col px-0.5 py-0.5 text-[11px]">
-                <span className="truncate text-[var(--fg-primary)]" title={peer.name}>{peer.name}</span>
+                <span className="flex items-center justify-between gap-1.5">
+                  <span className="truncate text-[var(--fg-primary)]" title={peer.name}>{peer.name}</span>
+                  <span className="flex shrink-0 items-center gap-1 font-mono text-[9px] text-[var(--fg-muted)]">
+                    {peer.protocol === "a2a" && <span className="rounded bg-[var(--bg-elevated)] px-1 text-[var(--accent-primary)]">A2A</span>}
+                    {typeof topScore === "number" && <span>{topScore}分</span>}
+                  </span>
+                </span>
                 {detail && <span className="truncate text-[10px] text-[var(--fg-muted)]" title={detail}>{detail}</span>}
               </li>
             );
@@ -179,16 +201,17 @@ function SessionRow({
   selected,
   running,
   onRename,
+  onRequestDelete,
 }: {
   session: WorkspaceSession;
   selected: boolean;
   running: boolean;
   onRename: () => void;
+  onRequestDelete: () => void;
 }) {
   const selectSession = useNeuralStore((s) => s.selectSession);
   const setMainSession = useNeuralStore((s) => s.setMainSession);
   const togglePinSession = useNeuralStore((s) => s.togglePinSession);
-  const deleteSession = useNeuralStore((s) => s.deleteSession);
   const pinLabel = session.pinned ? "取消置顶" : "置顶对话";
 
   return (
@@ -235,11 +258,7 @@ function SessionRow({
           type="button"
           aria-label="删除对话"
           title="删除对话"
-          onClick={() => {
-            if (window.confirm(`删除对话「${session.title}」及其关联的对话记忆？\n已单独保存的偏好、文件和运行日志会保留。此操作无法撤销。`)) {
-              void deleteSession(session.session_id);
-            }
-          }}
+          onClick={onRequestDelete}
           className={cn(ROW_ACTION, "hover:bg-[var(--status-danger-soft)] hover:text-[var(--status-danger)]")}
         >
           <Trash2 className="size-3.5" />
@@ -266,7 +285,10 @@ function SessionRow({
 
 export function Sidebar() {
   const [editingSessionId, setEditingSessionId] = useState<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<WorkspaceSession | null>(null);
+  const [deleting, setDeleting] = useState(false);
   const [sessionFilter, setSessionFilter] = useState("");
+  const [remoteMatches, setRemoteMatches] = useState<Set<string> | null>(null);
 
   const registeredOrgans = useNeuralStore((s) => s.registeredOrgans);
   const llmProvider = useNeuralStore((s) => s.llmProvider);
@@ -274,6 +296,7 @@ export function Sidebar() {
   const activeSessionId = useNeuralStore((s) => s.activeSessionId);
   const mainSessionId = useNeuralStore((s) => s.mainSessionId);
   const selectSession = useNeuralStore((s) => s.selectSession);
+  const deleteSession = useNeuralStore((s) => s.deleteSession);
   const startNewSession = useNeuralStore((s) => s.startNewSession);
   const creatingSession = useNeuralStore((s) => s.creatingSession);
   const presence = usePresence();
@@ -284,15 +307,53 @@ export function Sidebar() {
   const mainSelected = Boolean(mainSession) && activeSessionId === mainSessionId;
   const query = sessionFilter.trim().toLowerCase();
 
+  useEffect(() => {
+    const trimmed = sessionFilter.trim();
+    if (!trimmed) {
+      setRemoteMatches(null);
+      return;
+    }
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void fetchJson<{ results: { session_id: string }[] }>(
+        `/api/sessions/search?q=${encodeURIComponent(trimmed)}&limit=30`,
+        { signal: controller.signal }
+      )
+        .then((res) => {
+          if (!controller.signal.aborted) {
+            setRemoteMatches(new Set((res.results ?? []).map((item) => item.session_id)));
+          }
+        })
+        .catch(() => {
+          if (!controller.signal.aborted) setRemoteMatches(null);
+        });
+    }, 220);
+    return () => {
+      controller.abort();
+      window.clearTimeout(timer);
+    };
+  }, [sessionFilter]);
+
+  const runningSessionIds = useMemo(() => {
+    const ids = new Set<string>();
+    if (presence.runningTasks.length > 0 && activeSessionId) ids.add(activeSessionId);
+    return ids;
+  }, [presence.runningTasks.length, activeSessionId]);
+
+  const matchesFilter = (session: WorkspaceSession) =>
+    !query ||
+    session.title.toLowerCase().includes(query) ||
+    Boolean(remoteMatches?.has(session.session_id));
+
   const sideChats = useMemo(
     () => sessions.filter((s) => s.session_id !== mainSessionId),
     [sessions, mainSessionId]
   );
   const groupedSessions = useMemo(
-    () => groupSessions(query ? sideChats.filter((s) => s.title.toLowerCase().includes(query)) : sideChats),
-    [sideChats, query]
+    () => groupSessions(query ? sideChats.filter(matchesFilter) : sideChats),
+    [sideChats, query, remoteMatches]
   );
-  const showMain = mainSession && (!query || mainSession.title.toLowerCase().includes(query));
+  const showMain = mainSession && matchesFilter(mainSession);
 
   return (
     <aside
@@ -377,8 +438,9 @@ export function Sidebar() {
                   key={session.session_id}
                   session={session}
                   selected={activeSessionId === session.session_id}
-                  running={activeSessionId === session.session_id && presence.runningTasks.length > 0}
+                  running={runningSessionIds.has(session.session_id)}
                   onRename={() => setEditingSessionId(session.session_id)}
+                  onRequestDelete={() => setDeleteTarget(session)}
                 />
               )
             )}
@@ -401,6 +463,26 @@ export function Sidebar() {
           <span className="shrink-0 tabular-nums">{readyOrgansCount} 位专员</span>
         </p>
       </div>
+
+      <ConfirmDialog
+        open={deleteTarget !== null}
+        onOpenChange={(open) => { if (!open) setDeleteTarget(null); }}
+        title={`删除对话「${deleteTarget?.title ?? ""}」？`}
+        description="将移除这段对话及其关联的对话记忆。\n已单独保存的偏好、文件和运行日志会保留，此操作无法撤销。"
+        confirmLabel="删除对话"
+        tone="danger"
+        busy={deleting}
+        onConfirm={async () => {
+          if (!deleteTarget) return;
+          setDeleting(true);
+          try {
+            await deleteSession(deleteTarget.session_id);
+            setDeleteTarget(null);
+          } finally {
+            setDeleting(false);
+          }
+        }}
+      />
     </aside>
   );
 }

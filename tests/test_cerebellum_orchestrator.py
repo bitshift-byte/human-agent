@@ -122,6 +122,19 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
                          expected_result="verify", verify_command="fixed", on_failure_retry_step="write"),
         ]))
         self.assertTrue(result.success, result.one_line_summary)
+        from human_agent.adapters.acceptance import AcceptanceVerifier
+        from human_agent.contracts import OrganTicket
+        from human_agent.core.cognition import GlobalDelivery
+        history = self.graph.open_conversations()
+        history.create_session("retry")
+        delivery = GlobalDelivery(history, "p", AcceptanceVerifier(self.repo))
+        ticket = delivery.prepare(OrganTicket(result.task_id, result.organ_id, "verify",
+                                               expected_result="code_change", session_id="retry"))
+        delivery.finish(ticket, result, {})
+        ex = delivery.view("retry")["roots"][0]["experience"]
+        self.assertTrue(ex["reworked"])
+        self.assertFalse(ex["first_pass"])
+        self.assertIn("tests", ex["first_failed"])
         first, test, retry, retest = self.tickets
         self.assertEqual(test.worktree_base_ref, test.handoff_packets[0].commit_sha)
         self.assertEqual(first.worktree, retry.worktree)
@@ -142,6 +155,25 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
         self.assertFalse(self.approvals)
         self.assertEqual(git(self.repo, "rev-parse", "HEAD"), self.original)
         self.assertTrue(Path(self.tickets[0].worktree.worktree_path).exists())
+
+    async def test_tool_abort_is_not_evidence_to_redo_a_write_step(self):
+        async def abort_verify(ticket):
+            if ticket.expected_result == "verify":
+                self.tickets.append(ticket)
+                return OrganResult(ticket.task_id, ticket.organ_id, False, "重复调用工具",
+                                   exit_code=-1, runtime_failure="tool_loop")
+            return await self.execute(ticket)
+
+        self.cerebellum._execute_step = abort_verify
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_abort", "write and test", [
+            LimbStepSpec("write", "organ_codex", "left", scope_paths=["left.txt"]),
+            LimbStepSpec("test", "organ_opencode", "verify", depends_on=["write"],
+                         expected_result="verify", verify_command="left", on_failure_retry_step="write"),
+        ]))
+        self.assertEqual(result.runtime_failure, "tool_loop")
+        self.assertEqual([ticket.step_id for ticket in self.tickets], ["write", "test"])
+        self.assertNotIn("重复调用工具", self.progress[-1].detail)
+        self.assertFalse(self.approvals)
 
     async def test_rejected_plan_approval_does_not_move_target(self):
         self.approve = False
@@ -347,7 +379,11 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(text.count(line), 1, text)
 
     async def test_builtin_specialists_have_readable_plan_labels(self):
+        async def inspect(ticket):
+            return OrganResult(ticket.task_id, ticket.organ_id, True, "completed")
+
         self.cerebellum._organ_ids = frozenset({"organ_search_eyes", "organ_code_hands"})
+        self.cerebellum._execute_step = inspect
         result = await self.cerebellum.execute_plan(LimbPlan("plan_labels", "inspect", [
             LimbStepSpec("find", "organ_search_eyes", "find", expected_result="inspect", read_only=True),
             LimbStepSpec("check", "organ_code_hands", "check", depends_on=["find"],
@@ -453,4 +489,104 @@ class CerebellumTest(unittest.IsolatedAsyncioTestCase):
                     self.assertIn("审计结尾建议保留基线", result.deliverable_text)
                 self.assertLessEqual(len(result.deliverable_text), 3600)
                 self.assertLessEqual(len(result.structured_findings), 800)
+
+    async def test_builtin_pure_inspect_skips_worktree_creation(self):
+        seen_worktrees = []
+
+        async def inspect(ticket):
+            seen_worktrees.append(ticket.worktree)
+            return OrganResult(ticket.task_id, ticket.organ_id, True, f"{ticket.step_id} ok",
+                               deliverable_text=f"结果：{ticket.step_id}")
+
+        from unittest.mock import patch
+
+        self.cerebellum._organ_ids = frozenset({"organ_search_eyes", "organ_code_hands"})
+        self.cerebellum._execute_step = inspect
+        with patch.object(self.manager, "create_worktree", wraps=self.manager.create_worktree) as spy:
+            result = await self.cerebellum.execute_plan(LimbPlan("plan_pure_ro", "分头查看前后端", [
+                LimbStepSpec("docs", "organ_search_eyes", "查文档", expected_result="inspect", read_only=True),
+                LimbStepSpec("code", "organ_code_hands", "查代码", expected_result="inspect", read_only=True),
+            ]))
+            self.assertTrue(result.success, result.one_line_summary)
+            self.assertEqual(spy.call_count, 0)
+            self.assertEqual(seen_worktrees, [None, None])
+
+    async def test_max_parallel_steps_caps_wave_concurrency(self):
+        current = 0
+        peak = 0
+
+        async def inspect(ticket):
+            nonlocal current, peak
+            current += 1
+            peak = max(peak, current)
+            await asyncio.sleep(0.03)
+            current -= 1
+            return OrganResult(ticket.task_id, ticket.organ_id, True, f"{ticket.step_id} done")
+
+        capped = CerebellumOrchestrator(
+            self.manager, self.board, execute_step=inspect, authorize=self.cerebellum._authorize,
+            verify=self.cerebellum._verify, on_step=lambda record: self.progress.append(record),
+            organ_ids={"organ_search_eyes", "organ_code_hands"}, max_parallel_steps=2,
+        )
+        steps = [
+            LimbStepSpec(f"s{i}", "organ_code_hands", f"检查 {i}", expected_result="inspect", read_only=True)
+            for i in range(5)
+        ]
+        result = await capped.execute_plan(LimbPlan("plan_sem_cap", "批量检查", steps))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertEqual(peak, 2)
+
+    async def test_same_organ_parallel_deliverables_distinguish_step_headings(self):
+        async def inspect(ticket):
+            return OrganResult(ticket.task_id, ticket.organ_id, True, f"{ticket.step_id} 摘要")
+
+        self.cerebellum._organ_ids = frozenset({"organ_code_hands"})
+        self.cerebellum._execute_step = inspect
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_same_organ", "分头排查", [
+            LimbStepSpec("backend_audit", "organ_code_hands", "查后端", expected_result="inspect", read_only=True),
+            LimbStepSpec("frontend_audit", "organ_code_hands", "查前端", expected_result="inspect", read_only=True),
+        ]))
+        self.assertTrue(result.success, result.one_line_summary)
+        self.assertIn("### 代码专员（backend_audit）", result.deliverable_text)
+        self.assertIn("### 代码专员（frontend_audit）", result.deliverable_text)
+        self.assertIn("backend_audit 摘要", result.deliverable_text)
+        self.assertIn("frontend_audit 摘要", result.deliverable_text)
+
+    async def test_pure_inspect_partial_failure_keeps_completed_branches_and_marks_dependents(self):
+        async def inspect(ticket):
+            if ticket.step_id == "bad_branch":
+                return OrganResult(ticket.task_id, ticket.organ_id, False, "读取超时", exit_code=-1)
+            return OrganResult(ticket.task_id, ticket.organ_id, True, f"{ticket.step_id} 完成",
+                               deliverable_text=f"正常结果：{ticket.step_id}")
+
+        self.cerebellum._organ_ids = frozenset({"organ_search_eyes", "organ_code_hands"})
+        self.cerebellum._execute_step = inspect
+        result = await self.cerebellum.execute_plan(LimbPlan("plan_partial_ro", "多路检查", [
+            LimbStepSpec("ok_a", "organ_search_eyes", "查A", expected_result="inspect", read_only=True),
+            LimbStepSpec("bad_branch", "organ_code_hands", "查B", expected_result="inspect", read_only=True),
+            LimbStepSpec("ok_c", "organ_code_hands", "查C", expected_result="inspect", read_only=True),
+            LimbStepSpec("after_bad", "organ_search_eyes", "汇总B", depends_on=["bad_branch"],
+                         expected_result="inspect", read_only=True),
+        ]))
+        self.assertTrue(result.success)
+        self.assertEqual(result.lamp, SignalLamp.YELLOW)
+        self.assertIn("部分完成（2/4 步成功）", result.one_line_summary)
+        self.assertIn("正常结果：ok_a", result.deliverable_text)
+        self.assertIn("正常结果：ok_c", result.deliverable_text)
+        self.assertIn("未完成：读取超时", result.deliverable_text)
+        self.assertIn("上游步骤 bad_branch 未完成，已跳过", result.deliverable_text)
+
+        # Write plans still fail fast when any branch fails.
+        async def write_fail(ticket):
+            if ticket.step_id == "left":
+                return OrganResult(ticket.task_id, ticket.organ_id, False, "写入失败", exit_code=-1)
+            return OrganResult(ticket.task_id, ticket.organ_id, True, "ok")
+
+        self.cerebellum._organ_ids = frozenset({"organ_codex", "organ_opencode"})
+        self.cerebellum._execute_step = write_fail
+        write_res = await self.cerebellum.execute_plan(LimbPlan("plan_write_ff", "并行写", [
+            LimbStepSpec("left", "organ_codex", "写左", scope_paths=["left.txt"]),
+            LimbStepSpec("right", "organ_opencode", "写右", scope_paths=["right.txt"]),
+        ]))
+        self.assertFalse(write_res.success)
 

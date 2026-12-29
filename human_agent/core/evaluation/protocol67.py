@@ -3,10 +3,10 @@ from typing import Annotated, Literal
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
-from pydantic import Field, PositiveInt, model_validator
+from pydantic import AfterValidator, Field, PositiveInt, model_validator
 
 from .advanced_review import _independent, _verify
-from .paired import Digest, Identifier, Record, Tag, fingerprint
+from .paired import Digest, Identifier, Record, Signature, Tag, fingerprint
 
 Purpose = Literal["replay", "preregister", "audit"]
 
@@ -15,7 +15,7 @@ class Seal(Record):
     purpose: Purpose
     owner: Digest
     payload: dict
-    signature: Annotated[str, Field(pattern=r"^[0-9a-f]{128}$")]
+    signature: Signature
 
 
 def sign67(purpose: Purpose, payload: dict, key: Ed25519PrivateKey) -> dict:
@@ -39,7 +39,21 @@ def verify67(record: dict, purpose: Purpose, owner: str, frozen: str) -> dict:
 
 
 # Only inert text files enter a replay. No archive paths, .env, executable files or commands.
-Filename = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-][a-zA-Z0-9_.-]{0,80}\.(txt|csv|md)$")]
+_FNAME_FIRST = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_FNAME_REST = _FNAME_FIRST | frozenset(".")
+_FNAME_EXTS = (".txt", ".csv", ".md")
+
+
+def _validate_filename(value: str) -> str:
+    for ext in _FNAME_EXTS:
+        if value.endswith(ext):
+            stem = value[: -len(ext)]
+            if 1 <= len(stem) <= 81 and stem[0] in _FNAME_FIRST and all(ch in _FNAME_REST for ch in stem[1:]):
+                return value
+    raise ValueError("Invalid replay filename")
+
+
+Filename = Annotated[str, AfterValidator(_validate_filename)]
 Text = Annotated[str, Field(min_length=1, max_length=65536)]
 
 

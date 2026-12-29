@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from dataclasses import replace
 
 from human_agent.contracts import (
@@ -87,6 +86,13 @@ def skill_outcome(ticket: OrganTicket, result: OrganResult, file: VerifiedFile |
     return "unknown"
 
 
+_ALLOWED_TEMPLATE_PUNCT = frozenset(" #·，。、：()（）《》_-")
+
+
+def _is_safe_template_line(line: str) -> bool:
+    return 1 <= len(line) <= 80 and all(ch.isalnum() or ch in _ALLOWED_TEMPLATE_PUNCT for ch in line)
+
+
 def workflow_fixture(
     ticket: OrganTicket, result: OrganResult, file: VerifiedFile | None,
 ) -> tuple[str, str, str] | None:
@@ -100,7 +106,7 @@ def workflow_fixture(
             damaged = list(file.lines)
             damaged[i] = ""
             if not SynapticPlasticity.matches_template(ticket, replace(file, lines=tuple(damaged))):
-                if observation_text(line, 80) != line or not re.fullmatch(r"[\w #·，。、：()（）《》-]{1,80}", line):
+                if observation_text(line, 80) != line or not _is_safe_template_line(line):
                     return None
                 fields.append((i + 1, line))
         if not fields:

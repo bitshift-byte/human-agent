@@ -7,14 +7,16 @@ from dataclasses import asdict, dataclass, field
 from enum import Enum, StrEnum
 from typing import Any, Literal
 
+from .acceptance import CriterionSpec
 from .dynamic_organ_models import OrganRuntimeConfig, SpecialistProposal
 from .event_models import SignalLamp
 from .graph_models import ActivatedNode, utc_now_iso
 from .orchestration_models import (
     HabitContextItem, HandoffPacket, LimbPlan, LimbStepSpec, TaskContextPack, WorktreeSpec,
 )
-from .peer_models import PEER_CAPABILITY_LABELS, PeerCandidate
+from .peer_models import PeerCandidate, peer_capability_label
 from .proactive_models import ProspectiveIntention
+from .sandbox_models import ExecutionScope
 
 
 class ApprovalMode(StrEnum):
@@ -66,6 +68,10 @@ class ActiveTaskItem:
     specialist_tokens: int | None = None
     thinking_text: str = ""
     step_thinking: dict[str, str] = field(default_factory=dict)
+    trace_id: str = ""
+    span_id: str = ""
+    parent_span_id: str = ""
+    execution_scope: ExecutionScope | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -196,6 +202,8 @@ class DesktopSnapshot:
     protected_project: bool = False
     context_epoch: dict[str, Any] | None = None
     omitted_index: list[dict[str, Any]] = field(default_factory=list)
+    # Original activation for a same-turn topic change. Not part of the model payload.
+    unscoped_neurons: list[ActivatedNode] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -266,6 +274,7 @@ class BrainDecision:
     prospective_intention: ProspectiveIntention | None = None
     # The model's own line for a dispatch. Empty when reply_text uses the fixed wording.
     dispatch_note: str = ""
+    acceptance_criteria: list[CriterionSpec] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -287,6 +296,7 @@ class BrainDecision:
             "spawn_specialist": self.spawn_specialist is not None,
             "create_specialist": self.create_specialist is not None,
             **({"dispatch_note": self.dispatch_note} if self.dispatch_note else {}),
+            **({"acceptance_criteria": [c.to_dict() for c in self.acceptance_criteria]} if self.acceptance_criteria else {}),
             **({"memory_uri": self.memory_uri} if self.memory_uri is not None else {}),
             **({"schedule_action": asdict(self.schedule_action)} if self.schedule_action is not None else {}),
         }
@@ -333,6 +343,7 @@ class OrganTicket:
     organ_config: OrganRuntimeConfig | None = None
     goal_step: bool = False
     requirements: dict[str, Any] = field(default_factory=dict)
+    acceptance_criteria: list[CriterionSpec] = field(default_factory=list)
     method_card_title: str = ""
     acceptance_generation: str = ""
     stage_file: bool = False
@@ -345,12 +356,18 @@ class OrganTicket:
     document_step: bool = False
     review_paths: tuple[str, ...] = ()
     revision_feedback: str = ""
+    prior_attempts: list[dict[str, Any]] = field(default_factory=list)
+    activated_concepts: list[str] = field(default_factory=list)
+    trace_id: str = ""
+    span_id: str = ""
+    parent_span_id: str = ""
+    execution_scope: ExecutionScope | None = None
 
     @property
     def approval_instruction(self) -> str:
         if self.peer_capability is None:
             return self.instruction
-        label = PEER_CAPABILITY_LABELS[self.peer_capability]
+        label = peer_capability_label(self.peer_capability)
         text = f"{self.instruction}\n\n目标实例　{self.peer_id}\n协作类别　{label}"
         if self.source_needed:
             text += f"\n需要核对的共享资料　{self.source_needed}"
@@ -436,6 +453,9 @@ class DocumentReview:
     issues: tuple[str, ...] = ()
 
 
+RuntimeFailure = Literal["", "retrieval_loop", "tool_loop", "runtime_error"]
+
+
 @dataclass(slots=True)
 class OrganResult:
     task_id: str
@@ -477,6 +497,7 @@ class OrganResult:
     bundle_checks: list[dict] = field(default_factory=list)
     initial_checks: list[dict] = field(default_factory=list)
     repair_count: int = 0
+    runtime_failure: RuntimeFailure = ""
 
 
 class BrainReviewAction(str, Enum):
@@ -522,6 +543,7 @@ class OrganReportPacket:
     verification_exit_code: int | None = None
     deliverable_text: str = ""
     user_style_hint: str = ""
+    runtime_failure: RuntimeFailure = ""
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -559,6 +581,7 @@ class SubAgentRunOutput:
     document_readbacks: tuple[Callable[[], VerifiedFile | None], ...] = field(default=(), repr=False, compare=False)
     command_digest: str = ""
     verified_command: str = ""
+    runtime_failure: RuntimeFailure = ""
 
 
 @dataclass(slots=True)

@@ -5,11 +5,11 @@ from __future__ import annotations
 import asyncio
 import json
 import os
-import re
 import secrets
 import signal
 import socket
 import stat
+import string
 import time
 from collections.abc import Awaitable, Callable, Collection
 from contextlib import asynccontextmanager, nullcontext, suppress
@@ -27,17 +27,43 @@ from human_agent.contracts import (
     display_command_summary, display_tool_path, sanitize_deliverable_text, select_specialist_prose, visible_task_text,
 )
 from human_agent.core.dynamic_organs import CliExecutionPolicy, validate_cli_runtime_config
-from human_agent.ports import SkillRegistryPort, WorktreeError, WorktreeManagerPort
+from human_agent.ports import SkillRegistryPort, WorktreeError, WorktreeManagerPort, WorktreeRegistryPort
 
 from ..builtin_tools import render_pinned_references
 from ..worktree_artifacts import save_worktree_patch
-from ..command_sandbox import CommandArtifact, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command
+from ..command_sandbox import (
+    CommandArtifact, ExternalReadTarget, WorkspaceBoundaryError, WorkspaceFiles, execute_workspace_command,
+    resolve_external_read_target,
+)
 from .driver import SESSION_ID, CliDriver, CliInvocation, CliSettings, ConfiguredDriver, StreamEvent
 from .sandbox import NativeCliSandbox, checkout_protected_paths, normalize_scope_paths
 
-_KEY = re.compile(r"[A-Za-z0-9_-]{1,96}")
-_SESSION_DIRECTORY = re.compile(r"session-[0-9a-f]{24}")
+_KEY_CHARS = frozenset(string.ascii_letters + string.digits + "_-")
+_HEX_LOWER = frozenset("0123456789abcdef")
 _MAX_LOG_BYTES = 24 * 1024 * 1024
+
+
+def _is_valid_key(value: str) -> bool:
+    return 1 <= len(value) <= 96 and all(ch in _KEY_CHARS for ch in value)
+
+
+def _is_session_directory_name(name: str) -> bool:
+    return len(name) == 32 and name.startswith("session-") and all(ch in _HEX_LOWER for ch in name[8:])
+
+
+def _extract_needs_input_question(text: str) -> str | None:
+    prefix = "HA_NEEDS_INPUT:"
+    lines = text.split("\n")
+    for idx, line in enumerate(lines):
+        if line.startswith(prefix):
+            rest = line[len(prefix):]
+            if rest:
+                return rest.lstrip()
+            for next_line in lines[idx + 1:]:
+                stripped = next_line.lstrip()
+                if stripped:
+                    return stripped
+    return None
 _MAX_DRAFT_CHARS = 32_000
 _MERGE = "merge_worktree_changes"
 _INIT_BASELINE = "init_git_baseline"
@@ -89,7 +115,7 @@ def _resume_directory(root: Path, fingerprint: str, session_id: str | None) -> P
     if not isinstance(receipt, dict) or (receipt.get("fingerprint"), receipt.get("session_id")) != (fingerprint, session_id):
         return None
     name = receipt.get("state")
-    if not isinstance(name, str) or not _SESSION_DIRECTORY.fullmatch(name):
+    if not isinstance(name, str) or not _is_session_directory_name(name):
         return None
     state = root / name
     return state if state.is_dir() and not state.is_symlink() else None
@@ -160,6 +186,7 @@ class CliSubAgentRuntime:
         resolve_model_profile: Callable[[str], ModelProfileCredentials] | None = None,
         specialist_memory: SpecialistMemory | None = None,
         skill_registry: SkillRegistryPort | None = None,
+        worktree_registry: WorktreeRegistryPort | None = None,
     ) -> None:
         self.workspace = workspace.resolve()
         self.logs_dir = logs_dir.resolve()
@@ -176,6 +203,7 @@ class CliSubAgentRuntime:
         self.resolve_model_profile = resolve_model_profile
         self.specialist_memory = specialist_memory
         self.skill_registry = skill_registry
+        self.worktree_registry = worktree_registry
         self._running: set[str] = set()
 
     def availability(self) -> tuple[bool, str]:
@@ -252,7 +280,7 @@ class CliSubAgentRuntime:
             result.one_line_summary = _ISOLATION_UNAVAILABLE
             return result
         key = ticket.worktree_key or ticket.task_id
-        if not _KEY.fullmatch(ticket.task_id) or not _KEY.fullmatch(key) or key in self._running:
+        if not _is_valid_key(ticket.task_id) or not _is_valid_key(key) or key in self._running:
             result.one_line_summary = "任务标识无效，或该工作树仍有执行中的任务。"
             return result
         if ticket.cli_session_id and not SESSION_ID.fullmatch(ticket.cli_session_id):
@@ -282,10 +310,51 @@ class CliSubAgentRuntime:
         spec = ticket.worktree
         read_only = (ticket.read_only or (spec is not None and spec.read_only)
                      or ticket.expected_result not in ("code_change", "file", "engineering"))
-        if spec is None:
-            has_baseline = await asyncio.to_thread(self.worktrees.has_baseline)
+        target_ws = Path(ticket.execution_scope.workspace_root).resolve(strict=False) if ticket.execution_scope else self.workspace
+        target_trees = (
+            self.worktree_registry.for_workspace(target_ws)
+            if self.worktree_registry is not None and ticket.execution_scope is not None
+            else self.worktrees
+        )
+        external: ExternalReadTarget | None = None
+        if spec is None and ticket.execution_scope is None:
+            external = resolve_external_read_target(
+                workspace=self.workspace, protected_paths=self.protected_paths,
+                user_request=ticket.user_request, source_needed=ticket.source_needed,
+            )
+            if external is not None:
+                if external.status == "forbidden":
+                    result.spinal_violation = True
+                    result.one_line_summary = external.reason
+                    return
+                if external.status in {"missing", "ambiguous"}:
+                    result.needs_input = True
+                    result.one_line_summary = external.reason
+                    return
+                if not read_only:
+                    result.needs_input = True
+                    result.one_line_summary = (
+                        f"外部路径 {external.display_path} 目前仅支持审批后的只读排查，不支持跨工作区直接修改。"
+                        "如需修改，请将工作区切换到该目录后再执行。"
+                    )
+                    return
+                if self.on_tool_action is None or not await self.on_tool_action(
+                    ticket.task_id, ticket.organ_id, f"只读访问工作区外路径 {external.display_path}",
+                    rule="external_directory_read",
+                ):
+                    result.approval_denied = True
+                    result.one_line_summary = f"未批准只读访问外部路径 {external.display_path}。"
+                    return
+        scoped_ro_external = (
+            ticket.execution_scope is not None
+            and ticket.execution_scope.is_external_workspace
+            and not ticket.execution_scope.allow_workspace_writes
+        )
+        external_read = (external is not None and external.status == "ok") or scoped_ro_external
+        if spec is None and not external_read:
+            has_baseline = await asyncio.to_thread(target_trees.has_baseline)
             if not has_baseline and not read_only:
-                proposal = await asyncio.to_thread(self.worktrees.inspect_baseline_bootstrap)
+                proposal = await asyncio.to_thread(target_trees.inspect_baseline_bootstrap)
                 if proposal is not None:
                     if self.on_tool_action is None:
                         result.one_line_summary = "写任务需要 Git 仓库根目录。请指定已有提交的仓库，或先初始化并提交基线。"
@@ -296,12 +365,12 @@ class CliSubAgentRuntime:
                         result.baseline_approved = False
                         result.one_line_summary = "未批准初始化 Git 基线，任务未修改当前目录。"
                         return
-                    await asyncio.to_thread(self.worktrees.bootstrap_baseline)
+                    await asyncio.to_thread(target_trees.bootstrap_baseline)
                     self._progress(ticket, "已建立 Git 初始基线，正在创建隔离工作树")
                 has_baseline = True
             if has_baseline:
                 spec = await asyncio.to_thread(
-                    self.worktrees.create_worktree, key, ticket.worktree_branch or f"ha/{key}/task",
+                    target_trees.create_worktree, key, ticket.worktree_branch or f"ha/{key}/task",
                     ticket.worktree_base_ref, read_only,
                 )
         result.worktree = spec
@@ -312,13 +381,29 @@ class CliSubAgentRuntime:
         if not state.resolve().is_relative_to(self.logs_dir):
             raise ValueError("任务会话目录无效。")
         log_path = self.logs_dir / f"{ticket.task_id}_cli.jsonl"
-        snapshot = nullcontext(Path(spec.worktree_path)) if spec else WorkspaceFiles(
-            self.workspace, checkout_protected_paths(self.workspace, self.workspace, self.protected_paths),
-        ).snapshot()
+        ext_display: str | None = None
+        if external_read:
+            if external is not None and external.root is not None:
+                snapshot = WorkspaceFiles(
+                    external.root, self.protected_paths, allowed_files=external.allowed_files,
+                ).snapshot()
+                ext_display = external.display_path
+            else:
+                assert ticket.execution_scope is not None
+                allowed = tuple(Path(p) for p in ticket.execution_scope.allowed_files) if ticket.execution_scope.allowed_files else None
+                snapshot = WorkspaceFiles(target_ws, self.protected_paths, allowed_files=allowed).snapshot()
+                ext_display = ticket.execution_scope.source_display_path or ticket.execution_scope.workspace_root
+        else:
+            snapshot = nullcontext(Path(spec.worktree_path)) if spec else WorkspaceFiles(
+                target_ws, checkout_protected_paths(target_ws, target_ws, self.protected_paths),
+            ).snapshot()
         try:
             with snapshot as cwd, _open_log(log_path) as log:
                 result.trace_file_path = str(log_path)
-                await self._run_in_checkout(ticket, skill, spec, cwd, state, log, result, read_only, policy)
+                await self._run_in_checkout(
+                    ticket, skill, spec, cwd, state, log, result, read_only, policy,
+                    external_display_path=ext_display,
+                )
         finally:
             if (spec and spec.read_only and not ticket.defer_merge_approval
                     and not (ticket.root_task_id or result.needs_input)):
@@ -327,6 +412,7 @@ class CliSubAgentRuntime:
     async def _run_in_checkout(
         self, ticket: OrganTicket, skill: str, spec: WorktreeSpec | None, cwd: Path,
         state: Path, log: TextIO, result: SubAgentRunOutput, read_only: bool, policy: _RunPolicy,
+        *, external_display_path: str | None = None,
     ) -> None:
         cwd = cwd.resolve()
         protected = checkout_protected_paths(self.workspace, cwd, self.protected_paths)
@@ -352,7 +438,10 @@ class CliSubAgentRuntime:
         prompt_transport = getattr(self.driver, "prompt_transport", None) if config is not None else None
         prompt_file = state / "request.txt" if prompt_transport == "file" else None
         invocation = CliInvocation(
-            cwd, state, self._prompt(ticket, skill, read_only, prompt_context=prompt_context), read_only, ticket.cli_session_id,
+            cwd, state, self._prompt(
+                ticket, skill, read_only, prompt_context=prompt_context,
+                external_display_path=external_display_path,
+            ), read_only, ticket.cli_session_id,
             Path(ticket.collab_board_path).resolve() if ticket.collab_board_path else None,
             notes_path=Path(ticket.notes_path) if ticket.notes_path else None,
             settings=policy.settings, max_steps=config.execution.max_steps if config else None,
@@ -372,7 +461,8 @@ class CliSubAgentRuntime:
                         stdin_text=invocation.prompt if invocation.prompt_on_stdin else None,
                     )
         except TimeoutError:
-            result.one_line_summary = "CLI 执行超时，已终止。可减少工单范围后重试。"
+            result.runtime_failure = "runtime_error"
+            result.one_line_summary = "CLI 执行超时，已终止。"
             return
         finally:
             if prompt_file is not None:
@@ -383,6 +473,7 @@ class CliSubAgentRuntime:
             result.one_line_summary = "脊髓规则已拦截高危工具操作。请调整工单后重试。"
             return
         if not finished or cli_failed or result.exit_code:
+            result.runtime_failure = "runtime_error"
             if not result.one_line_summary:
                 result.one_line_summary = f"{self.driver.cli_name}未完成本次工单。请检查模型网关、CLI 凭证和运行日志。"
             return
@@ -390,9 +481,9 @@ class CliSubAgentRuntime:
             ConfiguredDriver.save_settings(resume_root / "resume.json", {
                 "fingerprint": fingerprint, "session_id": result.cli_session_id, "state": state.name,
             })
-        if question := re.search(r"(?:^|\n)HA_NEEDS_INPUT:\s*([^\n]+)", text):
+        if (question := _extract_needs_input_question(text)) is not None:
             result.needs_input = True
-            result.one_line_summary = _clean_line(question.group(1)) or "请提供完成任务所需的材料。"
+            result.one_line_summary = _clean_line(question) or "请提供完成任务所需的材料。"
             return
         if spec and not read_only:
             result.commit_sha, result.changed_files, diff_summary = await asyncio.to_thread(
@@ -778,9 +869,15 @@ class CliSubAgentRuntime:
     @staticmethod
     def _prompt(
         ticket: OrganTicket, skill: str, read_only: bool, *, prompt_context: Collection[str] | None = None,
+        external_display_path: str | None = None,
     ) -> str:
+        opening = (
+            f"当前目录（.）是已获批只读挂载的外部路径快照：{external_display_path}。请直接用相对路径检查，不要修改任何文件。"
+            if external_display_path
+            else "在当前目录的隔离工作树内完成工单。使用工具实际执行。Git 提交和合并由调度器处理，请直接编辑文件后结束。"
+        )
         sections = [
-            "在当前目录的隔离工作树内完成工单。使用工具实际执行。Git 提交和合并由调度器处理，请直接编辑文件后结束。",
+            opening,
             "禁止推送、切换分支、修改 Git 设置或向外部发送资料。",
             "缺少必需材料时，最后一条回复以 HA_NEEDS_INPUT: 开头，紧接具体需要的材料。",
             "只读检查。" if read_only else "仅修改工单需要的文件，结束时给出一句话结果。",

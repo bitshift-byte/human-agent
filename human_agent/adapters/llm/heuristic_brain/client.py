@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 from human_agent.contracts import (
     ActionType, BrainDecision, DesktopSnapshot, LearnedHabitSpec, NeuronType,
     explicit_habit_rule, is_forget_request, is_remember_request,
@@ -50,7 +48,7 @@ class HeuristicBrainClient:
             )
 
         # 2. Check if user asks about active task progress
-        if re.search(r"^(?:查(?:一下|看)?(?:任务)?进度|进度如何|在忙啥|忙什么|任务到哪)", text):
+        if any(text.startswith(prefix) for prefix in ("查进度", "查一下进度", "查看进度", "查任务进度", "查看任务进度", "进度如何", "在忙啥", "忙什么", "任务到哪")):
             if not desktop.task_board:
                 return BrainDecision(
                     action=ActionType.REPLY_NOW,
@@ -94,7 +92,7 @@ class HeuristicBrainClient:
         return BrainDecision(
             action=ActionType.REPLY_NOW,
             reply_text=(
-                "你好！" if re.fullmatch(r"(?:你好|您好|嗨|hi|hello)[！!。.\s]*", text, re.I)
+                "你好！" if text.rstrip("！!。.\t \n").casefold() in {"你好", "您好", "嗨", "hi", "hello"}
                 else "当前未连接模型，暂时无法回答这个问题。"
             ),
         )

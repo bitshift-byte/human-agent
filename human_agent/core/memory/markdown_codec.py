@@ -3,26 +3,86 @@
 from __future__ import annotations
 
 import hashlib
-import re
 
 SYNC_START = "<!-- human-agent:synced:start -->"
 SYNC_END = "<!-- human-agent:synced:end -->"
-_SYNC_BLOCK_RE = re.compile(
-    re.escape(SYNC_START) + r".*?" + re.escape(SYNC_END),
-    re.DOTALL,
-)
-_HEADING_RE = re.compile(r"^#{1,6}\s+(.+)$")
-_BULLET_RE = re.compile(r"^\s*[-*+]\s+(?:\[[ xX]\]\s+)?(.+?)\s*$")
-_KV_RE = re.compile(r"^([^:：]{1,40})\s*[:：]\s*(.+)$")
+
+
+def _find_synced_span(text: str, start: int = 0) -> tuple[int, int] | None:
+    s_idx = text.find(SYNC_START, start)
+    if s_idx == -1:
+        return None
+    e_idx = text.find(SYNC_END, s_idx + len(SYNC_START))
+    if e_idx == -1:
+        return None
+    return s_idx, e_idx + len(SYNC_END)
 
 
 def strip_synced_section(text: str) -> str:
     """Remove auto-generated synced block before parsing human-edited rules."""
-    return _SYNC_BLOCK_RE.sub("", text).strip()
+    parts: list[str] = []
+    pos = 0
+    while True:
+        span = _find_synced_span(text, pos)
+        if span is None:
+            parts.append(text[pos:])
+            break
+        parts.append(text[pos : span[0]])
+        pos = span[1]
+    return "".join(parts).strip()
+
+
+def _parse_heading(line: str) -> str | None:
+    s = line.strip()
+    if not s.startswith("#"):
+        return None
+    hashes = 0
+    while hashes < len(s) and s[hashes] == "#":
+        hashes += 1
+    if not (1 <= hashes <= 6) or hashes >= len(s) or not s[hashes].isspace():
+        return None
+    title = s[hashes:].lstrip()
+    return title if title else None
+
+
+def _parse_bullet(line: str) -> str | None:
+    s = line.lstrip()
+    if len(s) < 2 or s[0] not in "-*+" or not s[1].isspace():
+        return None
+    rest = s[1:].lstrip()
+    if len(rest) >= 4 and rest[0] == "[" and rest[1] in " xX" and rest[2] == "]" and rest[3].isspace():
+        rest = rest[3:].lstrip()
+    item = rest.strip()
+    return item if item else None
+
+
+def _parse_kv(item: str) -> tuple[str, str] | None:
+    c_ascii = item.find(":")
+    c_full = item.find("：")
+    indices = [idx for idx in (c_ascii, c_full) if idx != -1]
+    if not indices:
+        return None
+    sep = min(indices)
+    raw_key = item[:sep]
+    if not raw_key or len(raw_key.rstrip()) > 40 or not raw_key.strip():
+        return None
+    val = item[sep + 1 :].lstrip()
+    if not val:
+        return None
+    return raw_key.strip(), val
 
 
 def _slot_key(raw_key: str, *, prefix: str, idx: int) -> str:
-    cleaned = re.sub(r"[^a-z0-9_-]+", "_", raw_key.casefold()).strip("_-")
+    chars: list[str] = []
+    prev_sep = False
+    for ch in raw_key.casefold():
+        if ch.isascii() and (ch.isalnum() or ch in "_-"):
+            chars.append(ch)
+            prev_sep = False
+        elif not prev_sep:
+            chars.append("_")
+            prev_sep = True
+    cleaned = "".join(chars).strip("_-")
     if cleaned and cleaned[0].isalnum():
         return cleaned[:40]
     digest = hashlib.sha256(f"{prefix}:{raw_key}:{idx}".encode("utf-8")).hexdigest()[:8]
@@ -38,20 +98,17 @@ def parse_user_markdown(text: str) -> list[tuple[str, str]]:
     idx = 0
 
     for line in body.splitlines():
-        hm = _HEADING_RE.match(line.strip())
-        if hm:
-            heading = hm.group(1).strip()
+        hm = _parse_heading(line)
+        if hm is not None:
+            heading = hm.strip()
             continue
-        bm = _BULLET_RE.match(line)
-        if not bm:
-            continue
-        item = bm.group(1).strip()
-        if not item or item.startswith("<!--"):
+        item = _parse_bullet(line)
+        if item is None or item.startswith("<!--"):
             continue
         idx += 1
-        kv = _KV_RE.match(item)
-        if kv:
-            key, val = kv.group(1).strip(), kv.group(2).strip()
+        kv = _parse_kv(item)
+        if kv is not None:
+            key, val = kv
             slot = _slot_key(f"{heading}_{key}", prefix="pref", idx=idx)
             fact_text = f"{key}：{val}"
         else:
@@ -85,21 +142,18 @@ def parse_memory_markdown(text: str) -> list[tuple[str, str, str]]:
     idx = 0
 
     for line in body.splitlines():
-        hm = _HEADING_RE.match(line.strip())
-        if hm:
-            heading = hm.group(1).strip()
+        hm = _parse_heading(line)
+        if hm is not None:
+            heading = hm.strip()
             category = _classify_memory_heading(heading)
             continue
-        bm = _BULLET_RE.match(line)
-        if not bm:
-            continue
-        item = bm.group(1).strip()
-        if not item or item.startswith("<!--"):
+        item = _parse_bullet(line)
+        if item is None or item.startswith("<!--"):
             continue
         idx += 1
-        kv = _KV_RE.match(item)
-        if kv:
-            key, val = kv.group(1).strip(), kv.group(2).strip()
+        kv = _parse_kv(item)
+        if kv is not None:
+            key, val = kv
             slot = _slot_key(f"{category}_{key}", prefix=category, idx=idx)
             fact_text = f"{key}：{val}"
         else:
@@ -118,8 +172,9 @@ def _merge_synced_block(existing_text: str, default_header: str, synced_lines: l
     block = "\n".join([SYNC_START, *synced_lines, SYNC_END])
     if not existing_text.strip():
         return f"{default_header.rstrip()}\n\n{block}\n"
-    if _SYNC_BLOCK_RE.search(existing_text):
-        replaced = _SYNC_BLOCK_RE.sub(lambda _: block, existing_text, count=1)
+    span = _find_synced_span(existing_text)
+    if span is not None:
+        replaced = existing_text[: span[0]] + block + existing_text[span[1] :]
         return replaced.rstrip() + "\n"
     return existing_text.rstrip() + "\n\n" + block + "\n"
 

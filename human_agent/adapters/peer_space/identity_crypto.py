@@ -7,7 +7,6 @@ import binascii
 import hashlib
 import json
 import os
-import re
 import stat
 import tempfile
 import time
@@ -33,9 +32,8 @@ _KEY_TAG = b"Human Agent X25519 key v1\x00"
 _FILE_TAG = b"HA-PEER-IDENTITY-1\x00"
 _MAX_KEY_FILE = 8192
 _MAX_PAYLOAD = 32 * 1024
-_ROOM_HASH = re.compile(r"[0-9a-f]{64}")
-_PEER_ID = re.compile(r"ha-[0-9a-f]{32}")
-_ENCODED = re.compile(r"[A-Za-z0-9_-]+")
+_HEX_LOWER = frozenset("0123456789abcdef")
+_B64URL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
 _DIRECT_KINDS = ("request", "reply", "ack")
 _CARD_FIELDS = {"v", "room", "profile", "signing_key", "exchange_key", "signature"}
 _HEADER_FIELDS = ("v", "room", "sender", "recipient", "kind", "id", "issued_at")
@@ -55,7 +53,7 @@ def _encoded(value: bytes) -> str:
 
 def _decoded(value: object, maximum: int, *, exact: bool = True) -> bytes:
     max_length = (4 * maximum + 2) // 3
-    if not isinstance(value, str) or len(value) > max_length or not _ENCODED.fullmatch(value):
+    if not isinstance(value, str) or not value or len(value) > max_length or not all(ch in _B64URL_CHARS for ch in value):
         raise ValueError("协作密文的编码无效。")
     try:
         padding = "=" * (-len(value) % 4)
@@ -69,7 +67,7 @@ def _decoded(value: object, maximum: int, *, exact: bool = True) -> bytes:
 
 
 def _check_room(room: object) -> None:
-    if not isinstance(room, str) or not _ROOM_HASH.fullmatch(room):
+    if not isinstance(room, str) or len(room) != 64 or not all(ch in _HEX_LOWER for ch in room):
         raise ValueError("协作房间标识无效。")
 
 

@@ -76,8 +76,8 @@ class ProactiveCoordinator:
             task = asyncio.create_task(
                 b._appraise_observation(observation, lit_nodes, matched), name="observation-appraisal",
             )
-            b._bg_tasks.add(task)
-            task.add_done_callback(b._bg_tasks.discard)
+            b._task_state.bg_tasks.add(task)
+            task.add_done_callback(b._task_state.bg_tasks.discard)
             b._observation_appraisals[observation.observation_id] = task
             task.add_done_callback(lambda _: b._observation_appraisals.pop(observation.observation_id, None))
         elif not b._stopping and b.observations_enabled():
@@ -106,7 +106,7 @@ class ProactiveCoordinator:
             try:
                 lit_nodes = b._activator.activate(
                     b._store, f"{observation.title}\n{observation.summary}\n{observation.source_id}",
-                    local_only=True, organ_specs=b._all_dynamic_specs, rank_candidates=b._rank_experience,
+                    local_only=True, organ_specs=b._organ_state.all_dynamic_specs, rank_candidates=b._rank_experience,
                 ).top_nodes
             except Exception:
                 logger.warning("Local graph lookup failed for observation %s", observation.observation_id, exc_info=True)
@@ -193,7 +193,7 @@ class ProactiveCoordinator:
 
     async def investigate_observation(self, observation: ObservationEvent, decision: AppraisalDecision) -> str:
         b = self._brain
-        organ = b._organs.get("organ_search_eyes")
+        organ = b._organ_state.organs.get("organ_search_eyes")
         if organ is None:
             return ""
         try:
@@ -271,7 +271,7 @@ class ProactiveCoordinator:
         if red:
             b._send_proactive_notice(decision.user_notice, SignalLamp.RED, scope)
         else:
-            b._deferred_yellow_notices.append(DeferredOrganNotice(notice, scope, None, None))
+            b._policy_state.deferred_yellow_notices.append(DeferredOrganNotice(notice, scope, None, None))
             b._flush_notices_if_idle()
         b._emit_proactive_thought(observation_id, stage)
 
@@ -294,7 +294,7 @@ class ProactiveCoordinator:
         if b._auto_approve_by_mode(ticket, verdict):
             self.resolve_proactive_proposal(ticket, True, "")
             return
-        organ = b._organs.get(ticket.organ_id)
+        organ = b._organ_state.organs.get(ticket.organ_id)
         b._bus.emit_nowait(NeuralEvent(
             EventKind.SPINAL_HOLD, SignalLamp.RED, "spinal_guard",
             build_spinal_hold_payload(
@@ -328,9 +328,9 @@ class ProactiveCoordinator:
             return
         if ticket.organ_id == "proactive_im":
             task = asyncio.create_task(b._perform_proactive_send(observation_id), name="approved-proactive-send")
-            b._bg_tasks.add(task)
-            task.add_done_callback(b._bg_tasks.discard)
-        elif organ := b._organs.get(ticket.organ_id):
+            b._task_state.bg_tasks.add(task)
+            task.add_done_callback(b._task_state.bg_tasks.discard)
+        elif organ := b._organ_state.organs.get(ticket.organ_id):
             b._start_task(organ, ticket, "")
         else:
             b._proactive.transition_proposal(
@@ -360,11 +360,11 @@ class ProactiveCoordinator:
     def finish_proactive_task(self, ticket: OrganTicket, result: OrganResult, item: ActiveTaskItem) -> None:
         b = self._brain
         assert b._proactive is not None and ticket.proactive_observation_id is not None
-        b._active_tasks.pop(ticket.task_id, None)
-        b._running_tickets.pop(ticket.task_id, None)
+        b._task_state.active_tasks.pop(ticket.task_id, None)
+        b._task_state.running_tickets.pop(ticket.task_id, None)
         item.status = "completed" if result.success else "failed"
         item.one_line_status = result.one_line_summary
-        b._recent_tasks.appendleft(item)
+        b._task_state.recent_tasks.appendleft(item)
         b._cleanup_review_checkout(result)
         b._proactive.transition_proposal(
             ticket.proactive_observation_id, "approved", item.status,
@@ -406,8 +406,8 @@ class ProactiveCoordinator:
         }
         if hidden:
             b._proactive.suppress_notices(list(hidden))
-            b._deferred_yellow_notices[:] = [
-                notice for notice in b._deferred_yellow_notices
+            b._policy_state.deferred_yellow_notices[:] = [
+                notice for notice in b._policy_state.deferred_yellow_notices
                 if notice.scope.get("proactive_observation_id") not in hidden
             ]
         for hold in b._spinal.list_held():
@@ -470,5 +470,5 @@ class ProactiveCoordinator:
             if row["stage"] == "proposed_l3":
                 b._send_proactive_notice(notice, SignalLamp.RED, scope)
             else:
-                b._deferred_yellow_notices.append(DeferredOrganNotice(notice, scope, None, None))
+                b._policy_state.deferred_yellow_notices.append(DeferredOrganNotice(notice, scope, None, None))
         b._flush_notices_if_idle()

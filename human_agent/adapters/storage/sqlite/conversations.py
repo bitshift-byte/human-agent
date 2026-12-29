@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 from pathlib import Path
 from threading import RLock
@@ -26,21 +25,93 @@ _SESSION_SELECT = """
     SELECT s.session_id, s.title, s.created_at, s.updated_at,
         COALESCE((SELECT SUM(t.pending_approvals) FROM workspace_turns AS t
             WHERE t.session_id = s.session_id AND t.pending_approvals > 0), 0) AS pending_approvals,
-        COALESCE(s.pinned, 0) AS pinned
+        COALESCE(s.pinned, 0) AS pinned,
+        COALESCE(s.workspace_root, '') AS workspace_root
     FROM workspace_sessions AS s
 """
-_ARTIFACT_PATH = re.compile(
-    r'''(?<![A-Za-z0-9_./])(?:data/(?:logs|artifacts)|artifacts)/[^\s`"'*<>|\\()\[\]（），。；：！？、】]+''',
+_ARTIFACT_PREFIXES = ("data/logs/", "data/artifacts/", "artifacts/")
+_PATH_PRECEDE_BLOCKED = frozenset(
+    "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./"
 )
+_PATH_STOP_CHARS = frozenset("""`"'*<>|\\()[]（），。；：！？、】""")
 # Turns saved before replies carried dispatched_task_id can only be recognized by wording.
-_TASK_ACK = re.compile(
-    r"^(?:(?:好的|收到)[，,。！!\s]*)?(?:我(?:先|这就)?去(?:查|找|看看|检查)(?:一下)?|已接单|等待审批|任务已取消|"
-    r"(?:我先|已|已经)?(?:交给|交由|派给|安排)[^。！？!?\n]{0,48})[。！？!?]*$",
+_ACK_FIXED_BODIES = frozenset({
+    "已接单", "等待审批", "任务已取消",
+    *(
+        f"我{a}去{b}{c}"
+        for a in ("", "先", "这就")
+        for b in ("查", "找", "看看", "检查")
+        for c in ("", "一下")
+    ),
+})
+_ACK_DELEGATE_PREFIXES = tuple(
+    f"{a}{b}" for a in ("我先", "已经", "已", "") for b in ("交给", "交由", "派给", "安排")
 )
-_INCOMPLETE_OUTCOME = re.compile(r"^(?:编排未完成[。，,]|(?:好的[，,。\s]*)?任务已取消[。！!]?)")
+_ACK_LEAD_PUNCT = frozenset("，,。！!")
+_ACK_TRAIL_PUNCT = frozenset("。！？!?")
+_ACK_FORBIDDEN_REST = frozenset("。！？!?\n")
 _GENERIC_BIGRAMS = frozenset({"任务", "历史", "之前", "刚才", "刚刚", "东西", "资料", "记录", "内容", "相关", "项目", "会话"})
 _INSERT_FTS = """INSERT INTO workspace_turns_fts (rowid, user_tokens, reply_tokens, artifact_tokens)
                  VALUES (?, ?, ?, ?)"""
+
+
+def _extract_artifact_paths(text: str) -> list[str]:
+    found: list[str] = []
+    n = len(text)
+    i = 0
+    while i < n:
+        matched_prefix = None
+        if i == 0 or text[i - 1] not in _PATH_PRECEDE_BLOCKED:
+            for prefix in _ARTIFACT_PREFIXES:
+                if text.startswith(prefix, i):
+                    matched_prefix = prefix
+                    break
+        if matched_prefix is not None:
+            j = i + len(matched_prefix)
+            while j < n and not text[j].isspace() and text[j] not in _PATH_STOP_CHARS:
+                j += 1
+            if j > i + len(matched_prefix):
+                found.append(text[i:j])
+                i = j
+                continue
+        i += 1
+    return found
+
+
+def _is_task_ack(text: str) -> bool:
+    s = text
+    for lead in ("好的", "收到"):
+        if s.startswith(lead):
+            s = s[len(lead):]
+            idx = 0
+            while idx < len(s) and (s[idx] in _ACK_LEAD_PUNCT or s[idx].isspace()):
+                idx += 1
+            s = s[idx:]
+            break
+    end = len(s)
+    while end > 0 and s[end - 1] in _ACK_TRAIL_PUNCT:
+        end -= 1
+    s = s[:end]
+    if s in _ACK_FIXED_BODIES:
+        return True
+    for prefix in _ACK_DELEGATE_PREFIXES:
+        if s.startswith(prefix):
+            rest = s[len(prefix):]
+            return len(rest) <= 48 and not any(ch in _ACK_FORBIDDEN_REST for ch in rest)
+    return False
+
+
+def _is_incomplete_outcome(text: str) -> bool:
+    if text.startswith(("编排未完成。", "编排未完成，", "编排未完成,")):
+        return True
+    s = text
+    if s.startswith("好的"):
+        s = s[2:]
+        idx = 0
+        while idx < len(s) and (s[idx] in "，,。" or s[idx].isspace()):
+            idx += 1
+        s = s[idx:]
+    return s.startswith("任务已取消")
 
 
 def _recall_record(turn: ChatTurn) -> dict[str, Any]:
@@ -48,7 +119,7 @@ def _recall_record(turn: ChatTurn) -> dict[str, Any]:
     reported_tasks = set()
     for reply in turn.replies:
         text = reply.text.strip()
-        if reply.approval_id or reply.dispatched_task_id or ((turn.tasks or turn.approvals) and not reply.task_id and _TASK_ACK.fullmatch(text)):
+        if reply.approval_id or reply.dispatched_task_id or ((turn.tasks or turn.approvals) and not reply.task_id and _is_task_ack(text)):
             continue
         if is_substantive_exchange(turn.user_text, text):
             answers.append(text)
@@ -58,14 +129,14 @@ def _recall_record(turn: ChatTurn) -> dict[str, Any]:
     for task in turn.tasks:
         if task.status == "completed" and task.task_id not in reported_tasks:
             text = (task.final_text or task.one_line_status).strip()
-            if text and not _TASK_ACK.fullmatch(text) and is_substantive_exchange(turn.user_text, text):
+            if text and not _is_task_ack(text) and is_substantive_exchange(turn.user_text, text):
                 answers.append(text)
     reply_text = "\n".join(dict.fromkeys(answers))
     paths = [path for task in turn.tasks if task.status not in {"running", "held", "interrupted", "cancelled"}
              for path in task.artifact_paths if path]
     for text in (turn.user_text, reply_text):
-        for match in _ARTIFACT_PATH.finditer(text):
-            path = match[0].rstrip(".,;:!?…")
+        for matched in _extract_artifact_paths(text):
+            path = matched.rstrip(".,;:!?…")
             if ".." not in Path(path).parts:
                 paths.append(path)
     unique_paths = list(dict.fromkeys(paths))[:5]
@@ -74,7 +145,7 @@ def _recall_record(turn: ChatTurn) -> dict[str, Any]:
         task.status in {"failed", "cancelled", "rejected", "interrupted"} for task in turn.tasks
     )
     incomplete_outcome = only_failed_tasks or bool(
-        reply_text and not unique_paths and _INCOMPLETE_OUTCOME.match(reply_text)
+        reply_text and not unique_paths and _is_incomplete_outcome(reply_text)
     )
     return {
         "session_id": turn.session_id, "request_id": turn.request_id, "sequence": turn.sequence,
@@ -116,6 +187,8 @@ class SQLiteConversationStore(DecisionStorage, ReportLearning, ModelLedger, Meth
                 self._conn.execute("ALTER TABLE workspace_artifacts ADD COLUMN revision TEXT")
             if "pinned" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(workspace_sessions)")}:
                 self._conn.execute("ALTER TABLE workspace_sessions ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")
+            if "workspace_root" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(workspace_sessions)")}:
+                self._conn.execute("ALTER TABLE workspace_sessions ADD COLUMN workspace_root TEXT NOT NULL DEFAULT ''")
             if "generation" not in {row["name"] for row in self._conn.execute("PRAGMA table_info(workspace_sessions)")}:
                 self._conn.execute("ALTER TABLE workspace_sessions ADD COLUMN generation TEXT")
             self._conn.execute("UPDATE workspace_sessions SET generation=lower(hex(randomblob(16))) WHERE generation IS NULL")
@@ -345,6 +418,7 @@ class SQLiteConversationStore(DecisionStorage, ReportLearning, ModelLedger, Meth
 
     def update_session(
         self, session_id: str, *, title: str | None = None, pinned: bool | None = None,
+        workspace_root: str | None = None,
     ) -> ChatSession | None:
         with self._lock, self._conn:
             if self.get_session(session_id) is None:
@@ -359,6 +433,9 @@ class SQLiteConversationStore(DecisionStorage, ReportLearning, ModelLedger, Meth
             if pinned is not None:
                 updates.append("pinned = ?")
                 params.append(1 if pinned else 0)
+            if workspace_root is not None:
+                updates.append("workspace_root = ?")
+                params.append(workspace_root.strip())
             if updates:
                 params.append(session_id)
                 self._conn.execute(

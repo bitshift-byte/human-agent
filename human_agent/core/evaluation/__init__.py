@@ -11,9 +11,11 @@ from .phase78_records import Audit78, Prior78, Study78, gates78, registration78,
 from .protocol67 import ReplayMaterial, ReplayPlan, replay_slots, review_pilot, sign67, verify67
 from .paired import GROUPS, fingerprint, import_pair
 from .ablation import AblationArmResult, AblationComparison, AblationTaskCase, run_intuition_ablation
+from .trace_stats import build_trace_tree, group_events_into_traces, summarize_traces
 
 __all__ = [
     "AblationArmResult", "AblationComparison", "AblationTaskCase", "run_intuition_ablation",
+    "build_trace_tree", "group_events_into_traces", "summarize_traces",
     "Enrollment", "Receipt", "Registration", "register_review", "blind_packet", "disputes", "score_reviews", "sign_review",
     "Audit67", "Study67", "evaluate67", "registration67",
     "Audit78", "Prior78", "Study78", "gates78", "evaluate78", "registration78", "variant78",

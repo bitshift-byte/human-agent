@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import json
-import re
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from copy import deepcopy
@@ -21,8 +20,8 @@ from .settings import PeerSpaceSettings, valid_id, valid_text
 
 _MAX_FRAME_BYTES = 64 * 1024
 _MAX_PEERS = 15
-_ENCODED = re.compile(r"[A-Za-z0-9_-]+")
-_ROOM = re.compile(r"[0-9a-f]{64}")
+_B64URL_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+_HEX_LOWER = frozenset("0123456789abcdef")
 _CARD_KEYS = {"v", "room", "profile", "signing_key", "exchange_key", "signature"}
 _ENVELOPE_KEYS = {"v", "room", "sender", "recipient", "kind", "id", "issued_at", "body", "signature"}
 _DIRECTED_KINDS = {"request", "reply", "ack"}
@@ -68,13 +67,14 @@ def _relay_url(url: str) -> tuple[str, dict[str, Any]]:
 
 
 def _encoded(value: Any, minimum: int, maximum: int) -> bool:
-    return isinstance(value, str) and minimum <= len(value) <= maximum and _ENCODED.fullmatch(value) is not None
+    return isinstance(value, str) and minimum <= len(value) <= maximum and all(ch in _B64URL_CHARS for ch in value)
 
 
 def _valid_outbound_card(card: dict[str, Any]) -> bool:
     if (
         card.keys() != _CARD_KEYS or type(card["v"]) is not int or card["v"] != 1
-        or not isinstance(card["room"], str) or _ROOM.fullmatch(card["room"]) is None
+        or not isinstance(card["room"], str) or len(card["room"]) != 64
+        or not all(ch in _HEX_LOWER for ch in card["room"])
         or not _encoded(card["signing_key"], 43, 43) or not _encoded(card["exchange_key"], 43, 43)
         or not _encoded(card["signature"], 86, 86)
     ):

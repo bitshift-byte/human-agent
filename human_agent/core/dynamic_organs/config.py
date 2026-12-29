@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 from collections.abc import Collection, Mapping
 from dataclasses import asdict
 from pathlib import PurePosixPath
@@ -12,17 +11,160 @@ from pathlib import PurePosixPath
 from human_agent.contracts import OrganCapabilityProfile, OrganRuntimeConfig, scope_contains
 
 _SECTIONS = ("skills", "mcp", "memory", "model", "execution")
-_LOGICAL_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}")
-_MODEL_NAME = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,191}")
-_SECRET_KEY = re.compile(
-    r"(?:api|access|private)[_-]?key|(?:^|[_-])(?:secret|password|authorization|credentials?|token)$"
-    r"|(?:access|refresh|bearer)[_-]?token|client[_-]?secret|passphrase", re.I,
+_ASCII_ALNUM = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789")
+_ASCII_ALNUM_LOWER = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+_ASCII_ALNUM_UNDER = _ASCII_ALNUM_LOWER | frozenset("_")
+_LOGICAL_REST = _ASCII_ALNUM | frozenset("_.-")
+_MODEL_REST = _ASCII_ALNUM | frozenset("_.:/@-")
+_TOKEN_DASH_CHARS = _ASCII_ALNUM_LOWER | frozenset("_-")
+_BEARER_CHARS = _ASCII_ALNUM_LOWER | frozenset("_.-")
+_ASSIGN_VAL_CHARS = _ASCII_ALNUM_LOWER | frozenset("_./+@-")
+_SECRET_KEY_SUBSTRINGS = (
+    "apikey", "api_key", "api-key",
+    "accesskey", "access_key", "access-key",
+    "privatekey", "private_key", "private-key",
+    "accesstoken", "access_token", "access-token",
+    "refreshtoken", "refresh_token", "refresh-token",
+    "bearertoken", "bearer_token", "bearer-token",
+    "clientsecret", "client_secret", "client-secret",
+    "passphrase",
 )
-_SECRET_VALUE = re.compile(
-    r"\b(?:sk-[a-zA-Z0-9_-]{16,}|AIza[a-zA-Z0-9_-]{35}|gh[pousr]_[a-zA-Z0-9]{20,}"
-    r"|Bearer\s+[a-zA-Z0-9_.-]{12,})|-----BEGIN [A-Z ]*PRIVATE KEY-----"
-    r"|\b(?:[A-Z0-9_]*API[_-]?KEY|PASSWORD|CLIENT[_-]?SECRET)\s*[:=]\s*['\"]?[a-zA-Z0-9_./+@-]{4,}", re.I,
-)
+_SECRET_KEY_SUFFIXES = ("secret", "password", "authorization", "credential", "credentials", "token")
+_GH_TOKEN_PREFIXES = ("ghp_", "gho_", "ghu_", "ghs_", "ghr_")
+_API_KEY_SUFFIXES = ("api_key", "api-key", "apikey")
+_EXACT_SECRET_KEYS = ("password", "client_secret", "client-secret", "clientsecret")
+
+
+def _is_logical_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 96
+        and value[0] in _ASCII_ALNUM
+        and all(ch in _LOGICAL_REST for ch in value[1:])
+    )
+
+
+def _is_model_name(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 1 <= len(value) <= 192
+        and value[0] in _ASCII_ALNUM
+        and all(ch in _MODEL_REST for ch in value[1:])
+    )
+
+
+def _is_secret_key(key: str) -> bool:
+    lower = key.casefold()
+    if any(sub in lower for sub in _SECRET_KEY_SUBSTRINGS):
+        return True
+    for suffix in _SECRET_KEY_SUFFIXES:
+        if lower == suffix or lower.endswith("_" + suffix) or lower.endswith("-" + suffix):
+            return True
+    return False
+
+
+def _is_word_boundary_before(text: str, idx: int) -> bool:
+    return idx == 0 or not (text[idx - 1].isalnum() or text[idx - 1] == "_")
+
+
+def _count_matching(text: str, start: int, allowed: frozenset[str]) -> int:
+    pos = start
+    end = len(text)
+    while pos < end and text[pos] in allowed:
+        pos += 1
+    return pos - start
+
+
+def _has_pem_private_key(lower: str) -> bool:
+    start = 0
+    marker = "-----begin "
+    tail = "private key-----"
+    while True:
+        idx = lower.find(marker, start)
+        if idx == -1:
+            return False
+        after = idx + len(marker)
+        end = lower.find(tail, after)
+        if end != -1 and all(("a" <= ch <= "z") or ch == " " for ch in lower[after:end]):
+            return True
+        start = idx + 1
+
+
+def _has_prefixed_token(lower: str, prefix: str, allowed: frozenset[str], min_len: int) -> bool:
+    start = 0
+    plen = len(prefix)
+    while True:
+        idx = lower.find(prefix, start)
+        if idx == -1:
+            return False
+        if _is_word_boundary_before(lower, idx) and _count_matching(lower, idx + plen, allowed) >= min_len:
+            return True
+        start = idx + 1
+
+
+def _has_bearer_token(lower: str) -> bool:
+    start = 0
+    while True:
+        idx = lower.find("bearer", start)
+        if idx == -1:
+            return False
+        if _is_word_boundary_before(lower, idx):
+            pos = idx + 6
+            while pos < len(lower) and lower[pos].isspace():
+                pos += 1
+            if pos > idx + 6 and _count_matching(lower, pos, _BEARER_CHARS) >= 12:
+                return True
+        start = idx + 1
+
+
+def _has_secret_assignment(lower: str) -> bool:
+    length = len(lower)
+    for sep_idx, ch in enumerate(lower):
+        if ch not in ":=":
+            continue
+        key_end = sep_idx
+        while key_end > 0 and lower[key_end - 1].isspace():
+            key_end -= 1
+        prefix_slice = lower[:key_end]
+        matched_key = False
+        for suffix in _API_KEY_SUFFIXES:
+            if prefix_slice.endswith(suffix):
+                kstart = key_end - len(suffix)
+                while kstart > 0 and lower[kstart - 1] in _ASCII_ALNUM_UNDER:
+                    kstart -= 1
+                if _is_word_boundary_before(lower, kstart):
+                    matched_key = True
+                    break
+        if not matched_key:
+            for exact in _EXACT_SECRET_KEYS:
+                if prefix_slice.endswith(exact) and _is_word_boundary_before(lower, key_end - len(exact)):
+                    matched_key = True
+                    break
+        if not matched_key:
+            continue
+        val_start = sep_idx + 1
+        while val_start < length and lower[val_start].isspace():
+            val_start += 1
+        if val_start < length and lower[val_start] in "'\"":
+            val_start += 1
+        if _count_matching(lower, val_start, _ASSIGN_VAL_CHARS) >= 4:
+            return True
+    return False
+
+
+def _contains_secret_value(text: str) -> bool:
+    lower = text.casefold()
+    if _has_pem_private_key(lower):
+        return True
+    if _has_prefixed_token(lower, "sk-", _TOKEN_DASH_CHARS, 16):
+        return True
+    if _has_prefixed_token(lower, "aiza", _TOKEN_DASH_CHARS, 35):
+        return True
+    if any(_has_prefixed_token(lower, pref, _ASCII_ALNUM_LOWER, 20) for pref in _GH_TOKEN_PREFIXES):
+        return True
+    if _has_bearer_token(lower):
+        return True
+    return _has_secret_assignment(lower)
 
 
 def require_secret_free(value: object, *, depth: int = 0) -> None:
@@ -35,7 +177,7 @@ def require_secret_free(value: object, *, depth: int = 0) -> None:
         for key, item in value.items():
             if not isinstance(key, str) or len(key) > 200:
                 raise ValueError("专员配置字段名无效。")
-            if _SECRET_KEY.search(key):
+            if _is_secret_key(key):
                 raise ValueError("密钥请在系统设置中配置，专员只引用模型档位。")
             require_secret_free(item, depth=depth + 1)
     elif isinstance(value, list):
@@ -46,7 +188,7 @@ def require_secret_free(value: object, *, depth: int = 0) -> None:
     elif isinstance(value, str):
         if len(value) > 4096 or "\0" in value:
             raise ValueError("专员配置包含超长或无效文本。")
-        if _SECRET_VALUE.search(value):
+        if _contains_secret_value(value):
             raise ValueError("密钥请在系统设置中配置，专员只引用模型档位。")
     elif value is not None and (
         type(value) not in {bool, int, float} or (type(value) is float and not math.isfinite(value))
@@ -147,14 +289,14 @@ def merge_runtime_config(
     mcp.allowed_servers = _strings(mcp.allowed_servers, "MCP 服务白名单")
     tool_map = _object(mcp.allowed_tools, "MCP 工具白名单")
     mcp.allowed_tools = {server: _strings(tools, "MCP 工具白名单") for server, tools in tool_map.items()}
-    if any(not _LOGICAL_NAME.fullmatch(server) for server in (*mcp.allowed_servers, *mcp.allowed_tools)):
+    if any(not _is_logical_name(server) for server in (*mcp.allowed_servers, *mcp.allowed_tools)):
         raise ValueError("MCP 服务标识无效。")
     _flag(mcp.read_only_only, "MCP 强制只读")
 
     for key in ("inherit_user_profile", "inherit_project_context", "private_memory"):
         _flag(getattr(memory, key), key)
     memory.shared_namespaces = _strings(memory.shared_namespaces, "共享记忆名称")
-    if any(not _LOGICAL_NAME.fullmatch(name.removeprefix("shared:")) for name in memory.shared_namespaces):
+    if any(not _is_logical_name(name.removeprefix("shared:")) for name in memory.shared_namespaces):
         raise ValueError("共享记忆只能绑定有效的小组名称。")
     _choice(memory.recall_mode, ("inject_only", "on_demand_tool"), "记忆召回模式")
     _choice(memory.write_policy, ("none", "nightly_distill", "private_direct"), "记忆写入策略")
@@ -173,7 +315,7 @@ def merge_runtime_config(
     if model.reasoning_effort is not None:
         _choice(model.reasoning_effort, ("low", "medium", "high"), "推理强度")
     for name in (model.model, execution.cli_model):
-        if name is not None and (not isinstance(name, str) or not _MODEL_NAME.fullmatch(name)):
+        if name is not None and not _is_model_name(name):
             raise ValueError("模型标识无效。")
     if execution.max_steps is not None:
         _number(execution.max_steps, 1, 300, "最大步数", integer=True)

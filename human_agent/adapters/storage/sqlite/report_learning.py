@@ -2,10 +2,21 @@
 
 from hashlib import sha256
 import json
-import re
 from uuid import uuid4
 
 from human_agent.contracts import utc_now_iso
+
+_TOKEN_ID_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+
+
+def _is_valid_token_id(value: object) -> bool:
+    return (
+        isinstance(value, str)
+        and 12 <= len(value) <= 80
+        and all(ch in _TOKEN_ID_CHARS for ch in value)
+    )
 
 
 class ReportLearning:
@@ -52,10 +63,10 @@ class ReportLearning:
 
     def learn_report(self, project: str, session: str, root: str, data: dict) -> None:
         op = data.get("operation")
-        if not isinstance(op, str) or not re.fullmatch("[a-zA-Z0-9_-]{12,80}", op):
+        if not _is_valid_token_id(op):
             raise ValueError("需要独立的操作标识。")
         round_id = data.get("round_id", op)
-        if not isinstance(round_id, str) or not re.fullmatch("[a-zA-Z0-9_-]{12,80}", round_id):
+        if not _is_valid_token_id(round_id):
             raise ValueError("请核对反馈轮次。")
         action, unit, scope = data.get("action"), data.get("unit", ""), data.get("scope", "session")
         if scope not in ("session", "project") or not session or not project:

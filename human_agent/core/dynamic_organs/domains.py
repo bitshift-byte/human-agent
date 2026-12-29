@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import re
-
 from human_agent.contracts import ORGAN_TASK_CUES, organ_task_tags
 
 _EXTRA = {
@@ -30,12 +28,32 @@ DOMAINS = {
 }
 
 
+def _matches_ascii_cue(text_lower: str, cue_lower: str) -> bool:
+    start = 0
+    clen = len(cue_lower)
+    tlen = len(text_lower)
+    dot_prefix = cue_lower.startswith(".")
+    while True:
+        idx = text_lower.find(cue_lower, start)
+        if idx == -1:
+            return False
+        before_ok = dot_prefix or idx == 0 or not ("a" <= text_lower[idx - 1] <= "z")
+        end = idx + clen
+        after_ok = end == tlen or not ("a" <= text_lower[end] <= "z")
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
+
+
 def assignment_domain(text: str) -> str:
     tags = organ_task_tags(text)
     if tags:
         return tags[0]
+    text_lower = text.casefold()
     for key, cues in _EXTRA.items():
-        if any((re.search(("" if cue.startswith(".") else r"(?<![a-z])") + re.escape(cue) + r"(?![a-z])", text, re.I)
-                if cue.isascii() else cue in text) for cue in cues):
+        if any(
+            (_matches_ascii_cue(text_lower, cue.casefold()) if cue.isascii() else cue in text)
+            for cue in cues
+        ):
             return key
     return "general"

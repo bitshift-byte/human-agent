@@ -67,14 +67,27 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
                 {"type": "text", "text": "Next draft"},
             ]))
             await progress.on_llm_new_token(chunk.message.content, chunk=chunk)
-            self.assertEqual(stream, [
-                {"kind": "text_delta", "delta": "Visible "},
-                {"kind": "thinking_delta", "delta": "private reasoning"},
-                {"kind": "text_delta", "delta": " prose"},
-                {"kind": "text_delta", "delta": "", "reset": True},
-                {"kind": "thinking_delta", "delta": "private reasoning block"},
-                {"kind": "text_delta", "delta": "Next draft"},
-            ])
+            await progress.on_llm_end(None)
+
+            think_deltas = [e for e in stream if e["kind"] == "thinking_delta"]
+            think_finals = [e for e in stream if e["kind"] == "thinking"]
+            self.assertEqual(len(think_deltas), 2)
+            self.assertTrue(think_deltas[0].get("id"))
+            self.assertTrue(think_deltas[1].get("id"))
+            self.assertNotEqual(think_deltas[0]["id"], think_deltas[1]["id"])
+            self.assertEqual([e["text"] for e in think_finals], ["private reasoning", "private reasoning block"])
+            self.assertEqual([e["id"] for e in think_finals], [e["id"] for e in think_deltas])
+            self.assertEqual(
+                [(e["kind"], e["delta"], e.get("reset", False)) for e in stream if e["kind"] in {"text_delta", "thinking_delta"}],
+                [
+                    ("text_delta", "Visible ", False),
+                    ("thinking_delta", "private reasoning", False),
+                    ("text_delta", " prose", False),
+                    ("text_delta", "", True),
+                    ("thinking_delta", "private reasoning block", False),
+                    ("text_delta", "Next draft", False),
+                ],
+            )
 
     async def test_tool_callback_projects_only_scoped_paths_and_executable_names(self):
         with tempfile.TemporaryDirectory() as directory:
@@ -275,3 +288,30 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
             first_tool_idx = next(i for i, e in enumerate(stream) if e["kind"] == "tool_start")
             self.assertLess(note_idx, first_tool_idx)
             self.assertEqual(stream[note_idx + 1], {"kind": "text_delta", "delta": "", "reset": True})
+
+    async def test_chat_openai_preserves_reasoning_content_and_reasoning_in_stream_chunks(self):
+        from human_agent.adapters.subagent_runtime.langgraph_runner.runner import ChatOpenAI
+
+        llm = ChatOpenAI(model="test-model", api_key="test-key")
+        with tempfile.TemporaryDirectory() as directory:
+            stream = []
+            progress = _TaskProgress(Path(directory), lambda _: None, None, "", stream.append)
+            for delta in (
+                {"role": "assistant", "content": None, "reasoning_content": "先检查目录。"},
+                {"role": "assistant", "content": None, "reasoning": "再核对文件。"},
+                {"role": "assistant", "content": "结论已整理。"},
+            ):
+                raw_chunk = {
+                    "id": "chatcmpl-1",
+                    "object": "chat.completion.chunk",
+                    "created": 0,
+                    "model": "test-model",
+                    "choices": [{"index": 0, "delta": delta, "finish_reason": None}],
+                }
+                gen_chunk = llm._convert_chunk_to_generation_chunk(raw_chunk, AIMessageChunk, {})
+                self.assertIsNotNone(gen_chunk)
+                await progress.on_llm_new_token(gen_chunk.text, chunk=gen_chunk)
+            thinking_out = "".join(e["delta"] for e in stream if e["kind"] == "thinking_delta")
+            text_out = "".join(e["delta"] for e in stream if e["kind"] == "text_delta")
+            self.assertEqual(thinking_out, "先检查目录。再核对文件。")
+            self.assertEqual(text_out, "结论已整理。")

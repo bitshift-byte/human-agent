@@ -8,7 +8,6 @@ import hashlib
 import hmac
 import json
 import logging
-import re
 import time
 from collections import deque
 from collections.abc import Callable, Mapping
@@ -25,6 +24,8 @@ from human_agent.contracts import (
     ObservationEvent,
     ObservationSourceKind,
     SignalLamp,
+    new_span_id,
+    new_trace_id,
 )
 from human_agent.core.bus import NerveBus
 from human_agent.ports import ConversationStore
@@ -33,6 +34,23 @@ from .store import JSONIMChannelStore
 
 _LOG = logging.getLogger(__name__)
 _MAX_OUTBOUND_CHARS = 3500
+
+
+def _has_at_mention(text: str, identity: str) -> bool:
+    haystack = text.casefold()
+    needle = "@" + identity.casefold()
+    needle_len = len(needle)
+    start = 0
+    while True:
+        idx = haystack.find(needle, start)
+        if idx < 0:
+            return False
+        before_ok = idx == 0 or not (haystack[idx - 1].isalnum() or haystack[idx - 1] == "_")
+        end = idx + needle_len
+        after_ok = end == len(haystack) or not (haystack[end].isalnum() or haystack[end] == "_")
+        if before_ok and after_ok:
+            return True
+        start = idx + 1
 
 
 def compute_feishu_signature(secret: str, timestamp: str) -> str:
@@ -232,7 +250,7 @@ class IMChannelGateway:
         message = payload.get("message") or payload.get("edited_message") or {}
         if (message.get("chat") or {}).get("type") not in {"group", "supergroup", "channel"}:
             return False
-        if re.search(r"(?<!\w)@" + re.escape(identity) + r"(?!\w)", text, re.I):
+        if _has_at_mention(text, identity):
             return False
         reply = message.get("reply_to_message") or {}
         sender = reply.get("from") or {}
@@ -305,9 +323,10 @@ class IMChannelGateway:
         else:
             self._session_targets.pop(session_id, None)
 
+        trace_id, root_span_id = new_trace_id(), new_span_id()
         if self._conversations is not None:
             self._conversations.create_session(session_id, f"{channel.display_name} ({target_chat})")
-            self._conversations.add_turn(ChatTurn(session_id, request_id, text))
+            self._conversations.add_turn(ChatTurn(session_id, request_id, text, trace_id=trace_id, root_span_id=root_span_id))
 
         await self._bus.publish(NeuralEvent(
             kind=EventKind.USER_MESSAGE,
@@ -321,6 +340,8 @@ class IMChannelGateway:
                 "sender_id": sender_id,
                 "chat_id": target_chat,
             },
+            trace_id=trace_id,
+            span_id=root_span_id,
         ))
         return 200, {"ok": True, "session_id": session_id, "message_id": message_id or request_id}
 

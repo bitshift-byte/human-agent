@@ -39,7 +39,6 @@ from human_agent.contracts import (
 from human_agent.core.acceptance import (
     VerifierPackRegistry,
     apply_targeted_patch,
-    evaluate,
     evaluate_contract,
     verify_non_regression_patch,
 )
@@ -143,8 +142,8 @@ class TestBrainDefectOptimizations(unittest.IsolatedAsyncioTestCase):
             rules=(
                 AssertionRule(key="nonempty", kind="file_nonempty"),
                 AssertionRule(key="keys", kind="json_keys", expected=["service", "count"]),
-                AssertionRule(key="forbid_todo", kind="regex_forbid", pattern=r"\bTODO\b"),
-                AssertionRule(key="num", kind="numeric_tolerance", pattern=r'"count":\s*(\d+)', expected=20, tolerance=0),
+                AssertionRule(key="forbid_todo", kind="text_forbid", expected="TODO"),
+                AssertionRule(key="num", kind="numeric_tolerance", pattern='"count":', expected=20, tolerance=0),
                 AssertionRule(key="cmd", kind="command_exit_zero"),
                 AssertionRule(key="src", kind="source_contains", target="input.txt", expected="alpha"),
             ),
@@ -206,8 +205,8 @@ class TestBrainDefectOptimizations(unittest.IsolatedAsyncioTestCase):
             version=1,
             artifact="flow.md",
             rules=(
-                AssertionRule(key="title_20", kind="regex_match", pattern=r"^# .*20 条消息"),
-                AssertionRule(key="body_20", kind="regex_match", pattern=r"共 20 条消息"),
+                AssertionRule(key="title_20", kind="text_contains", expected="# *20 条消息*"),
+                AssertionRule(key="body_20", kind="text_contains", expected="共 20 条消息"),
             ),
         )
         # A6-style regression: title updated to 20, body number dropped.
@@ -228,37 +227,20 @@ class TestBrainDefectOptimizations(unittest.IsolatedAsyncioTestCase):
             artifact.write_text(content, encoding="utf-8")
             digest = hashlib.sha256(content.encode("utf-8")).hexdigest()
 
-            registry = VerifierPackRegistry()
-            registry.register(_DummyDomainPack())
-            verifier = AcceptanceVerifier(ws, packs=registry)
-            spec = {
-                "version": 1,
-                "artifact": "report.txt",
-                "contains": "",
-                "title": "",
-                "line_count": 0,
-                "date_line": 0,
-                "sources": [],
-                "required": ["path"],
-                "kind": "file",
-                "require_banner": True,
-                "contract": VerificationContract(
-                    contract_id="vc_lines",
-                    version=1,
-                    artifact="report.txt",
-                    rules=(AssertionRule(key="two_lines", kind="line_count", expected=2),),
-                ).to_dict(),
-            }
-            checks = verifier.verify(spec, VerifiedFile("report.txt", digest, tuple(content.splitlines())))
-            by_key = {c["key"]: c["status"] for c in checks}
-            self.assertEqual(by_key["path"], "passed")
-            self.assertEqual(by_key["two_lines"], "passed")
-            self.assertEqual(by_key["banner"], "passed")
+            verifier = AcceptanceVerifier(ws)
+            self.assertTrue(verifier.matches("report.txt", digest))
+            self.assertEqual(verifier.read_bytes("report.txt"), content.encode("utf-8"))
 
-            direct = evaluate(spec, path=(True, "ok"), text="no banner", packs=registry)
-            direct_map = {c["key"]: c["status"] for c in direct}
-            self.assertEqual(direct_map["banner"], "failed")
-            self.assertEqual(direct_map["two_lines"], "failed")
+            contract = VerificationContract(
+                contract_id="vc_lines",
+                version=1,
+                artifact="report.txt",
+                rules=(AssertionRule(key="two_lines", kind="line_count", expected=2),),
+            )
+            passed = evaluate_contract(contract, text=content)
+            self.assertEqual(passed[0]["status"], "passed")
+            failed = evaluate_contract(contract, text="only one line")
+            self.assertEqual(failed[0]["status"], "failed")
 
     # --- D2: UnifiedKnowledgeIndex & ReviewCoordinator ---
     def test_d2_unified_knowledge_index_and_fact_conflicts(self) -> None:
@@ -571,6 +553,49 @@ class TestBrainDefectOptimizations(unittest.IsolatedAsyncioTestCase):
             )
             self.assertEqual(len(active), 1)
             self.assertEqual(active[0].dst_id, "choice:github_actions")
+
+    def test_code_task_filters_doc_failure_noise_and_bilingual_memory_extraction(self) -> None:
+        compiler = PreDispatchIntuitionCompiler()
+        pack = compiler.compile(
+            query="重构认证中间件并补单测",
+            failure_counts={"citation": 5, "date": 4, "number": 3, "tests": 3},
+            task_kind="code_change",
+            artifact_paths=["human_agent/core/auth.py"],
+        )
+        self.assertEqual(pack.applied_item_ids, ("failure:tests",))
+
+        doc_pack = compiler.compile(
+            query="写一份华东销售月报并引用原文",
+            failure_counts={"citation": 5, "tests": 3},
+            task_kind="file",
+            artifact_paths=["data/artifacts/report.md"],
+        )
+        self.assertEqual(doc_pack.applied_item_ids, ("failure:citation",))
+
+        with tempfile.TemporaryDirectory() as tmp:
+            mem_store = SQLiteMemoryStore(Path(tmp) / "memory.db")
+            engine = HippocampalMemoryEngine(mem_store, project_key="proj_bi")
+            engine.ingest_episode(
+                session_id="s1",
+                topic_id="t1",
+                user_text="We must use uv for dependencies. We switched cache to Redis. 部署方式改用蓝绿发布。",
+                assistant_text="Noted.",
+            )
+            state = mem_store.get_topic_state("t1")
+            self.assertIsNotNone(state)
+            assert state is not None
+            self.assertTrue(any("must use uv" in c.lower() for c in state.constraints), state.constraints)
+            self.assertTrue(any("switched cache to redis" in d["text"].lower() for d in state.decisions), state.decisions)
+
+            cache_edges = mem_store.list_active_edges(src_id="pref:cache_backend", relation="uses_cache", project_key="proj_bi")
+            self.assertEqual(len(cache_edges), 1)
+            self.assertEqual(cache_edges[0].dst_id, "choice:Redis")
+
+            deploy_edges = mem_store.list_active_edges(
+                src_id="pref:deploy_strategy", relation="uses_deploy_strategy", project_key="proj_bi",
+            )
+            self.assertEqual(len(deploy_edges), 1)
+            self.assertEqual(deploy_edges[0].dst_id, "choice:蓝绿发布")
 
 
 if __name__ == "__main__":

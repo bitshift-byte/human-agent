@@ -45,11 +45,20 @@ class SearchEyesOrgan:
                 for packet in ticket.handoff_packets[:12]
             )
             instruction += f"\n\n协作步骤回执（供检查当前工作树时参考）\n{notes}"
-        collab: dict[str, str] = {}
+        options = {}
         if ticket.collab_board_path:
-            collab["board_path"] = ticket.collab_board_path
+            options["board_path"] = ticket.collab_board_path
         if ticket.notes_path:
-            collab["notes_path"] = ticket.notes_path
+            options["notes_path"] = ticket.notes_path
+        if ticket.document_step:
+            options.update(force_read_only=ticket.read_only or ticket.expected_result != "file",
+                           scope_paths=ticket.scope_paths, review_paths=ticket.review_paths)
+        elif ticket.defer_merge_approval or ticket.read_only:
+            options.update(force_read_only=True, workspace_override=ticket.worktree.worktree_path if ticket.worktree else None)
+        elif ticket.expected_result == "file" and ticket.scope_paths:
+            options["scope_paths"] = ticket.scope_paths
+        if ticket.proactive:
+            options.update(allowed_tools=(), organ_config=ticket.organ_config, writable=False, quiet=True)
         out = await self._runtime.run_task(
             task_id=ticket.task_id,
             organ_id=self.organ_id,
@@ -60,13 +69,8 @@ class SearchEyesOrgan:
             expected_result=ticket.expected_result,
             user_request=ticket.instruction if ticket.plan_id else ticket.user_request,
             context_pack=ticket.context_pack,
-            **collab,
-            **({"force_read_only": ticket.read_only or ticket.expected_result != "file",
-                "scope_paths": ticket.scope_paths, "review_paths": ticket.review_paths} if ticket.document_step else
-               {"force_read_only": True, "workspace_override": ticket.worktree.worktree_path if ticket.worktree else None}
-               if ticket.defer_merge_approval or ticket.read_only else {}),
-            **({"allowed_tools": (), "organ_config": ticket.organ_config, "writable": False, "quiet": True}
-               if ticket.proactive else {}),
+            execution_scope=ticket.execution_scope,
+            **options,
         )
         return OrganResult(
             task_id=ticket.task_id,
@@ -78,7 +82,7 @@ class SearchEyesOrgan:
             used_edge_ids=list(ticket.used_edge_ids),
             needs_input=out.needs_input,
             artifact_paths=out.artifact_paths,
-            exit_code=out.exit_code,
+            exit_code=out.exit_code, runtime_failure=out.runtime_failure,
             learning_outcome=out.learning_outcome,
             file_readback=out.file_readback,
             structured_findings=out.structured_findings, command_summary=out.command_summary,

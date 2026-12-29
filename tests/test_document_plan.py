@@ -14,6 +14,7 @@ from human_agent.adapters.llm.openai_compat.prompt_codec import build_tools, par
 from human_agent.adapters.storage.sqlite import SQLiteGraphStore
 from human_agent.adapters.subagent_runtime.langgraph_runner import BuiltinCodeRuntime, LangGraphSubAgentRuntime
 from human_agent.contracts import ActiveTaskItem, DesktopSnapshot, LimbPlan, LimbStatusRecord, OrganResult, OrganTicket
+from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.core.orchestration import CerebellumOrchestrator
 from human_agent.organs.search_eyes import SearchEyesOrgan
@@ -393,8 +394,11 @@ class DocumentPlanTests(unittest.IsolatedAsyncioTestCase):
         plan = LimbPlan("plan_doc", "画图", specs)
         owner = OrganTicket(plan.plan_id, "organ_cerebellum", "画图", limb_plan=plan)
         item = ActiveTaskItem(plan.plan_id, owner.organ_id, "编排器", "正在执行")
-        brain = Mock(_running_tickets={plan.plan_id: owner}, _active_tasks={plan.plan_id: item}, _organs={})
+        brain = SupervisorBrain(NerveBus(), Mock(), Mock())
+        self.addAsyncCleanup(brain.stop)
+        brain._running_tickets[plan.plan_id] = owner
+        brain._active_tasks[plan.plan_id] = item
         record = LimbStatusRecord(plan.plan_id, "write", READER, "completed", artifact_paths=[REPORT])
-        SupervisorBrain.report_plan_step(brain, record)
+        brain.report_plan_step(record)
         self.assertEqual(item.artifact_paths, [])
         self.assertEqual(item.step_details[0]["artifact_paths"], [REPORT])

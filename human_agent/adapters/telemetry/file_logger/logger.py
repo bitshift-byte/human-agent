@@ -8,7 +8,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from human_agent.contracts import EventKind, NeuralEvent
+from human_agent.contracts import EventKind, NeuralEvent, format_trace_tag
 from human_agent.core.bus import NerveBus
 
 
@@ -57,7 +57,9 @@ class TelemetryLogger:
 
         # 2. Format concise human-readable diagnostic line for supervisor.log + terminal
         level, summary = self._format_human_line(event.kind, event.lamp.name, sanitized.get("payload", {}))
-        line = f"{ts} | {level:<5} | {summary}"
+        tag = format_trace_tag(event.trace_id, event.span_id, event.parent_span_id)
+        prefix = f"{tag} " if tag else ""
+        line = f"{ts} | {level:<5} | {prefix}{summary}"
         self._append_text(line)
 
     def _append_text(self, line: str) -> None:

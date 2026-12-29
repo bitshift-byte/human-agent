@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import json
 import os
-import re
 import shutil
+import string
 import subprocess
 from dataclasses import dataclass, field
 from functools import lru_cache
@@ -13,7 +13,26 @@ from pathlib import Path
 from typing import Protocol
 from urllib.parse import urlsplit
 
-SESSION_ID = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_:-]{7,127}")
+_SESSION_FIRST = frozenset(string.ascii_letters + string.digits)
+_SESSION_REST = _SESSION_FIRST | frozenset("_:-")
+
+
+def is_valid_session_id(value: str) -> bool:
+    return (
+        isinstance(value, str)
+        and 8 <= len(value) <= 128
+        and value[0] in _SESSION_FIRST
+        and all(ch in _SESSION_REST for ch in value[1:])
+    )
+
+
+class _SessionIdValidator:
+    @staticmethod
+    def fullmatch(value: str) -> bool:
+        return is_valid_session_id(value)
+
+
+SESSION_ID = _SessionIdValidator()
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,8 +108,9 @@ class CliDriver(Protocol):
 
 
 def _version_sort(path: Path) -> tuple[int, ...]:
-    if re.fullmatch(r"\d+(?:\.\d+)*", path.name):
-        return tuple(map(int, path.name.split(".")))
+    parts = path.name.split(".")
+    if parts and all(part.isascii() and part.isdigit() for part in parts):
+        return tuple(int(part) for part in parts)
     return ()
 
 
@@ -123,12 +143,36 @@ def _version(executable: str) -> str:
     return result.stdout.strip().splitlines()[0][:120] if result.returncode == 0 and result.stdout.strip() else ""
 
 
+def _parse_leading_semver(text: str) -> tuple[int, int, int] | None:
+    pos = 0
+    n = len(text)
+    nums: list[int] = []
+    for part_idx in range(3):
+        if part_idx > 0:
+            if pos >= n or text[pos] != ".":
+                return None
+            pos += 1
+        start = pos
+        while pos < n and text[pos].isascii() and text[pos].isdigit():
+            pos += 1
+        if pos == start:
+            return None
+        nums.append(int(text[start:pos]))
+    return nums[0], nums[1], nums[2]
+
+
 def _supported_version(name: str, version: str) -> bool:
     if name == "opencode":
-        return bool(re.match(r"(?:opencode\s+v?)?2\.\d+\.\d+", version, re.I))
+        rest = version
+        if rest.lower().startswith("opencode") and len(rest) > 8 and rest[8].isspace():
+            rest = rest[8:].lstrip()
+            if rest.startswith(("v", "V")):
+                rest = rest[1:]
+        semver = _parse_leading_semver(rest)
+        return semver is not None and semver[0] == 2
     if name == "claude":
-        match = re.match(r"(\d+)\.(\d+)\.(\d+)", version)
-        return bool(match and tuple(map(int, match.groups())) >= (2, 1, 295))
+        semver = _parse_leading_semver(version)
+        return semver is not None and semver >= (2, 1, 295)
     return bool(version)
 
 

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -18,7 +17,8 @@ def specialist_growth_request(brain: SupervisorBrain, method: str, data: dict) -
     if method == "POST":
         proposal_id = data.get("proposal_id")
         if (set(data) != {"proposal_id", "approved"} or not isinstance(proposal_id, str)
-                or not re.fullmatch("[0-9a-f]{64}", proposal_id) or type(data.get("approved")) is not bool):
+                or len(proposal_id) != 64 or any(ch not in "0123456789abcdef" for ch in proposal_id)
+                or type(data.get("approved")) is not bool):
             return 400, {"error": "请提供建议编号和明确的确认结果。"}
         try:
             manager.growth.decide(proposal_id, approved=data["approved"], busy=brain.busy_organ_ids())

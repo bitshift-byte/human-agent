@@ -5,9 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 import shutil
 import stat
+import string
 import subprocess
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -19,9 +19,17 @@ from human_agent.contracts import utc_now_iso
 
 from .workspace import WorkspaceBoundaryError, WorkspaceFiles, clone_fd_cow
 
-_TASK_ID_RE = re.compile(r"[A-Za-z0-9._-]{1,128}")
-_SHA256_RE = re.compile(r"[0-9a-f]{64}")
+_TASK_ID_CHARS = frozenset(string.ascii_letters + string.digits + "._-")
+_HEX_LOWER = frozenset("0123456789abcdef")
 _STATE_LOCK = RLock()
+
+
+def _is_valid_task_id(value: str) -> bool:
+    return isinstance(value, str) and 1 <= len(value) <= 128 and all(ch in _TASK_ID_CHARS for ch in value)
+
+
+def _is_valid_sha256(value: str) -> bool:
+    return isinstance(value, str) and len(value) == 64 and all(ch in _HEX_LOWER for ch in value)
 
 
 class RollbackConflictError(RuntimeError):
@@ -75,7 +83,7 @@ class WorkspaceRollbackStore:
         self._tasks = self._root / "tasks"
 
     def _manifest_path(self, task_id: str) -> Path:
-        if not isinstance(task_id, str) or not _TASK_ID_RE.fullmatch(task_id):
+        if not _is_valid_task_id(task_id):
             raise ValueError("无效的任务编号。")
         return self._tasks / f"{task_id}.json"
 
@@ -208,7 +216,7 @@ class WorkspaceRollbackStore:
         }
 
     def _restore_blob(self, sha256: str, destination: Path, mode: int | None) -> None:
-        if not _SHA256_RE.fullmatch(sha256):
+        if not _is_valid_sha256(sha256):
             raise ValueError("回滚备份校验值无效。")
         blob_path = self._blobs / sha256
         if not blob_path.is_file() or blob_path.is_symlink():

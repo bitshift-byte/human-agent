@@ -7,13 +7,14 @@ import base64
 import logging
 import mimetypes
 import os
-import re
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from human_agent.adapters.subagent_runtime.command_sandbox import RollbackConflictError, WorkspaceRollbackStore
-from human_agent.contracts import DEFAULT_SESSION_ID, ChatTurn, EventKind, NeuralEvent, SignalLamp
+from human_agent.contracts import (
+    DEFAULT_SESSION_ID, ChatTurn, EventKind, NeuralEvent, SignalLamp, new_span_id, new_trace_id,
+)
 
 from .http_transport import is_identifier, send_json, serve_sse, serve_task_file
 
@@ -31,6 +32,20 @@ IGNORED_WORKSPACE_DIRS = frozenset({
     ".git", "node_modules", ".venv", "__pycache__", ".mypy_cache", ".pytest_cache",
     "dist", "build", "target", ".human-agent-worktrees", "data",
 })
+_SAFE_FILENAME_ASCII = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-")
+
+
+def _sanitize_attachment_name(raw_name: str) -> str:
+    out: list[str] = []
+    prev_replaced = False
+    for ch in Path(raw_name).name:
+        if ch in _SAFE_FILENAME_ASCII or ("\u4e00" <= ch <= "\u9fff"):
+            out.append(ch)
+            prev_replaced = False
+        elif not prev_replaced:
+            out.append("_")
+            prev_replaced = True
+    return "".join(out)[:80] or "attachment"
 
 
 def list_workspace_files(workspace_dir: Path | None, query: str, limit: int) -> list[dict[str, Any]]:
@@ -58,12 +73,17 @@ def list_workspace_files(workspace_dir: Path | None, query: str, limit: int) -> 
 
 def enqueue_turn(server: DashboardServer, turn: ChatTurn, source: str) -> None:
     assert server._history is not None
+    if not turn.trace_id:
+        turn.trace_id = new_trace_id()
+    if not turn.root_span_id:
+        turn.root_span_id = new_span_id()
     try:
         server._bus.emit_nowait(NeuralEvent(
             EventKind.USER_MESSAGE, SignalLamp.YELLOW, source, {
                 "text": turn.effective_text, "session_id": turn.session_id, "request_id": turn.request_id,
                 **({"attachments": turn.attachments} if turn.attachments else {}),
             },
+            trace_id=turn.trace_id, span_id=turn.root_span_id,
         ))
     except asyncio.QueueFull:
         turn.status = "failed"
@@ -93,6 +113,7 @@ async def handle_session_routes(
         if method == "GET" and path == "/api/sessions":
             await send_json(writer, 200, {
                 "sessions": [session.to_dict() for session in server._history.list_sessions()],
+                "default_workspace": str(server._workspace_dir) if server._workspace_dir is not None else "",
             })
             return True
         if method == "POST" and path == "/api/sessions":
@@ -126,7 +147,24 @@ async def handle_session_routes(
                 return True
             title = data.get("title") if isinstance(data.get("title"), str) else None
             pinned = data.get("pinned") if isinstance(data.get("pinned"), bool) else None
-            updated = server._history.update_session(session_id, title=title, pinned=pinned)
+            workspace_root: str | None = None
+            if "workspace_root" in data:
+                raw_ws = data.get("workspace_root")
+                if not isinstance(raw_ws, str):
+                    await send_json(writer, 400, {"error": "无效的工作区路径"})
+                    return True
+                resolver = getattr(getattr(server._brain, "_organ_state", None), "scope_resolver", None)
+                if resolver is not None:
+                    validated, error = resolver.validate_session_workspace(raw_ws)
+                    if validated is None:
+                        await send_json(writer, 400, {"error": error})
+                        return True
+                    workspace_root = validated
+                else:
+                    workspace_root = raw_ws.strip()
+            updated = server._history.update_session(
+                session_id, title=title, pinned=pinned, workspace_root=workspace_root,
+            )
             if updated is None:
                 await send_json(writer, 404, {"error": "找不到会话"})
             else:
@@ -139,7 +177,9 @@ async def handle_session_routes(
         if method == "GET" and path.startswith("/api/sessions/"):
             session_id = path.removeprefix("/api/sessions/")
             before = query.get("before", [None])[0]
-            if before is not None and (not re.fullmatch(r"[0-9]{1,18}", before) or int(before) == 0):
+            if before is not None and (
+                not (1 <= len(before) <= 18 and before.isascii() and before.isdecimal()) or int(before) == 0
+            ):
                 await send_json(writer, 400, {"error": "无效的分页位置"})
                 return True
             page = server._session_page(session_id, int(before) if before is not None else None)
@@ -153,7 +193,13 @@ async def handle_session_routes(
         q = query.get("q", [""])[0]
         limit_raw = query.get("limit", ["30"])[0]
         limit = max(1, min(100, int(limit_raw))) if limit_raw.isdigit() else 30
-        files = await asyncio.to_thread(server._list_workspace_files, q, limit)
+        sid = query.get("session_id", [""])[0]
+        target_ws = server._workspace_dir
+        if sid and server._history is not None and is_identifier(sid):
+            session = server._history.get_session(sid)
+            if session is not None and session.workspace_root:
+                target_ws = Path(session.workspace_root)
+        files = await asyncio.to_thread(list_workspace_files, target_ws, q, limit)
         await send_json(writer, 200, {"files": files})
         return True
 
@@ -333,7 +379,10 @@ async def _submit_chat(server: DashboardServer, writer: asyncio.StreamWriter, da
                     "mime": str(entry.get("mime") or "application/octet-stream")[:80],
                     "size": int(entry.get("size") or 0),
                 })
-    turn, created = server._history.add_turn(ChatTurn(session_id, request_id, text, attachments=attachments))
+    turn, created = server._history.add_turn(ChatTurn(
+        session_id, request_id, text, attachments=attachments,
+        trace_id=new_trace_id(), root_span_id=new_span_id(),
+    ))
     if turn.user_text != text:
         await send_json(writer, 409, {"error": "这条消息编号已用于另一条消息"})
         return
@@ -370,12 +419,22 @@ async def _handle_approve(server: DashboardServer, writer: asyncio.StreamWriter,
         approval_payload["feedback"] = feedback.strip()[:500]
     if grant_scope in ("once", "session_rule"):
         approval_payload["grant_scope"] = grant_scope
+    trace_kwargs: dict[str, str] = {}
+    if server._history is not None and isinstance(hold.get("session_id"), str) and isinstance(hold.get("request_id"), str):
+        turn = server._history.get_turn(hold["session_id"], hold["request_id"])
+        if turn is not None:
+            matched = next((a for a in turn.approvals if a.task_id == task_id), None)
+            trace_id = (matched.trace_id if matched else "") or turn.trace_id
+            parent_span = (matched.span_id if matched else "") or turn.root_span_id
+            if trace_id:
+                trace_kwargs = {"trace_id": trace_id, "parent_span_id": parent_span, "span_id": new_span_id()}
     try:
         await server._bus.publish(NeuralEvent(
             kind=EventKind.APPROVAL_RESOLVED,
             lamp=SignalLamp.RED,
             source="human_chairman",
             payload=approval_payload,
+            **trace_kwargs,
         ))
     except Exception:
         server._pending_approvals.discard(task_id)
@@ -397,7 +456,7 @@ async def _handle_upload_attachment(
     if not raw_name or not isinstance(raw_b64, str) or not raw_b64:
         await send_json(writer, 400, {"error": "请提供文件名和内容"})
         return
-    safe_name = re.sub(r"[^a-zA-Z0-9._\-\u4e00-\u9fff]+", "_", Path(raw_name).name)[:80] or "attachment"
+    safe_name = _sanitize_attachment_name(raw_name)
     ext = Path(safe_name).suffix.lower()
     if ext not in ALLOWED_ATTACHMENT_EXTS:
         await send_json(writer, 400, {"error": f"暂不支持上传 {ext or '无后缀'} 类型文件"})

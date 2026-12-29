@@ -31,11 +31,16 @@ _LESSON = {
     "verification_failed": "曾验收失败，先复现失败项，再按本次验收条件复测。",
     "execution_failed": "曾执行失败，先检查输入、依赖和工作目录，再做最小验证。",
     "verified": "曾验收通过，保留本次验证结果和可复现步骤。",
-    "readback": "曾回读确认文件，交付前再次核对路径和内容。",
+    "readback": "曾有文件回读记录，写入前核对路径与格式即可。",
     "merged": "曾获批准合并，先核对变更清单，再按本次流程申请批准。",
     "completed": "曾取得执行回执，交付时附上本次可核对的依据。",
 }
+_ACTIONABLE_EVIDENCE = frozenset({"corrected", "boundary", "verification_failed", "execution_failed"})
 _PREFIX = "同类任务经验（仅供参考）"
+
+
+def _needs_coaching(row: OrganRoutingStats) -> bool:
+    return bool(row.failures or row.reworks or _ACTIONABLE_EVIDENCE.intersection(row.evidence_codes))
 
 
 def _merge_scope(spec: DynamicOrganSpec) -> dict:
@@ -107,7 +112,7 @@ class SpecialistGrowth:
         except Exception:
             logger.warning("Specialist coaching unavailable for %s", ticket.task_id, exc_info=True)
             return ticket
-        if not rows or not (lessons := _lessons(rows[0])):
+        if not rows or not _needs_coaching(rows[0]) or not (lessons := _lessons(rows[0])):
             return ticket
         coaching = _PREFIX + " " + "".join(lessons[:3])
         return replace(ticket, context_pack=replace(pack, recent_context=coaching + "\n" + context))

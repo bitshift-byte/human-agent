@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Collection
 from contextlib import AbstractContextManager
 from pathlib import Path
 from typing import Protocol
 
-from human_agent.contracts import CommandArtifact
+from human_agent.contracts import CommandArtifact, MountSpec
 
 
 class CommandWorkspace(Protocol):
@@ -20,4 +21,5 @@ class CommandSandboxPort(Protocol):
 
     def execute(
         self, workspace: CommandWorkspace, command: str, *, allow_write: bool = False, timeout_s: int = 15,
+        mounts: Collection[MountSpec] = (),
     ) -> tuple[str, CommandArtifact]: ...

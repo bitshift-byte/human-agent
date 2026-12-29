@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
 from collections.abc import Callable
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -33,8 +32,49 @@ from human_agent.ports import SkillDraftStore, SkillRegistryPort
 from .skill_growth import VerifiedSkillGrowth, is_growth
 
 _LOG = logging.getLogger(__name__)
-_SAFE_DIR_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,47}$")
+_SAFE_DIR_START = frozenset("abcdefghijklmnopqrstuvwxyz0123456789")
+_SAFE_DIR_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
 _TRACE_DIGEST_LIMIT = 3500
+
+
+def _is_safe_dir_id(value: str) -> bool:
+    return (
+        1 <= len(value) <= 48
+        and value[0] in _SAFE_DIR_START
+        and all(ch in _SAFE_DIR_CHARS for ch in value[1:])
+    )
+
+
+def _strip_think_tags(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = text.find("<think>", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        end = text.find("</think>", start + 7)
+        if end == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        pos = end + 8
+    return "".join(out).strip()
+
+
+def _strip_markdown_fence(text: str) -> str:
+    cleaned = text.strip()
+    if cleaned.startswith("```"):
+        rest = cleaned[3:]
+        low = rest.lower()
+        if low.startswith("markdown"):
+            rest = rest[8:]
+        elif low.startswith("md"):
+            rest = rest[2:]
+        cleaned = rest.lstrip()
+    if cleaned.endswith("```"):
+        cleaned = cleaned[:-3].rstrip()
+    return cleaned
 _DISTILL_SYSTEM_PROMPT = (
     "你是 Human Agent 的程序性技能提炼器。请把给定的真实执行轨迹精炼为一份可直接复用的 "
     "agentskills.io 标准 SKILL.md 文档。\n"
@@ -128,8 +168,7 @@ class TrajectorySkillDistiller(VerifiedSkillGrowth):
                 max_tokens=1600,
             )
             content = str(resp.choices[0].message.content or "")
-        cleaned = re.sub(r"<think>.*?</think>", "", content, flags=re.DOTALL).strip()
-        cleaned = re.sub(r"^```(?:markdown|md)?\s*|\s*```$", "", cleaned, flags=re.IGNORECASE).strip()
+        cleaned = _strip_markdown_fence(_strip_think_tags(content))
         return cleaned or None
 
     def _apply_semantic_refinement(
@@ -231,7 +270,7 @@ class TrajectorySkillDistiller(VerifiedSkillGrowth):
 
     def _safe_managed_skill_path(self, skill_id: str) -> Path:
         safe_id = sanitize_skill_id(skill_id)
-        if not _SAFE_DIR_RE.fullmatch(safe_id):
+        if not _is_safe_dir_id(safe_id):
             raise ValueError(f"非法的技能目录标识：{skill_id}")
         skills_root = self._workspace_dir / ".human-agent" / "skills"
         if skills_root.is_symlink():

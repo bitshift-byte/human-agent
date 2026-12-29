@@ -143,8 +143,91 @@ class ShadowDeliveryObserver:
         return {
             "enabled": self._enabled,
             "count": len(self._records),
+            "summary": self.summarize_metrics(self._records),
             "gaps": self.summarize_gaps(self._records, min_samples=min_samples),
             "recent": [r.to_dict() for r in recent],
+        }
+
+    @staticmethod
+    def summarize_metrics(records: Sequence[ShadowDeliveryRecord]) -> dict[str, Any]:
+        """Compute read-only longitudinal delivery metrics comparing intuition vs no-intuition tasks."""
+        total = len(records)
+        if total == 0:
+            empty_bucket = {"samples": 0, "first_pass_rate": 0.0, "avg_duration_ms": 0.0}
+            return {
+                "samples": 0,
+                "session_count": 0,
+                "first_pass_rate": 0.0,
+                "avg_duration_ms": 0.0,
+                "intuition_hit_rate": 0.0,
+                "with_intuition": dict(empty_bucket),
+                "without_intuition": dict(empty_bucket),
+                "first_pass_delta": None,
+                "duration_delta_ms": None,
+                "by_task_kind": {},
+                "time_span_days": 0.0,
+            }
+
+        def _bucket(rows: Sequence[ShadowDeliveryRecord]) -> dict[str, Any]:
+            if not rows:
+                return {"samples": 0, "first_pass_rate": 0.0, "avg_duration_ms": 0.0}
+            n = len(rows)
+            return {
+                "samples": n,
+                "first_pass_rate": round(sum(1 for r in rows if r.first_pass) / n, 4),
+                "avg_duration_ms": round(sum(r.duration_ms for r in rows) / n, 2),
+            }
+
+        with_rows = [r for r in records if r.intuition_item_ids]
+        without_rows = [r for r in records if not r.intuition_item_ids]
+        with_stats = _bucket(with_rows)
+        without_stats = _bucket(without_rows)
+        fp_delta = (
+            round(with_stats["first_pass_rate"] - without_stats["first_pass_rate"], 4)
+            if with_rows and without_rows
+            else None
+        )
+        dur_delta = (
+            round(with_stats["avg_duration_ms"] - without_stats["avg_duration_ms"], 2)
+            if with_rows and without_rows
+            else None
+        )
+        by_kind: dict[str, dict[str, Any]] = {}
+        for r in records:
+            slot = by_kind.setdefault(r.task_kind, {"samples": 0, "passed": 0, "with_intuition_samples": 0})
+            slot["samples"] += 1
+            if r.first_pass:
+                slot["passed"] += 1
+            if r.intuition_item_ids:
+                slot["with_intuition_samples"] += 1
+        by_task_kind = {
+            kind: {
+                "samples": slot["samples"],
+                "first_pass_rate": round(slot["passed"] / slot["samples"], 4),
+                "with_intuition_samples": slot["with_intuition_samples"],
+            }
+            for kind, slot in sorted(by_kind.items())
+        }
+        timestamps = [r.recorded_at for r in records if r.recorded_at > 0]
+        time_span_days = (
+            round((max(timestamps) - min(timestamps)) / 86400.0, 2)
+            if len(timestamps) >= 2
+            else 0.0
+        )
+        sessions = {r.session_id for r in records if r.session_id}
+        overall = _bucket(records)
+        return {
+            "samples": total,
+            "session_count": len(sessions),
+            "first_pass_rate": overall["first_pass_rate"],
+            "avg_duration_ms": overall["avg_duration_ms"],
+            "intuition_hit_rate": round(len(with_rows) / total, 4),
+            "with_intuition": with_stats,
+            "without_intuition": without_stats,
+            "first_pass_delta": fp_delta,
+            "duration_delta_ms": dur_delta,
+            "by_task_kind": by_task_kind,
+            "time_span_days": time_span_days,
         }
 
     @staticmethod

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import ast
 import json
-import re
 from pathlib import Path
 
 from langchain_core.tools import ToolException
@@ -116,6 +115,25 @@ def apply_text_patch(
     return f"已更新 {relative}。{verdict}。"
 
 
+def _markdown_fence_marker(stripped: str) -> str:
+    if not stripped or stripped[0] not in ("`", "~"):
+        return ""
+    ch = stripped[0]
+    count = len(stripped) - len(stripped.lstrip(ch))
+    return ch * count if count >= 3 else ""
+
+
+def _is_markdown_heading(stripped: str) -> bool:
+    if not stripped.startswith("#"):
+        return False
+    hashes = len(stripped) - len(stripped.lstrip("#"))
+    if not (1 <= hashes <= 6):
+        return False
+    rest = stripped[hashes:]
+    tail = rest.lstrip(" ")
+    return rest.startswith(" ") and bool(tail) and not tail[0].isspace()
+
+
 def file_outline(relative: Path, content: str) -> str:
     suffix = relative.suffix.lower()
     rows: list[tuple[int, str]] = []
@@ -138,12 +156,11 @@ def file_outline(relative: Path, content: str) -> str:
         fence = ""
         for number, line in enumerate(content.splitlines(), 1):
             stripped = line.strip()
-            if match := re.match(r"^(`{3,}|~{3,})", stripped):
-                marker = match[0]
+            if marker := _markdown_fence_marker(stripped):
                 if not fence:
                     fence = marker
                 elif marker.startswith(fence) and stripped == marker:
                     fence = ""
-            elif not fence and re.match(r"^#{1,6} +\S", stripped):
+            elif not fence and _is_markdown_heading(stripped):
                 rows.append((number, stripped[:180]))
     return "\n".join(f"{number}: {label}" for number, label in sorted(rows)[:100]) or "未找到可列出的声明或标题。"

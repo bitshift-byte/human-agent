@@ -3,15 +3,15 @@
 from __future__ import annotations
 
 import os
-import re
 import selectors
 import shutil
 import subprocess
 import time
+from collections.abc import Collection
 from pathlib import Path
 from uuid import uuid4
 
-from human_agent.contracts import CommandArtifact
+from human_agent.contracts import CommandArtifact, MountSpec
 from human_agent.ports import CommandWorkspace
 
 from .command_support import command_refusal, invalid_request
@@ -31,6 +31,17 @@ _PROXY_VARIABLES = tuple(
 )
 # Keep command diagnostics after the start marker even when Docker multiplexes stderr first.
 _ENTRYPOINT = 'exec 2>&1; printf "%s\n" "$1"; exec /usr/bin/timeout -k 1s "${2}s" /bin/sh -c "$3"'
+
+
+_HEX_LOWER = frozenset("0123456789abcdef")
+
+
+def _is_sha256_digest(value: str) -> bool:
+    return (
+        len(value) == 71
+        and value.startswith("sha256:")
+        and all(ch in _HEX_LOWER for ch in value[7:])
+    )
 
 
 def _docker_query(docker: str, *arguments: str) -> subprocess.CompletedProcess[str]:
@@ -57,7 +68,18 @@ def _docker_ready(docker: str) -> bool:
     return _docker_query(docker, "image", "inspect", "--format", "{{.Id}}", IMAGE).returncode == 0
 
 
-def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: str, timeout_s: int, image: str = IMAGE) -> list[str]:
+def _invocation(
+    docker: str, name: str, snapshot: Path, marker: str, command: str, timeout_s: int,
+    image: str = IMAGE, mounts: Collection[MountSpec] = (),
+) -> list[str]:
+    extra_mounts: list[str] = []
+    for mount in mounts:
+        src = Path(mount.path).resolve()
+        if not src.exists():
+            continue
+        alias = (mount.alias or src.name).strip("/")
+        ro = ",readonly" if mount.mode != "rw" else ""
+        extra_mounts.extend(("--mount", f"type=bind,source={src},target=/mounts/{alias}{ro}"))
     return [
         docker, "run", "--rm", "--name", name, "--pull=never", "--init",
         "--network=none", "--ipc=none", "--cgroupns=private", "--read-only", "--user=65534:65534",
@@ -66,6 +88,7 @@ def _invocation(docker: str, name: str, snapshot: Path, marker: str, command: st
         "--ulimit", "nofile=256:256", "--ulimit", "core=0:0", "--log-driver=none",
         "--tmpfs", "/tmp:rw,nodev,nosuid,noexec,size=32m,mode=1777",
         "--mount", f"type=bind,source={snapshot},target=/workspace,readonly",
+        *extra_mounts,
         "--workdir=/workspace", "--env", "HOME=/tmp", "--env", "PYTHONDONTWRITEBYTECODE=1",
         # Docker's client otherwise injects proxy credentials from its configuration.
         *(arg for key in _PROXY_VARIABLES for arg in ("--env", f"{key}=")),
@@ -110,7 +133,8 @@ def _remove_container(docker: str, name: str) -> bool:
 
 
 def execute_workspace_command(
-    workspace: CommandWorkspace, command: str, *, timeout_s: int | None = None, pin_image: bool=False,
+    workspace: CommandWorkspace, command: str, *, timeout_s: int | None = None, pin_image: bool = False,
+    mounts: Collection[MountSpec] = (),
 ) -> tuple[str, CommandArtifact]:
     timeout_s = COMMAND_TIMEOUT if timeout_s is None else timeout_s
     if invalid_request(command, timeout_s):
@@ -125,8 +149,8 @@ def execute_workspace_command(
             return command_refusal(command, unavailable)
         image=IMAGE
         if pin_image:
-            image=_docker_query(docker,"image","inspect","--format","{{.Id}}",IMAGE).stdout.strip()
-            if not re.fullmatch(r"sha256:[0-9a-f]{64}",image):
+            image = _docker_query(docker, "image", "inspect", "--format", "{{.Id}}", IMAGE).stdout.strip()
+            if not _is_sha256_digest(image):
                 return command_refusal(command, unavailable)
     except (OSError, subprocess.TimeoutExpired):
         return command_refusal(command, unavailable)
@@ -137,7 +161,9 @@ def execute_workspace_command(
     try:
         with workspace.snapshot() as snapshot:
             try:
-                exit_code, raw = _read_output(_invocation(docker, name, snapshot, marker, command, timeout_s, image), timeout_s)
+                exit_code, raw = _read_output(
+                    _invocation(docker, name, snapshot, marker, command, timeout_s, image, mounts=mounts), timeout_s,
+                )
             finally:
                 removed = _remove_container(docker, name)
     except WorkspaceBoundaryError as exc:
@@ -171,7 +197,8 @@ class DockerSandboxBackend:
 
     def execute(
         self, workspace: CommandWorkspace, command: str, *, allow_write: bool = False, timeout_s: int = 15,
+        mounts: Collection[MountSpec] = (),
     ) -> tuple[str, CommandArtifact]:
         if allow_write:
             return command_refusal(command, "Docker 兼容模式仅用于只读验收。")
-        return execute_workspace_command(workspace, command, timeout_s=timeout_s)
+        return execute_workspace_command(workspace, command, timeout_s=timeout_s, mounts=mounts)

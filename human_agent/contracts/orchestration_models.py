@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from collections.abc import Collection
 from dataclasses import dataclass, field
 from graphlib import CycleError, TopologicalSorter
@@ -151,6 +150,8 @@ class LimbPlan:
     topic_id: str = ""
     verify_command: str | None = None
     context_pack: TaskContextPack | None = None
+    trace_id: str = ""
+    parent_span_id: str = ""
 
     @property
     def document_plan(self) -> bool:
@@ -292,6 +293,14 @@ class PlanBoardSnapshot:
         }
 
 
+_STEP_ID_FIRST = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
+_STEP_ID_REST = _STEP_ID_FIRST | frozenset("0123456789_-")
+
+
+def _is_valid_step_id(step_id: str) -> bool:
+    return 1 <= len(step_id) <= 40 and step_id[0] in _STEP_ID_FIRST and all(ch in _STEP_ID_REST for ch in step_id[1:])
+
+
 def validate_limb_steps(
     steps: list[LimbStepSpec], organ_ids: Collection[str], *,
     verify_command: str | None = None, protected_project: bool = False,
@@ -306,7 +315,7 @@ def validate_limb_steps(
         raise ValueError("文档交付请用 inspect 复核，不运行编排级验收命令。")
     outputs: set[str] = set()
     for step in steps:
-        if not re.fullmatch(r"[a-zA-Z][a-zA-Z0-9_-]{0,39}", step.step_id) or step.organ_id not in organ_ids:
+        if not _is_valid_step_id(step.step_id) or step.organ_id not in organ_ids:
             raise ValueError("步骤名无效或专员不可用。")
         if not step.instruction.strip() or len(step.instruction) > 4000:
             raise ValueError("每一步需要长度合理的工单。")
@@ -418,32 +427,93 @@ class OrganExecutionRecord:
         )
 
 
+def _contains_ascii_cue(text: str, token: str) -> bool:
+    token_len = len(token)
+    check_left = not token.startswith(".")
+    start = 0
+    while True:
+        idx = text.find(token, start)
+        if idx < 0:
+            return False
+        left_ok = not check_left or idx == 0 or not ("a" <= text[idx - 1] <= "z")
+        end = idx + token_len
+        right_ok = end == len(text) or not ("a" <= text[end] <= "z")
+        if left_ok and right_ok:
+            return True
+        start = idx + 1
+
+
 def organ_task_tags(text: str) -> list[str]:
     text = text.casefold()
     tags = []
     for tag, cues in ORGAN_TASK_CUES.items():
         for cue in cues:
             token = cue.casefold()
-            pattern = re.escape(token)
-            if token.isascii():
-                pattern = ("" if token.startswith(".") else r"(?<![a-z])") + pattern + r"(?![a-z])"
-            if re.search(pattern, text):
+            matched = _contains_ascii_cue(text, token) if token.isascii() else (token in text)
+            if matched:
                 tags.append(tag)
                 break
     return tags
 
 
-def explicit_organ_preference(text: str) -> tuple[str, str] | None:
-    match = re.fullmatch(
-        r"(?:请\s*)?(?:记住[，,：:\s]*)?(?:以后|今后|从现在起)\s*(.{1,100}?)"
-        r"(?:都)?优先(?:交|派|分)?给\s*(Codex|Claude(?:\s+Code)?|OpenCode)(?:\s*专员)?[。！!\s]*",
-        text.strip(), flags=re.IGNORECASE,
-    )
-    if not match:
+_ORGAN_PREF_MAP = {
+    "codex": "organ_codex",
+    "claude": "organ_claude_code",
+    "claude code": "organ_claude_code",
+    "opencode": "organ_opencode",
+}
+
+
+def _match_organ_tail(rhs: str) -> str | None:
+    s = rhs.lstrip()
+    # Strip trailing punctuation and whitespace: [。！!\s]*
+    while s and (s[-1] in "。！!" or s[-1].isspace()):
+        s = s[:-1]
+    if s.endswith("专员"):
+        s = s[:-2].rstrip()
+    if not s:
         return None
-    name = match.group(2).casefold()
-    organ = next((organ_id for organ_id, label in CLI_ORGAN_LABELS.items() if name == label.casefold()), None)
-    tags = organ_task_tags(match.group(1))
-    if name == "claude":
-        organ = "organ_claude_code"
-    return (organ, tags[0]) if organ and tags else None
+    parts = s.casefold().split()
+    key = " ".join(parts)
+    if key in _ORGAN_PREF_MAP:
+        return _ORGAN_PREF_MAP[key]
+    return None
+
+
+def explicit_organ_preference(text: str) -> tuple[str, str] | None:
+    s = text.strip()
+    if not s or "\n" in s:
+        return None
+    if s.startswith("请"):
+        s = s[1:].lstrip()
+    if s.startswith("记住"):
+        s = s[2:]
+        while s and (s[0] in "，,：:" or s[0].isspace()):
+            s = s[1:]
+    for prefix in ("以后", "今后", "从现在起"):
+        if s.startswith(prefix):
+            s = s[len(prefix):].lstrip()
+            break
+    else:
+        return None
+
+    pos = 0
+    while True:
+        idx = s.find("优先", pos)
+        if idx < 0:
+            return None
+        after = s[idx + 2:]
+        if after.startswith(("交给", "派给", "分给")):
+            rhs = after[2:]
+        elif after.startswith("给"):
+            rhs = after[1:]
+        else:
+            pos = idx + 2
+            continue
+        subject = s[: idx - 1] if idx > 1 and s[idx - 1] == "都" else s[:idx]
+        if 1 <= len(subject) <= 100:
+            organ = _match_organ_tail(rhs)
+            if organ is not None:
+                tags = organ_task_tags(subject)
+                return (organ, tags[0]) if tags else None
+        pos = idx + 2

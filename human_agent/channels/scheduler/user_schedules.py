@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 import sqlite3
 import threading
 from datetime import UTC
@@ -16,12 +15,18 @@ from apscheduler.events import EVENT_SCHEDULER_SHUTDOWN
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-from human_agent.contracts import ChatTurn, EventKind, NeuralEvent, SignalLamp, UserScheduleSpec, utc_now_iso
+from human_agent.contracts import (
+    ChatTurn, EventKind, NeuralEvent, SignalLamp, UserScheduleSpec, new_span_id, new_trace_id, utc_now_iso,
+)
 from human_agent.core.bus import NerveBus
 from human_agent.ports import ConversationStore
 
 _LOG = logging.getLogger(__name__)
-_VALID_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,48}$")
+_VALID_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-")
+
+
+def _is_valid_id(value: str) -> bool:
+    return 1 <= len(value) <= 48 and all(ch in _VALID_ID_CHARS for ch in value)
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS user_schedules (
     schedule_id TEXT PRIMARY KEY,
@@ -183,7 +188,7 @@ class UserScheduleManager:
 
     def upsert_schedule(self, spec: UserScheduleSpec) -> UserScheduleSpec:
         sid = spec.schedule_id.strip() or f"sched_{uuid4().hex[:8]}"
-        if not _VALID_ID_RE.fullmatch(sid):
+        if not _is_valid_id(sid):
             raise ValueError("定时任务编号仅支持 1-48 位字母、数字、下划线或连字符。")
         name = spec.name.strip()[:80]
         if not name:
@@ -195,7 +200,7 @@ class UserScheduleManager:
         timezone = (spec.timezone or "Asia/Shanghai").strip()
         _parse_cron_trigger(cron_expr, timezone)
         session_id = spec.session_id.strip() if spec.session_id else None
-        if session_id and not _VALID_ID_RE.fullmatch(session_id):
+        if session_id and not _is_valid_id(session_id):
             raise ValueError("会话编号格式无效。")
 
         now = utc_now_iso()
@@ -272,9 +277,10 @@ class UserScheduleManager:
             now = utc_now_iso()
 
             try:
+                trace_id, root_span_id = new_trace_id(), new_span_id()
                 if self._conversations is not None:
                     self._conversations.create_session(session_id, f"定时任务：{spec.name}")
-                    self._conversations.add_turn(ChatTurn(session_id, request_id, spec.prompt))
+                    self._conversations.add_turn(ChatTurn(session_id, request_id, spec.prompt, trace_id=trace_id, root_span_id=root_span_id))
                 await self._bus.publish(NeuralEvent(
                     kind=EventKind.USER_MESSAGE,
                     lamp=SignalLamp.YELLOW,
@@ -286,6 +292,8 @@ class UserScheduleManager:
                         "schedule_id": spec.schedule_id,
                         "deliver_to_im": spec.deliver_to_im,
                     },
+                    trace_id=trace_id,
+                    span_id=root_span_id,
                 ))
                 status, err = "triggered", None
             except Exception as exc:

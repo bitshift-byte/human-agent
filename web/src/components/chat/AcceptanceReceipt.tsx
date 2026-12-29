@@ -1,7 +1,12 @@
 import { Badge } from "@/components/ui/primitives";
 
 type Status = "passed" | "failed" | "unknown";
-type Check = { key: string; status: Status; detail: string;
+type Check = {
+  key: string; status: Status; detail: string;
+  layer?: "facts" | "contract" | "semantic";
+  severity?: "hard" | "soft";
+  evidence?: string;
+  fix_hint?: string;
   proposal?: {line:number; original:string; suggestion:string};
   differences?: {sheet:string;cell:string;old:string|number;value:string|number;source?:string;affected?:string[]}[];
   runs?: {stage:string;count:number;failures:number;skipped:number;duration_ms:number}[];
@@ -12,6 +17,9 @@ export type Audit = {
   outcome?: Status; checks?: Check[]; first_checks?: Check[];
   corrected?: boolean; repair_count?: number; published?: boolean;
   regression_blocked?: string[];
+  tier?: number;
+  judge_tokens?: number | null;
+  judge_duration_ms?: number | null;
 };
 export type Requirements = {
   repairable?: boolean; kind?: string; required?: string[]; sources?: { path: string }[];
@@ -32,6 +40,12 @@ const names: Record<string, string> = {
   python_ast_symbols: "Python AST 符号", regex_match: "模式匹配", regex_forbid: "禁用模式",
   numeric_tolerance: "数值容差", file_nonempty: "文件非空", line_count: "行数范围",
   source_contains: "来源核对", command_exit_zero: "命令退出码",
+  meets_request: "需求与事实核对", artifact_exists: "产物落盘",
+};
+const LAYER_LABELS: Record<"facts" | "contract" | "semantic", string> = {
+  facts: "客观底线",
+  contract: "显式契约",
+  semantic: "独立只读复核",
 };
 const states = { passed: "通过", failed: "不通过", unknown: "待核对" };
 const choices: Record<string, string> = {
@@ -53,9 +67,24 @@ export function CheckPlan({ spec, path }: { spec: Requirements; path: string }) 
 export function AcceptanceReceipt({ audit }: { audit?: Audit }) {
   if (!audit?.outcome) return null;
   const status = audit.outcome;
+  const hasLayers = Boolean(audit.checks?.some((c) => c.layer));
+  const renderCheck = (c: Check, i: number) => (
+    <div key={`${c.key}-${i}`} className="mt-1.5">
+      <Badge tone={c.status === "passed" ? "ok" : c.status === "failed" ? "warn" : "neutral"}>{states[c.status]}</Badge>
+      <span className="ml-1.5">{names[c.key] ?? c.key} · {c.detail}</span>
+      {c.evidence && <p className="mt-0.5 break-all text-[11px] text-[var(--fg-muted)]">依据：{c.evidence}</p>}
+      {c.fix_hint && <p className="mt-0.5 text-[11px] text-[var(--status-warn)]">建议：{c.fix_hint}</p>}
+      {c.proposal && <div className="mt-1"><p>第 {c.proposal.line} 行 · {c.proposal.original}</p>
+        <p>待人工复核的建议 · {c.proposal.suggestion}</p></div>}
+      {c.differences?.map((d, j) => <p key={j}>{d.sheet} {d.cell} · {String(d.old)} → {String(d.value)} {d.source}
+        {!!d.affected?.length && " · 影响 " + d.affected.join("、")}</p>)}
+      {c.runs?.map((r) => <p key={r.stage}>{names[r.stage] ?? r.stage} · 共 {r.count} 项，失败 {r.failures} 项，跳过 {r.skipped} 项 · {r.duration_ms} ms</p>)}
+    </div>
+  );
   return <details className="rounded-lg bg-[var(--bg-hover)] px-3 py-2" open={status !== "passed" || !!audit.corrected}>
     <summary className="cursor-pointer font-medium text-[var(--fg-primary)]">
       独立验收 · {audit.corrected ? "纠错后通过" : states[status]}
+      {audit.tier != null && <span className="ml-1.5 font-normal text-[var(--fg-muted)]">Tier {audit.tier}</span>}
     </summary>
     {audit.rule && <p>已应用月报偏好 · 金额用{audit.rule.unit}</p>}
     {audit.method && <p>跨任务方法 · {audit.method.checklist || "环比"} · {audit.method.loaded ? "已加载并复验" : "本次未使用"}</p>}
@@ -69,15 +98,26 @@ export function AcceptanceReceipt({ audit }: { audit?: Audit }) {
     {audit.corrected && <p className="my-1.5">已修订 {audit.repair_count} 次，交付后重新读取了文件。</p>}
     {audit.patch && <p>修订第 {audit.patch.lines.join("、")} 行 · 版本 {audit.patch.before.slice(0,8)} → {audit.patch.after.slice(0,8)}</p>}
     {audit.patch?.fields?.map(f=><p key={f.field}>第 {f.line} 行 · {names[f.field]??f.field} {f.old} → {f.value} · {f.source}</p>)}
-    {audit.checks?.map((c, i) => <div key={i} className="mt-1.5">
-      <Badge tone={c.status === "passed" ? "ok" : c.status === "failed" ? "warn" : "neutral"}>{states[c.status]}</Badge>
-      <span className="ml-1.5">{names[c.key] ?? c.key} · {c.detail}</span>
-      {c.proposal && <div className="mt-1"><p>第 {c.proposal.line} 行 · {c.proposal.original}</p>
-        <p>待人工复核的建议 · {c.proposal.suggestion}</p></div>}
-      {c.differences?.map((d,i)=><p key={i}>{d.sheet} {d.cell} · {String(d.old)} → {String(d.value)} {d.source}
-        {!!d.affected?.length && " · 影响 "+d.affected.join("、")}</p>)}
-      {c.runs?.map(r=><p key={r.stage}>{names[r.stage]??r.stage} · 共 {r.count} 项，失败 {r.failures} 项，跳过 {r.skipped} 项 · {r.duration_ms} ms</p>)}
-    </div>)}
+    {hasLayers ? (
+      (["facts", "contract", "semantic"] as const).map((layer) => {
+        const group = (audit.checks ?? []).filter((c) => (c.layer ?? "facts") === layer);
+        if (!group.length) return null;
+        return (
+          <div key={layer} className="mt-2 border-t border-[var(--border-subtle)] pt-1.5">
+            <p className="text-[11px] font-medium text-[var(--fg-muted)]">{LAYER_LABELS[layer]}</p>
+            {group.map(renderCheck)}
+          </div>
+        );
+      })
+    ) : (
+      audit.checks?.map(renderCheck)
+    )}
+    {audit.judge_duration_ms != null && (
+      <p className="mt-1.5 text-[11px] tabular-nums text-[var(--fg-muted)]">
+        独立复核耗时 {(audit.judge_duration_ms / 1000).toFixed(1)}s
+        {audit.judge_tokens ? ` · ${audit.judge_tokens.toLocaleString()} tok` : ""}
+      </p>
+    )}
   </details>;
 }
 

@@ -69,7 +69,7 @@ class CodeHandsOrgan:
             branch_name=out.branch_name,
             commit_sha=out.commit_sha,
             changed_files=out.changed_files,
-            exit_code=out.exit_code,
+            exit_code=out.exit_code, runtime_failure=out.runtime_failure,
             verification_passed=out.verification_passed,
             merge_approved=out.merge_approved,
             worktree=out.worktree,

@@ -5,17 +5,123 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from hashlib import sha256
 import json
-from typing import Any
+from typing import Any, Literal
+
+VerificationMode = Literal["invariant", "executable", "schema", "judge"]
+CriterionSeverity = Literal["hard", "soft"]
+VerdictStatus = Literal["passed", "failed", "unknown"]
+AcceptanceLayer = Literal["facts", "contract", "semantic"]
+AcceptanceTier = Literal[0, 1, 2]
 
 
 @dataclass(frozen=True, slots=True)
-class SheetEvidence:
-    names: tuple[str, ...]
-    cells: dict[str, str] = field(default_factory=dict)
-    formulas: dict[str, str] = field(default_factory=dict)
-    csv: bool = False
-    numeric: frozenset[str] = frozenset()
-    issues: tuple[str, ...] = ()
+class CriterionSpec:
+    """One atomic, verifiable success criterion attached at dispatch time."""
+
+    id: str
+    description: str
+    mode: VerificationMode = "judge"
+    severity: CriterionSeverity = "hard"
+    check_expr: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "id": self.id,
+            "description": self.description,
+            "mode": self.mode,
+            "severity": self.severity,
+            "check_expr": self.check_expr,
+        }
+
+    @classmethod
+    def from_dict(cls, data: dict[str, Any]) -> CriterionSpec:
+        return cls(
+            id=str(data["id"]),
+            description=str(data["description"]),
+            mode=data.get("mode", "judge"),
+            severity=data.get("severity", "hard"),
+            check_expr=data.get("check_expr"),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class CriterionVerdict:
+    """Structured result for one criterion with mandatory evidence when failing."""
+
+    criterion_id: str
+    layer: AcceptanceLayer
+    status: VerdictStatus
+    severity: CriterionSeverity
+    detail: str
+    evidence: str = ""
+    fix_hint: str = ""
+
+    def to_dict(self) -> dict[str, Any]:
+        out: dict[str, Any] = {
+            "criterion_id": self.criterion_id,
+            "layer": self.layer,
+            "status": self.status,
+            "severity": self.severity,
+            "detail": self.detail,
+        }
+        if self.evidence:
+            out["evidence"] = self.evidence
+        if self.fix_hint:
+            out["fix_hint"] = self.fix_hint
+        return out
+
+
+@dataclass(frozen=True, slots=True)
+class AcceptanceReceipt:
+    """Unified structured acceptance outcome."""
+
+    root: str
+    tier: AcceptanceTier
+    outcome: VerdictStatus
+    items: tuple[CriterionVerdict, ...]
+    repair_count: int = 0
+    corrected: bool = False
+    manifest: tuple[dict[str, str], ...] = ()
+    judge_tokens: int | None = None
+    judge_duration_ms: int | None = None
+
+    @property
+    def repair_hint(self) -> str:
+        lines: list[str] = []
+        for item in self.items:
+            if item.status == "failed" and item.severity == "hard":
+                parts = [f"[{item.criterion_id}] {item.detail}"]
+                if item.evidence:
+                    parts.append(f"依据：{item.evidence}")
+                if item.fix_hint:
+                    parts.append(f"修复建议：{item.fix_hint}")
+                lines.append("；".join(parts))
+        return "\n".join(lines)
+
+    def to_audit_dict(self) -> dict[str, Any]:
+        checks = [
+            {
+                "key": item.criterion_id,
+                "layer": item.layer,
+                "status": item.status,
+                "severity": item.severity,
+                "detail": item.detail,
+                **({"evidence": item.evidence} if item.evidence else {}),
+                **({"fix_hint": item.fix_hint} if item.fix_hint else {}),
+            }
+            for item in self.items
+        ]
+        return {
+            "root": self.root,
+            "tier": self.tier,
+            "outcome": self.outcome,
+            "checks": checks,
+            "repair_count": self.repair_count,
+            "corrected": self.corrected,
+            "manifest": list(self.manifest),
+            "judge_tokens": self.judge_tokens,
+            "judge_duration_ms": self.judge_duration_ms,
+        }
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,14 +152,14 @@ class AssertionRule:
     @classmethod
     def from_dict(cls, data: dict[str, Any]) -> AssertionRule:
         return cls(
-            key=str(data["key"]),
-            kind=str(data["kind"]),
-            target=str(data.get("target") or ""),
-            expected=data.get("expected"),
-            pattern=str(data.get("pattern") or ""),
-            tolerance=None if data.get("tolerance") is None else float(data["tolerance"]),
-            required=bool(data.get("required", True)),
-            description=str(data.get("description") or ""),
+            str(data["key"]),
+            str(data["kind"]),
+            str(data.get("target") or ""),
+            data.get("expected"),
+            str(data.get("pattern") or ""),
+            None if data.get("tolerance") is None else float(data["tolerance"]),
+            bool(data.get("required", True)),
+            str(data.get("description") or ""),
         )
 
 

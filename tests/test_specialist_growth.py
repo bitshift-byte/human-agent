@@ -76,6 +76,43 @@ class SpecialistGrowthTests(unittest.TestCase):
         self.assertIn("纠正", text)
         self.assertNotIn("验收通过", text)
 
+    def test_clean_success_history_skips_coaching_injection_and_keeps_profile_stats(self):
+        from human_agent.contracts import VerifiedFile
+
+        file_work = OrganTicket("ok-1", "organ_search_eyes", "导出结算订单 CSV", expected_result="file")
+        for i in range(4):
+            work = replace(file_work, task_id=f"ok-{i}", root_task_id=f"ok-{i}")
+            target = "data/artifacts/settlement.csv"
+            receipt = VerifiedFile(target, "sha256:" + "0" * 64, ("order_id,amount_yuan",))
+            result = OrganResult(
+                work.task_id, work.organ_id, True, "done", exit_code=0,
+                artifact_paths=[target], file_readback=lambda r=receipt: r,
+            )
+            self.assertTrue(self.manager.routing.record(work, result))
+        growth = self.open().growth
+        (profile,) = growth.snapshot()["profiles"]
+        (row,) = profile["capabilities"]
+        self.assertEqual((row["successes"], row["failures"], row["reworks"]), (4, 0, 0))
+        self.assertIn("readback", row["evidence_codes"])
+        # Clean success-only history must not inject coaching into context_pack.
+        clean_ticket = replace(file_work, task_id="next-clean")
+        self.assertIsNone(growth.prepare(clean_ticket).context_pack)
+        preserved = replace(clean_ticket, context_pack=TaskContextPack(recent_context="原有上下文"))
+        self.assertEqual(growth.prepare(preserved).context_pack.recent_context, "原有上下文")
+        # Once an actionable failure/correction/rework occurs, coaching resumes without post-write readback advice.
+        bad_ticket = replace(file_work, task_id="fail-1", root_task_id="fail-1")
+        bad_result = OrganResult(
+            bad_ticket.task_id, bad_ticket.organ_id, False, "bad", exit_code=1,
+            verification_passed=False, verification_exit_code=1,
+        )
+        self.assertTrue(self.manager.routing.record(bad_ticket, bad_result))
+        coached = growth.prepare(clean_ticket)
+        self.assertIsNotNone(coached.context_pack)
+        rendered = coached.context_pack.render()
+        self.assertIn("同类任务经验（仅供参考）", rendered)
+        self.assertNotIn("交付前再次核对路径和内容", rendered)
+        self.assertIn("写入前核对路径与格式即可", rendered)
+
     def test_only_independent_unresolved_root_failures_generate_confirmable_trial(self):
         self.record("a", False)
         self.record("a-handoff", False, organ_id="organ_codex", root_task_id="a")

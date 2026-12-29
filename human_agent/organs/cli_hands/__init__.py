@@ -33,7 +33,7 @@ class CliHandsOrgan:
             branch_name=out.branch_name, commit_sha=out.commit_sha, changed_files=out.changed_files,
             cli_session_id=out.cli_session_id, exit_code=out.exit_code, verification_passed=out.verification_passed,
             merge_approved=out.merge_approved, worktree=out.worktree, verification_exit_code=out.verification_exit_code,
-            duration_ms=out.duration_ms,
+            duration_ms=out.duration_ms, runtime_failure=out.runtime_failure,
             verification_message=out.verification_message,
             baseline_approved=out.baseline_approved,
             structured_findings=out.structured_findings, spinal_violation=out.spinal_violation,

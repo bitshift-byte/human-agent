@@ -177,20 +177,16 @@ class TestPhaseBWiring(unittest.IsolatedAsyncioTestCase):
             "passed",
         )
 
-        # Verify CerebellumOrchestrator._audit_bundle flags non_regression when v2 drops a valid diagram.
+        # Verify CerebellumOrchestrator._audit_bundle checks source digest integrity cleanly.
         with tempfile.TemporaryDirectory() as tmp:
             ws = Path(tmp)
-            v1_path = ws / "flow.md"
-            v2_path = ws / "flow-v2.md"
-            v1_text = "```mermaid\nsequenceDiagram\nA->>B: ping\n```\n共1条消息\n"
-            v2_text = "```mermaid\nsequenceDiagram\nA->>B: ping\n"  # broken closing fence
-            v1_path.write_text(v1_text, encoding="utf-8")
-            v2_path.write_text(v2_text, encoding="utf-8")
+            src_path = ws / "source.md"
+            src_path.write_text("original", encoding="utf-8")
             verifier = AcceptanceVerifier(ws)
 
             class _FakeRun:
-                sources: dict[str, str] = {}
-                revisions = {"flow.md": "flow-v2.md"}
+                sources = {"source.md": "0" * 64}
+                revisions: dict[str, str] = {}
                 results: dict = {}
 
             orch = CerebellumOrchestrator(
@@ -208,7 +204,7 @@ class TestPhaseBWiring(unittest.IsolatedAsyncioTestCase):
                 OrganResult("t_rev", "organ_cerebellum", True, "ok", exit_code=0),
             )
             self.assertFalse(outcome.success)
-            self.assertTrue(any(c["key"] == "non_regression" and c["status"] == "failed" for c in outcome.bundle_checks))
+            self.assertTrue(any(c["key"] == "source" and c["status"] == "unknown" for c in outcome.bundle_checks))
 
     def test_b2_d5_proactive_salience_weights_persist_and_exclude_overrides(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

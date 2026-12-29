@@ -4,16 +4,73 @@ import csv
 from decimal import Decimal, InvalidOperation
 from hashlib import sha256
 import json
-import re
 from uuid import uuid4
 
 from human_agent.contracts import SourceGrant, WorldObservation
 from human_agent.ports import ObservationReader
 
-_SALES = re.compile(r"^([\u4e00-\u9fffA-Za-z0-9]{1,20})本月销售额\s*([0-9]+(?:\.[0-9]+)?)\s*(万元|元)"
-                    r"(?:[，,]\s*上月\s*([0-9]+(?:\.[0-9]+)?)\s*(万元|元))?"
-                    r"(?:[，,]\s*上年同月\s*([0-9]+(?:\.[0-9]+)?)\s*(万元|元))?[。.]?$")
 _COLUMNS = ["subject", "context", "metric", "unit", "value", "start", "end"]
+
+
+def _is_region_char(ch: str) -> bool:
+    return ("\u4e00" <= ch <= "\u9fff") or (ch.isascii() and ch.isalnum())
+
+
+def _consume_amount_unit(text: str) -> tuple[str, str, str] | None:
+    s = text.lstrip()
+    n = len(s)
+    if not n or not ("0" <= s[0] <= "9"):
+        return None
+    j = 1
+    while j < n and "0" <= s[j] <= "9":
+        j += 1
+    if j + 1 < n and s[j] == "." and "0" <= s[j + 1] <= "9":
+        j += 1
+        while j < n and "0" <= s[j] <= "9":
+            j += 1
+    num = s[:j]
+    after = s[j:].lstrip()
+    if after.startswith("万元"):
+        return num, "万元", after[2:]
+    if after.startswith("元"):
+        return num, "元", after[1:]
+    return None
+
+
+def _parse_sales_line(
+    raw: str,
+) -> tuple[str, str, str, str | None, str | None, str | None, str | None] | None:
+    text = raw.strip()
+    if text.endswith(("。", ".")):
+        text = text[:-1]
+    region, sep, rest = text.partition("本月销售额")
+    if not sep or not (1 <= len(region) <= 20) or not all(_is_region_char(ch) for ch in region):
+        return None
+    parsed = _consume_amount_unit(rest)
+    if parsed is None:
+        return None
+    amount, unit, rest = parsed
+    month: str | None = None
+    m_unit: str | None = None
+    year: str | None = None
+    y_unit: str | None = None
+    if rest.startswith(("，", ",")):
+        after_comma = rest[1:].lstrip()
+        if after_comma.startswith("上月"):
+            parsed_m = _consume_amount_unit(after_comma[2:])
+            if parsed_m is None:
+                return None
+            month, m_unit, rest = parsed_m
+    if rest.startswith(("，", ",")):
+        after_comma = rest[1:].lstrip()
+        if after_comma.startswith("上年同月"):
+            parsed_y = _consume_amount_unit(after_comma[4:])
+            if parsed_y is None:
+                return None
+            year, y_unit, rest = parsed_y
+    if rest:
+        return None
+    return region, amount, unit, month, m_unit, year, y_unit
 
 
 def fingerprint(value):
@@ -40,10 +97,10 @@ def extract(grant, lines, now):
             yield dict(subject=subject, context=context, metric=metric, unit=unit,
                        value=float(value), start=int(start), end=int(end), line=index)
         else:
-            match = _SALES.fullmatch(line.strip())
-            if not match:
+            parsed = _parse_sales_line(line)
+            if parsed is None:
                 raise ValueError("无法完整解析所选行。")
-            region, amount, unit, month, m_unit, year, y_unit = match.groups()
+            region, amount, unit, month, m_unit, year, y_unit = parsed
             for metric, raw, units in [("本月销售额", amount, unit), ("上月销售额", month, m_unit),
                                        ("上年同月销售额", year, y_unit)]:
                 if raw is not None:

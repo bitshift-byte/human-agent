@@ -3,17 +3,17 @@
 from __future__ import annotations
 
 import csv
-import re
 from io import StringIO
 from pathlib import Path
 from xml.etree.ElementTree import ParseError, fromstring
 
-_DATA_REQUEST = re.compile(r"数据分析|统计数据|图表|图形|报表|可视化|\b(?:chart|data analysis|visualization)\b", re.I)
+_DATA_TERMS = ("数据分析", "统计数据", "图表", "图形", "报表", "可视化", "chart", "data analysis", "visualization")
 _ARTIFACT_BYTES = 512 * 1024
 
 
 def chart_artifacts(request: str, paths: list[str]) -> tuple[str, ...]:
-    if not _DATA_REQUEST.search(request):
+    lowered = request.casefold()
+    if not any(term in lowered for term in _DATA_TERMS):
         return ()
     return tuple(path for path in paths if Path(path).suffix.lower() in {".csv", ".tsv", ".svg"})
 

@@ -2,11 +2,14 @@
 
 from __future__ import annotations
 
-import re
 from datetime import datetime, timedelta, timezone
 from uuid import uuid4
 
 from human_agent.contracts import ObservationEvent, ProspectiveIntention, observation_text, unit_score
+
+
+def _is_ascii_ident_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch == "_")
 
 
 class ProspectiveTracker:
@@ -52,6 +55,18 @@ class ProspectiveTracker:
     def _has_cue(text: str, cue: str) -> bool:
         if not cue:
             return False
-        if cue.isascii():
-            return re.search(r"(?<![a-z0-9_])" + re.escape(cue) + r"(?![a-z0-9_])", text) is not None
-        return cue in text
+        if not cue.isascii():
+            return cue in text
+        cue_len = len(cue)
+        text_len = len(text)
+        start = 0
+        while True:
+            idx = text.find(cue, start)
+            if idx == -1:
+                return False
+            end = idx + cue_len
+            left_ok = idx == 0 or not _is_ascii_ident_char(text[idx - 1])
+            right_ok = end == text_len or not _is_ascii_ident_char(text[end])
+            if left_ok and right_ok:
+                return True
+            start = idx + 1

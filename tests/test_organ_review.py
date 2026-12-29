@@ -168,6 +168,20 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
         )
         self.assertEqual(replies[-1], "Fallback answer")
 
+    async def test_runtime_error_is_private_even_without_global_delivery(self):
+        detail = "专员运行失败。请在系统设置检查模型档位和推理参数。"
+        brain, llm, _, _, replies = await self.run_case([
+            dict(success=False, one_line_summary=detail, runtime_failure="runtime_error", exit_code=-1),
+        ], [BrainReviewDecision(BrainReviewAction.DELIVER, user_reply=detail)])
+        packet, actions, _ = llm.packets[0]
+        self.assertEqual(packet.one_line_summary, detail)
+        self.assertNotIn(BrainReviewAction.ASK_USER, actions)
+        task = brain.get_status_snapshot()["recent_tasks"][0]
+        self.assertEqual(task["status"], "failed")
+        self.assertEqual(task["final_text"], replies[-1])
+        self.assertNotIn("专员", replies[-1])
+        self.assertNotIn("系统设置", replies[-1])
+
     async def test_model_cannot_claim_failed_merge_succeeded(self):
         _, llm, _, _, replies = await self.run_case([
             dict(success=False, one_line_summary="Target changed", merge_approved=True,
@@ -418,3 +432,52 @@ class ReviewTests(unittest.IsolatedAsyncioTestCase):
                 await brain.stop()
                 await bus.stop()
                 db.close()
+
+    async def test_spinal_violation_under_enforced_delivery_skips_acceptance_prefix(self):
+        from human_agent.contracts import ActiveTaskItem
+
+        class StubDelivery:
+            def finish(self, ticket, result, acceptance):
+                return {
+                    "outcome": "failed",
+                    "checks": [{"key": "execution", "status": "failed", "detail": result.one_line_summary}],
+                    "manifest": [],
+                }
+
+        bus = NerveBus()
+        db = SQLiteGraphStore()
+        self.addCleanup(db.close)
+        brain = SupervisorBrain(bus, db, Reviewer([]))
+        self.addAsyncCleanup(bus.stop)
+        self.addAsyncCleanup(brain.stop)
+        brain.delivery = StubDelivery()
+
+        replies = []
+        bus.tap(lambda ev: replies.append(ev.payload["text"]) if ev.kind == EventKind.BRAIN_REPLY else None)
+        bus.start()
+
+        msg = "当前工作区包含正在运行的 Human Agent，不允许直接修改自身源码。请切换到独立项目目录后再执行代码修改。"
+        ticket = OrganTicket(
+            "t_block", "organ_code_hands", "修复bug", expected_result="code_change",
+            session_id="s1", request_id="r1",
+            routing={"delivery": {"contract": {"mode": "enforce", "kind": "code"}}},
+        )
+        result = OrganResult(
+            ticket.task_id, ticket.organ_id, success=False, one_line_summary=msg,
+            spinal_violation=True, exit_code=-1,
+        )
+        task = ActiveTaskItem(
+            task_id=ticket.task_id, organ_id=ticket.organ_id, organ_name="代码专员",
+            one_line_status="已接单", started_at="2026-12-28T13:01:18+00:00",
+            request="修复bug", status="running", session_id="s1", request_id="r1",
+        )
+        decision = BrainReviewDecision(BrainReviewAction.DELIVER, user_reply="")
+        packet = build_report(ticket, result, "代码专员", "安全规则已拦截")
+        brain._finish_review(ticket, result, task, decision, packet)
+        await bus.drain_until_idle(timeout=2.0)
+
+        self.assertEqual(task.status, "failed")
+        self.assertTrue(task.final_text.startswith("安全规则已拦截："))
+        self.assertNotIn("未完成验收。", task.final_text)
+        self.assertIn("独立项目目录", task.final_text)
+        self.assertEqual(replies[-1], task.final_text)

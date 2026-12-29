@@ -6,9 +6,10 @@ import asyncio
 import itertools
 import logging
 from collections import defaultdict
+from contextlib import nullcontext
 from typing import Awaitable, Callable
 
-from human_agent.contracts import EventKind, NeuralEvent
+from human_agent.contracts import EventKind, NeuralEvent, bind_trace
 
 AsyncHandler = Callable[[NeuralEvent], Awaitable[None]]
 TapCallback = Callable[[NeuralEvent], None]
@@ -159,11 +160,12 @@ class NerveBus:
         try:
             if event.kind in self._conversational_kinds and self._queued_turns.pop(event.event_id, None) is None:
                 return  # Already interrupted while waiting in this session or for a global slot.
-            for handler in list(self._handlers.get(event.kind, [])):
-                try:
-                    await handler(event)
-                except Exception:
-                    logger.exception("Failed to handle %s", event.kind.value)
+            with bind_trace(event.trace_id, event.span_id, event.parent_span_id) if event.trace_id else nullcontext():
+                for handler in list(self._handlers.get(event.kind, [])):
+                    try:
+                        await handler(event)
+                    except Exception:
+                        logger.exception("Failed to handle %s", event.kind.value)
         finally:
             queue.task_done()
             self._pending -= 1

@@ -16,7 +16,7 @@ import {
   ShieldAlert,
   Square,
 } from "lucide-react";
-import { TaskLearning } from "@/components/chat/TaskLearning";
+import { TaskFeedbackButtons, TaskLearning } from "@/components/chat/TaskLearning";
 import { ArtifactGallery } from "@/components/chat/ArtifactGallery";
 import {
   ElapsedTime,
@@ -30,6 +30,8 @@ import {
 } from "@/components/chat/specialistHelpers";
 import { StepTimeline } from "@/components/chat/StepTimeline";
 import { MarkdownView } from "@/components/ui/MarkdownView";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
+import { GlassSelect } from "@/components/ui/GlassSelect";
 import { Badge, Button } from "@/components/ui/primitives";
 import { cn, formatShortTime } from "@/lib/utils";
 import { useNeuralStore } from "@/store/useNeuralStore";
@@ -39,7 +41,6 @@ const NO_STEPS: TaskStep[] = [];
 const NO_FEED: TaskFeedItem[] = [];
 const NO_ARTIFACTS: string[] = [];
 const TASK_OVERVIEW = "";
-const SELECT_STYLE = "min-h-8 w-full min-w-0 appearance-none rounded-full bg-[var(--bg-elevated)] py-1.5 pl-3.5 pr-8 text-xs text-[var(--fg-primary)] transition-colors hover:brightness-95 dark:hover:brightness-115 focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]";
 
 function WorkTicket({ request, step }: { request: string; step?: TaskStep }) {
   const paths = step?.scope_paths ?? [];
@@ -173,6 +174,8 @@ function TaskLiveView({
   const rollbackTask = useNeuralStore((s) => s.rollbackTask);
   const [cancelling, setCancelling] = useState(false);
   const [rollingBack, setRollingBack] = useState(false);
+  const [rollbackDialog, setRollbackDialog] = useState<{ mode: "normal" | "force"; files: string[] } | null>(null);
+  const [feedbackRev, setFeedbackRev] = useState(0);
   const [pinnedStep, setPinnedStep] = useState<string | null>(null);
   const [pausedStep, setPausedStep] = useState<string | null>(null);
   const [hasNewOutput, setHasNewOutput] = useState(false);
@@ -331,23 +334,9 @@ function TaskLiveView({
                 variant="ghost"
                 size="xs"
                 disabled={rollingBack}
-                onClick={async () => {
+                onClick={() => {
                   if (!task.rollback?.available) return;
-                  const files = task.rollback.files;
-                  const preview = files.slice(0, 5).join("\n") + (files.length > 5 ? `\n…等 ${files.length} 个文件` : "");
-                  if (!window.confirm(`确定回滚该任务修改的 ${files.length} 个文件？\n\n${preview}`)) return;
-                  setRollingBack(true);
-                  try {
-                    const result = await rollbackTask(task.task_id, false);
-                    if (!result.ok && result.conflicts?.length) {
-                      const conflictPreview = result.conflicts.slice(0, 5).join("\n");
-                      if (window.confirm(`以下文件在任务结束后被修改过：\n\n${conflictPreview}\n\n是否仍要强制回滚？`)) {
-                        await rollbackTask(task.task_id, true);
-                      }
-                    }
-                  } finally {
-                    setRollingBack(false);
-                  }
+                  setRollbackDialog({ mode: "normal", files: task.rollback.files });
                 }}
                 aria-label="回滚改动"
                 title="回滚该任务修改或新建的文件"
@@ -381,26 +370,22 @@ function TaskLiveView({
 
         {steps.length > 0 && (
           <div className="flex min-w-0 flex-wrap items-center gap-1.5">
-            <div className="relative min-w-16 flex-1">
-              <select
-                aria-label="切换计划步骤"
-                value={selection}
-                onChange={(event) => {
-                  setPinnedStep(event.target.value);
-                  jumpToLatest();
-                }}
-                className={SELECT_STYLE}
-              >
-                <option value={TASK_OVERVIEW}>任务概览</option>
-                {steps.map((item, index) => (
-                  <option key={item.step_id} value={item.step_id}>
-                    {index + 1}. {item.organ_name} · {STATUS[item.status]?.label ?? "状态未知"}
-                    {item.attempt > 1 ? ` · 第 ${item.attempt} 次` : ""}
-                  </option>
-                ))}
-              </select>
-              <ChevronDown className="pointer-events-none absolute right-2 top-1/2 size-3.5 -translate-y-1/2 text-[var(--fg-secondary)]" aria-hidden="true" />
-            </div>
+            <GlassSelect
+              aria-label="切换计划步骤"
+              value={selection}
+              className="min-w-16 flex-1"
+              options={[
+                { value: TASK_OVERVIEW, label: "任务概览" },
+                ...steps.map((item, index) => ({
+                  value: item.step_id,
+                  label: `${index + 1}. ${item.organ_name} · ${STATUS[item.status]?.label ?? "状态未知"}${item.attempt > 1 ? ` · 第 ${item.attempt} 次` : ""}`,
+                })),
+              ]}
+              onChange={(nextValue) => {
+                setPinnedStep(nextValue);
+                jumpToLatest();
+              }}
+            />
             <Button
               variant="ghost"
               size={pinnedSelection !== null ? "xs" : "icon"}
@@ -453,33 +438,47 @@ function TaskLiveView({
                 </ol>
               </section>
             )}
-            {thinking && (
+            {!entries.some((entry) => entry.kind === "thinking") && thinking && (
               <details
                 open={task.status === "running" && !result && !draft}
                 className="group overflow-hidden rounded-2xl bg-[var(--bg-recessed)]"
               >
-                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-[11.5px] font-medium text-[var(--fg-secondary)] hover:bg-[var(--bg-hover)]">
+                <summary className="flex cursor-pointer list-none items-center justify-between gap-2 px-3.5 py-2.5 text-[13px] font-medium text-[var(--fg-muted)] hover:bg-[var(--bg-hover)]">
                   <span className="inline-flex items-center gap-1.5">
                     <Brain
                       className={cn(
-                        "size-3.5 text-[var(--accent-primary)]",
+                        "size-3.5 shrink-0 text-[var(--accent-primary)]",
                         task.status === "running" && !result && !draft && "motion-safe:animate-pulse"
                       )}
                       aria-hidden="true"
                     />
-                    <span>{task.status === "running" && !result && !draft ? "正在思考…" : "思考过程"}</span>
-                    <span className="font-mono text-[10.5px] tabular-nums text-[var(--fg-muted)]">· {thinking.length} 字</span>
+                    <span className={cn(task.status === "running" && !result && !draft && "text-shimmer")}>
+                      {task.status === "running" && !result && !draft ? "正在思考…" : "已思考"}
+                    </span>
+                    <span className="font-mono text-[11px] tabular-nums text-[var(--fg-muted)]/85">· {thinking.length} 字</span>
                   </span>
-                  <ChevronDown className="size-3.5 text-[var(--fg-muted)] transition-transform duration-150 group-open:rotate-180" aria-hidden="true" />
+                  <ChevronDown className="size-3.5 text-[var(--fg-muted)] transition-transform duration-200 group-open:rotate-180" aria-hidden="true" />
                 </summary>
-                <div className="max-h-48 overflow-y-auto whitespace-pre-wrap break-words border-t border-[var(--border-subtle)] px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--fg-secondary)]">
+                <div className="thinking-prose my-2.5 ml-3.5 max-h-52 overflow-y-auto whitespace-pre-wrap break-words rounded-r-xl border-l-2 border-[var(--border-strong)]/80 bg-[var(--bg-surface)]/70 px-3.5 py-2.5 text-[13px] leading-[1.72] text-[var(--fg-secondary)] [overflow-wrap:anywhere]">
                   {thinking}
                 </div>
               </details>
             )}
             {entries.length > 0 && <Timeline entries={entries} structured={structured} />}
+            {visible && turn.sessionId && turn.requestId && task.status === "completed" && (
+              <div className="flex flex-wrap items-center justify-between gap-2 px-1 pt-0.5 text-xs text-[var(--fg-muted)]">
+                <span>对这次交付的反馈</span>
+                <TaskFeedbackButtons
+                  key={"feedback-" + task.task_id}
+                  session={turn.sessionId}
+                  request={turn.requestId}
+                  taskId={task.task_id}
+                  onSubmitted={() => setFeedbackRev((v) => v + 1)}
+                />
+              </div>
+            )}
             {visible && turn.sessionId && turn.requestId && ["completed", "failed"].includes(task.status) && (
-              <TaskLearning key={"learning-" + task.task_id} session={turn.sessionId} request={turn.requestId}
+              <TaskLearning key={`learning-${task.task_id}-${feedbackRev}`} session={turn.sessionId} request={turn.requestId}
                 root={task.task_id} completed={task.status === "completed"} />
             )}
             {result && <TaskOutput key={stepId ?? task.task_id} label={step ? "步骤结果" : "任务结果"} text={result} />}
@@ -504,6 +503,14 @@ function TaskLiveView({
             )}
           </div>
         </div>
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 top-0 h-4 bg-gradient-to-b from-[var(--bg-app)] to-transparent"
+        />
+        <span
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 h-5 bg-gradient-to-t from-[var(--bg-app)] to-transparent"
+        />
         {hasNewOutput && (
           <div className="pointer-events-none absolute inset-x-0 bottom-3 flex justify-center px-3">
             <Button type="button" size="sm" className="pointer-events-auto rounded-full shadow-md" onClick={() => {
@@ -533,6 +540,36 @@ function TaskLiveView({
           ))}
         </div>
       )}
+
+      <ConfirmDialog
+        open={rollbackDialog !== null}
+        onOpenChange={(open) => { if (!open) setRollbackDialog(null); }}
+        title={rollbackDialog?.mode === "force" ? "检测到文件冲突，是否强制回滚？" : "确认回滚任务改动？"}
+        description={
+          rollbackDialog?.mode === "force"
+            ? "以下文件在任务结束后被修改过。继续将覆盖当前内容："
+            : `将回滚该任务修改或新建的 ${rollbackDialog?.files.length ?? 0} 个文件：`
+        }
+        items={rollbackDialog?.files}
+        confirmLabel={rollbackDialog?.mode === "force" ? "强制回滚" : "回滚改动"}
+        tone={rollbackDialog?.mode === "force" ? "danger" : "primary"}
+        busy={rollingBack}
+        onConfirm={async () => {
+          if (!rollbackDialog) return;
+          const force = rollbackDialog.mode === "force";
+          setRollingBack(true);
+          try {
+            const outcome = await rollbackTask(task.task_id, force);
+            if (!force && !outcome.ok && outcome.conflicts?.length) {
+              setRollbackDialog({ mode: "force", files: outcome.conflicts });
+              return;
+            }
+            setRollbackDialog(null);
+          } finally {
+            setRollingBack(false);
+          }
+        }}
+      />
     </div>
   );
 }
@@ -562,24 +599,21 @@ export function SpecialistLivePane({ visible, onJumpToApproval }: { visible: boo
   return (
     <>
       {tasks.length > 1 && (
-        <div className="relative shrink-0 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
-          <select
+        <div className="shrink-0 border-b border-[var(--border-subtle)] px-3.5 py-2.5">
+          <GlassSelect
             aria-label="切换专员任务"
             value={selected.task.task_id}
-            onChange={(event) => openSpecialistTask(event.target.value)}
-            className={SELECT_STYLE}
-          >
-            {tasks.map(({ task, turn }) => {
+            options={tasks.map(({ task, turn }) => {
               const request = (task.request || turn.userText || "").trim().replace(/\s+/g, " ");
               const summary = request.length > 32 ? `${request.slice(0, 32)}…` : request;
-              return (
-                <option key={task.task_id} value={task.task_id}>
-                  {task.organ_name} · {STATUS[task.status]?.label ?? "状态未知"}{summary && ` · ${summary}`}
-                </option>
-              );
+              return {
+                value: task.task_id,
+                label: `${task.organ_name} · ${STATUS[task.status]?.label ?? "状态未知"}`,
+                hint: summary || undefined,
+              };
             })}
-          </select>
-          <ChevronDown className="pointer-events-none absolute right-5 top-1/2 size-3.5 -translate-y-1/2 text-[var(--fg-secondary)]" aria-hidden="true" />
+            onChange={(nextId) => openSpecialistTask(nextId)}
+          />
         </div>
       )}
       <TaskLiveView key={selected.task.task_id} {...selected} visible={visible} onJumpToApproval={onJumpToApproval} />

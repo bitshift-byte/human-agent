@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import hashlib
-import re
 from collections.abc import Sequence
 from typing import NamedTuple
 
@@ -14,24 +13,125 @@ from human_agent.core.acceptance import empty_test_run, test_evidence
 
 from .targets import matches_command
 
-_RUN_TESTS = re.compile(
-    r"(?:运行|跑(?:一[遍下次])?|执行)[^\n。；，]{0,22}(?:测试|单测|用例|unittest|pytest)|"
-    r"\b(?:run|execute)\b[^\n.!?]{0,28}\b(?:tests?|unittest|pytest)\b", re.I,
+_CLAUSE_SEPARATORS = frozenset("\n。；，,;！？!?")
+_ZH_STOP_CHARS = frozenset("\n。；，")
+_EN_STOP_CHARS = frozenset("\n.!?")
+_ZH_TEST_VERBS = ("运行", "跑一遍", "跑一下", "跑一次", "跑", "执行")
+_ZH_TEST_NOUNS = ("测试", "单测", "用例", "unittest", "pytest")
+_ZH_CMD_VERBS = ("运行", "执行")
+_ZH_CMD_NOUNS = ("脚本", "命令")
+_EN_VERBS = ("run", "execute")
+_EN_TEST_NOUNS = ("test", "tests", "unittest", "pytest")
+_EN_CMD_NOUNS = ("script", "command")
+_ZH_NOT_REQUESTED = tuple(
+    prefix + middle + verb
+    for prefix in ("不要", "不用", "不需要", "不必", "不允许", "不", "无需", "禁止", "是否", "有没有")
+    for middle in ("", "再", "实际")
+    for verb in ("运行", "执行", "跑")
 )
-_RUN_COMMAND = re.compile(
-    r"(?:运行|执行)[^\n。；，]{0,20}(?:脚本|命令)|\b(?:run|execute)\b[^\n.!?]{0,28}\b(?:script|command)\b", re.I,
-)
-_NOT_REQUESTED = re.compile(
-    r"(?:不(?:要|用|需要|必|允许)?|无需|禁止|是否|有没有)(?:再|实际)?(?:运行|执行|跑)|"
-    r"\b(?:don't|do not|without|whether)\b", re.I,
-)
+_EN_NOT_REQUESTED = ("don't", "do not", "without", "whether")
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+
+def _find_word(text: str, word: str, start: int = 0) -> int:
+    pos = start
+    wlen = len(word)
+    n = len(text)
+    while True:
+        idx = text.find(word, pos)
+        if idx < 0:
+            return -1
+        before_ok = idx == 0 or not _is_word_char(text[idx - 1])
+        after_ok = idx + wlen >= n or not _is_word_char(text[idx + wlen])
+        if before_ok and after_ok:
+            return idx
+        pos = idx + 1
+
+
+def _split_clauses(text: str) -> list[str]:
+    clauses: list[str] = []
+    start = 0
+    for idx, ch in enumerate(text):
+        if ch in _CLAUSE_SEPARATORS:
+            clauses.append(text[start:idx])
+            start = idx + 1
+    clauses.append(text[start:])
+    return clauses
+
+
+def _is_not_requested(clause: str) -> bool:
+    if any(phrase in clause for phrase in _ZH_NOT_REQUESTED):
+        return True
+    lower = clause.lower()
+    return any(_find_word(lower, phrase) >= 0 for phrase in _EN_NOT_REQUESTED)
+
+
+def _has_zh_verb_noun(clause_lower: str, verbs: tuple[str, ...], nouns: tuple[str, ...], max_gap: int) -> bool:
+    n = len(clause_lower)
+    for verb in verbs:
+        pos = 0
+        vlen = len(verb)
+        while (idx := clause_lower.find(verb, pos)) >= 0:
+            after = idx + vlen
+            limit = min(n, after + max_gap)
+            stop = after
+            while stop < limit and clause_lower[stop] not in _ZH_STOP_CHARS:
+                stop += 1
+            for noun in nouns:
+                nidx = clause_lower.find(noun, after)
+                if nidx >= 0 and nidx <= stop:
+                    return True
+            pos = idx + 1
+    return False
+
+
+def _has_en_verb_noun(clause_lower: str, verbs: tuple[str, ...], nouns: tuple[str, ...], max_gap: int) -> bool:
+    n = len(clause_lower)
+    for verb in verbs:
+        pos = 0
+        vlen = len(verb)
+        while (idx := _find_word(clause_lower, verb, pos)) >= 0:
+            after = idx + vlen
+            limit = min(n, after + max_gap)
+            stop = after
+            while stop < limit and clause_lower[stop] not in _EN_STOP_CHARS:
+                stop += 1
+            for noun in nouns:
+                nidx = _find_word(clause_lower, noun, after)
+                if nidx >= 0 and nidx <= stop:
+                    return True
+            pos = idx + 1
+    return False
+
+
+def _requests_tests(clause: str) -> bool:
+    lower = clause.lower()
+    return (
+        _has_zh_verb_noun(lower, _ZH_TEST_VERBS, _ZH_TEST_NOUNS, 22)
+        or _has_en_verb_noun(lower, _EN_VERBS, _EN_TEST_NOUNS, 28)
+    )
+
+
+def _requests_command(clause: str) -> bool:
+    lower = clause.lower()
+    return (
+        _has_zh_verb_noun(lower, _ZH_CMD_VERBS, _ZH_CMD_NOUNS, 20)
+        or _has_en_verb_noun(lower, _EN_VERBS, _EN_CMD_NOUNS, 28)
+    )
+
+
+def _has_ran_zero_tests(stdout: str) -> bool:
+    return _find_word(stdout, "Ran 0 test") >= 0 or _find_word(stdout, "Ran 0 tests") >= 0
 
 
 def resolve_expected_result(expected: str, user_request: str) -> str:
-    instructions = [line for line in re.split(r"[\n。；，,;！？!?]", user_request) if not _NOT_REQUESTED.search(line)]
-    if any(_RUN_TESTS.search(line) for line in instructions):
+    instructions = [line for line in _split_clauses(user_request) if not _is_not_requested(line)]
+    if any(_requests_tests(line) for line in instructions):
         return "tests"
-    if expected == "inspect" and any(_RUN_COMMAND.search(line) for line in instructions):
+    if expected == "inspect" and any(_requests_command(line) for line in instructions):
         return "command"
     return expected
 
@@ -68,7 +168,7 @@ def command_outcome(expected: str, messages: Sequence[BaseMessage], user_request
             )
             continue
         stdout = message.text.partition("\n")[2].strip()
-        if expected == "tests" and code == 0 and re.search(r"\bRan 0 tests?\b", stdout):
+        if expected == "tests" and code == 0 and _has_ran_zero_tests(stdout):
             verdicts[command] = CommandOutcome(None, f"已运行「{command}」，没有发现可执行的测试。",
                                                 "没有发现可执行的测试。", code)
             continue

@@ -6,6 +6,7 @@ import {
   ChevronDown,
   Cpu,
   FileCode2,
+  FolderOpen,
   HelpCircle,
   Loader2,
   Paperclip,
@@ -114,10 +115,33 @@ export function Composer() {
   const [mentionFiles, setMentionFiles] = useState<WorkspaceFileItem[]>([]);
   const [selectedPopupIdx, setSelectedPopupIdx] = useState(0);
   const [approvalMenuOpen, setApprovalMenuOpen] = useState(false);
+  const [wsMenuOpen, setWsMenuOpen] = useState(false);
+  const [wsDraft, setWsDraft] = useState("");
+  const [wsError, setWsError] = useState<string | null>(null);
+  const [wsSaving, setWsSaving] = useState(false);
 
   const textareaRef = useRef<HTMLTextAreaElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const approvalMenuRef = useRef<HTMLDivElement | null>(null);
+  const wsMenuRef = useRef<HTMLDivElement | null>(null);
+
+  useEffect(() => {
+    if (!wsMenuOpen) return;
+    const onPointerDown = (e: PointerEvent) => {
+      if (wsMenuRef.current && !wsMenuRef.current.contains(e.target as Node)) {
+        setWsMenuOpen(false);
+      }
+    };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape") setWsMenuOpen(false);
+    };
+    document.addEventListener("pointerdown", onPointerDown);
+    document.addEventListener("keydown", onKeyDown);
+    return () => {
+      document.removeEventListener("pointerdown", onPointerDown);
+      document.removeEventListener("keydown", onKeyDown);
+    };
+  }, [wsMenuOpen]);
 
   useEffect(() => {
     if (!approvalMenuOpen) return;
@@ -148,6 +172,27 @@ export function Composer() {
   const toggleDnd = useNeuralStore((s) => s.toggleDnd);
   const approvalMode = useNeuralStore((s) => s.approvalMode);
   const setApprovalMode = useNeuralStore((s) => s.setApprovalMode);
+  const activeSession = useNeuralStore((s) => s.activeSession);
+  const activeSessionId = useNeuralStore((s) => s.activeSessionId);
+  const defaultWorkspace = useNeuralStore((s) => s.defaultWorkspace);
+  const setSessionWorkspace = useNeuralStore((s) => s.setSessionWorkspace);
+  const boundWorkspace = activeSession?.workspace_root || "";
+  const effectiveWorkspace = boundWorkspace || defaultWorkspace;
+  const workspaceLabel = effectiveWorkspace
+    ? effectiveWorkspace.split(/[\\/]/).filter(Boolean).pop() || effectiveWorkspace
+    : "默认工作区";
+  const applyWorkspace = async (value: string) => {
+    if (!activeSessionId || wsSaving) return;
+    setWsSaving(true);
+    setWsError(null);
+    const err = await setSessionWorkspace(activeSessionId, value);
+    setWsSaving(false);
+    if (err) {
+      setWsError(err);
+    } else {
+      setWsMenuOpen(false);
+    }
+  };
   const setActivePage = useNeuralStore((s) => s.setActivePage);
   const openSettingsTab = useNeuralStore((s) => s.openSettingsTab);
 
@@ -400,67 +445,82 @@ export function Composer() {
           ))}
         </div>
 
-        {activePopup && (
-          <div className="absolute bottom-full left-0 right-0 z-30 glass mb-2 max-h-64 overflow-y-auto rounded-[22px] p-2">
-            <div className="px-2 py-1 text-[10px] font-medium text-[var(--fg-muted)]">
-              {activePopup === "slash" ? "快捷命令（↑↓ 选择 · Enter 确认）" : "引用工作区文件或专员（↑↓ 选择 · Enter 插入）"}
-            </div>
-            {activePopup === "slash"
-              ? slashMatches.map((item, idx) => (
-                  <button
-                    key={item.label}
-                    type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      executeSlash(item);
-                    }}
-                    className={cn(
-                      "flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px]",
-                      idx === selectedPopupIdx
-                        ? "bg-[var(--bg-hover)] text-[var(--fg-primary)]"
-                        : "text-[var(--fg-secondary)]"
-                    )}
-                  >
-                    <span className="font-mono font-medium text-[var(--accent-neural)]">
-                      {item.label}
-                    </span>
-                    <span className="truncate text-[11px] text-[var(--fg-muted)]">
-                      {item.description}
-                    </span>
-                  </button>
-                ))
-              : mentionOptions.map((opt, idx) => (
-                  <button
-                    key={`${opt.kind}-${opt.value}`}
-                    type="button"
-                    onMouseDown={(e) => {
-                      e.preventDefault();
-                      applyMention(opt);
-                    }}
-                    className={cn(
-                      "flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13px]",
-                      idx === selectedPopupIdx
-                        ? "bg-[var(--bg-hover)] text-[var(--fg-primary)]"
-                        : "text-[var(--fg-secondary)]"
-                    )}
-                  >
-                    <span className="flex min-w-0 items-center gap-2">
-                      {opt.kind === "organ" ? (
-                        <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" />
-                      ) : (
-                        <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-neural)]" />
+        <AnimatePresence>
+          {activePopup && (
+            <motion.div
+              key={activePopup}
+              role="listbox"
+              aria-label={activePopup === "slash" ? "快捷命令" : "引用工作区文件或专员"}
+              initial={{ opacity: 0, y: 6, scale: 0.98 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: 6, scale: 0.98 }}
+              transition={{ duration: 0.14, ease: [0.4, 0, 0.2, 1] }}
+              className="absolute bottom-full left-0 right-0 z-30 glass mb-2 max-h-64 overflow-y-auto overscroll-contain rounded-[22px] p-2"
+            >
+              <div className="px-2 py-1 text-[10px] font-medium text-[var(--fg-muted)]">
+                {activePopup === "slash" ? "快捷命令（↑↓ 选择 · Enter 确认）" : "引用工作区文件或专员（↑↓ 选择 · Enter 插入）"}
+              </div>
+              {activePopup === "slash"
+                ? slashMatches.map((item, idx) => (
+                    <button
+                      key={item.label}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === selectedPopupIdx}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        executeSlash(item);
+                      }}
+                      className={cn(
+                        "flex w-full cursor-pointer items-center justify-between gap-3 rounded-xl px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]",
+                        idx === selectedPopupIdx
+                          ? "bg-[var(--bg-hover)] text-[var(--fg-primary)]"
+                          : "text-[var(--fg-secondary)]"
                       )}
-                      <span className="truncate font-medium text-[var(--fg-primary)]">
-                        {opt.label}
+                    >
+                      <span className="font-mono font-medium text-[var(--accent-neural)]">
+                        {item.label}
                       </span>
-                    </span>
-                    <span className="max-w-[55%] truncate font-mono text-[10px] text-[var(--fg-muted)]">
-                      {opt.subtitle}
-                    </span>
-                  </button>
-                ))}
-          </div>
-        )}
+                      <span className="truncate text-[11px] text-[var(--fg-muted)]">
+                        {item.description}
+                      </span>
+                    </button>
+                  ))
+                : mentionOptions.map((opt, idx) => (
+                    <button
+                      key={`${opt.kind}-${opt.value}`}
+                      type="button"
+                      role="option"
+                      aria-selected={idx === selectedPopupIdx}
+                      onMouseDown={(e) => {
+                        e.preventDefault();
+                        applyMention(opt);
+                      }}
+                      className={cn(
+                        "flex w-full cursor-pointer items-center justify-between gap-2 rounded-xl px-3 py-2 text-left text-[13px] transition-colors hover:bg-[var(--bg-hover)]",
+                        idx === selectedPopupIdx
+                          ? "bg-[var(--bg-hover)] text-[var(--fg-primary)]"
+                          : "text-[var(--fg-secondary)]"
+                      )}
+                    >
+                      <span className="flex min-w-0 items-center gap-2">
+                        {opt.kind === "organ" ? (
+                          <Cpu className="h-3.5 w-3.5 shrink-0 text-[var(--status-ok)]" />
+                        ) : (
+                          <FileCode2 className="h-3.5 w-3.5 shrink-0 text-[var(--accent-neural)]" />
+                        )}
+                        <span className="truncate font-medium text-[var(--fg-primary)]">
+                          {opt.label}
+                        </span>
+                      </span>
+                      <span className="max-w-[55%] truncate font-mono text-[10px] text-[var(--fg-muted)]">
+                        {opt.subtitle}
+                      </span>
+                    </button>
+                  ))}
+            </motion.div>
+          )}
+        </AnimatePresence>
 
         <form
           onSubmit={handleSubmit}
@@ -613,6 +673,7 @@ export function Composer() {
         </form>
 
         <div className="flex min-h-7 items-center justify-between gap-2 px-2 text-xs text-[var(--fg-muted)]">
+          <div className="flex min-w-0 items-center gap-1">
           <div ref={approvalMenuRef} className="relative">
             <button
               type="button"
@@ -692,6 +753,85 @@ export function Composer() {
                 </motion.div>
               )}
             </AnimatePresence>
+          </div>
+          {activeSessionId && (
+            <div ref={wsMenuRef} className="relative min-w-0">
+              <button
+                type="button"
+                aria-label="会话工作目录"
+                aria-haspopup="dialog"
+                aria-expanded={wsMenuOpen}
+                data-testid="session-workspace-select"
+                onClick={() => {
+                  setWsError(null);
+                  setWsDraft(boundWorkspace);
+                  setWsMenuOpen((v) => !v);
+                }}
+                title={effectiveWorkspace || "绑定本会话的本地项目目录"}
+                className={cn(
+                  "inline-flex h-7 max-w-[180px] cursor-pointer items-center gap-1.5 rounded-full px-2.5 text-xs transition-colors hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] focus-visible:outline-2 focus-visible:outline-[var(--accent-primary)]",
+                  boundWorkspace && "text-[var(--accent-primary)]"
+                )}
+              >
+                <FolderOpen className="size-3 shrink-0 opacity-80" aria-hidden="true" />
+                <span className="truncate">{workspaceLabel}</span>
+              </button>
+              <AnimatePresence>
+                {wsMenuOpen && (
+                  <motion.div
+                    role="dialog"
+                    aria-label="切换本会话工作目录"
+                    initial={{ opacity: 0, y: 6, scale: 0.98 }}
+                    animate={{ opacity: 1, y: 0, scale: 1 }}
+                    exit={{ opacity: 0, y: 6, scale: 0.98 }}
+                    transition={{ duration: 0.14, ease: [0.4, 0, 0.2, 1] }}
+                    className="absolute bottom-full left-0 z-30 mb-2 w-80 rounded-[20px] bg-[var(--bg-surface)]/95 p-3 backdrop-blur-xl ring-1 ring-inset ring-[var(--glass-border)] shadow-[var(--shadow-dock)] space-y-2.5"
+                  >
+                    <div className="space-y-0.5">
+                      <p className="text-[13px] font-medium text-[var(--fg-primary)]">本会话工作目录</p>
+                      <p className="truncate text-[11px] text-[var(--fg-muted)]" title={effectiveWorkspace}>
+                        当前：{effectiveWorkspace || "默认工作区"}
+                      </p>
+                    </div>
+                    <input
+                      type="text"
+                      value={wsDraft}
+                      onChange={(e) => setWsDraft(e.target.value)}
+                      onKeyDown={(e) => {
+                        if (e.key === "Enter") {
+                          e.preventDefault();
+                          void applyWorkspace(wsDraft);
+                        }
+                      }}
+                      placeholder="/Users/.../project 或 ~/project"
+                      className="w-full rounded-xl bg-[var(--bg-hover)] px-2.5 py-1.5 text-xs text-[var(--fg-primary)] placeholder:text-[var(--fg-muted)] focus:outline-2 focus:outline-[var(--accent-primary)]"
+                    />
+                    {wsError && (
+                      <p className="text-[11px] leading-snug text-[var(--status-danger-ink)]">{wsError}</p>
+                    )}
+                    <div className="flex items-center justify-between gap-2 pt-0.5">
+                      <button
+                        type="button"
+                        disabled={!boundWorkspace || wsSaving}
+                        onClick={() => void applyWorkspace("")}
+                        className="cursor-pointer rounded-full px-2.5 py-1 text-[11px] text-[var(--fg-muted)] transition hover:bg-[var(--bg-hover)] hover:text-[var(--fg-primary)] disabled:cursor-default disabled:opacity-40"
+                      >
+                        恢复默认
+                      </button>
+                      <button
+                        type="button"
+                        disabled={wsSaving || !wsDraft.trim()}
+                        onClick={() => void applyWorkspace(wsDraft)}
+                        className="cursor-pointer rounded-full bg-[var(--accent-primary)] px-3 py-1 text-[11px] font-medium text-[var(--accent-primary-fg)] transition hover:brightness-95 disabled:cursor-default disabled:opacity-40"
+                      >
+                        {wsSaving ? "校验中…" : "应用"}
+                      </button>
+                    </div>
+                  </motion.div>
+                )}
+              </AnimatePresence>
+            </div>
+          )}
           </div>
           <span className="flex min-w-0 items-center gap-1.5 pr-1" title={modelInfo.detail}>
             <span className="truncate">{modelInfo.short}</span>

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from dataclasses import replace
-import re
 from typing import Any
 from uuid import uuid4
 
@@ -17,6 +16,35 @@ from .evidence import DeliveryReview, repairable
 from .resources import Account, BudgetStop, accounting, limits, quote
 from .advisory import inspect_claims
 from .impact import preview, refresh, validate_dependencies
+
+
+def _is_path_char(ch: str) -> bool:
+    return ch.isascii() and (ch.isalnum() or ch in "_./-")
+
+
+def _replace_path_token(text: str, target: str, replacement: str) -> str:
+    if not target:
+        return text
+    out: list[str] = []
+    pos = 0
+    tlen = len(target)
+    n = len(text)
+    while True:
+        idx = text.find(target, pos)
+        if idx == -1:
+            out.append(text[pos:])
+            break
+        end = idx + tlen
+        left_ok = idx == 0 or not _is_path_char(text[idx - 1])
+        right_ok = end == n or not _is_path_char(text[end])
+        if left_ok and right_ok:
+            out.append(text[pos:idx])
+            out.append(replacement)
+            pos = end
+        else:
+            out.append(text[pos : idx + 1])
+            pos = idx + 1
+    return "".join(out)
 
 
 class GoalConflict(ValueError):
@@ -348,9 +376,8 @@ class GoalManager:
         check = ""
         if step.artifact:
             # Declare the output once, separately from evidence inputs parsed by the runner.
-            name = re.compile(r"(?<![a-zA-Z0-9_./-])" + re.escape(step.artifact) + r"(?![a-zA-Z0-9_./-])")
-            instruction = name.sub("指定产物", instruction)
-            acceptance = name.sub("指定产物", acceptance)
+            instruction = _replace_path_token(instruction, step.artifact, "指定产物")
+            acceptance = _replace_path_token(acceptance, step.artifact, "指定产物")
             check = f"。生成文件 {step.artifact}"
         if step.contains:
             check += f"，首两行需包含「{step.contains}」"

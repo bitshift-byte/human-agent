@@ -4,15 +4,11 @@ import json
 from collections import defaultdict
 from hashlib import sha256
 
-from human_agent.core.acceptance import (
-    compile_requirements,
-    diagram_checks,
-    empty_test_run,
-    evaluate,
-    order_checks,
-)
+from human_agent.core.acceptance import empty_test_run
 
+from .intuition import CHECK_KEY_GUARDS
 from .practice import LESSONS
+from .reasoning import ExperienceLedger, calibrate
 
 _DAY = 86400
 _LIMIT = 3
@@ -43,39 +39,13 @@ def _digest(value):
 
 
 def _fixtures(cause):
-    """Independent synthetic inputs, never a user artifact or executable script."""
+    """Independent synthetic inputs for receipt-selection self-checks."""
     for n in (2, 5, 11):
         for broken in (False, True):
-            if cause in ("messages", "diagram"):
-                block = "```mermaid\nsequenceDiagram\n" + "A->>B: ping\n" * n
-                if cause != "diagram" or not broken:
-                    block += f"```\n共{n + int(broken)}条消息"
-                checks = diagram_checks(block)
-            elif cause == "orders":
-                head = "order_id,amount_cents\n"
-                checks = order_checks([head + f"x,{n}", head + f"x,{n + int(broken)}"])
-            elif cause in ("number", "mom", "yoy", "citation", "causality"):
-                spec = compile_requirements(
-                    "根据 sample.txt 写华东本月销售额月报，引用原文",
-                    "report.md",
-                    "",
-                    "核对金额、环比、同比",
-                )
-                source = f"华东本月销售额 {120 * n} 万元，上月 {100 * n} 万元，上年同月 {80 * n} 万元。"
-                defect = cause if broken else ""
-                text = (
-                    f"华东本月销售额 {120 * n + int(defect == 'number')} 万元，"
-                    f"环比增长 {20 + int(defect == 'mom')}%，同比增长 {50 + int(defect == 'yoy')}% "
-                    f"[sample.txt:L{1 + int(defect == 'citation')}]"
-                )
-                if defect == "causality":
-                    text += "。增长归因于促销。"
-                checks = evaluate(spec, text=text, sources={"sample.txt": source})
-            elif cause in ("tests", "regression"):
+            if cause in ("tests", "regression"):
                 empty = empty_test_run(f"Ran {0 if broken else n} tests")
                 checks = [dict(key=cause, status="unknown" if empty else "passed")]
             else:
-                # For fields without a standalone parser, test only receipt selection.
                 checks = [dict(key=cause, status="failed" if broken else "passed")]
             yield checks + [dict(key="scope", status="passed")] * n, broken
         yield [dict(key="scope", status="failed")], False
@@ -116,10 +86,14 @@ def _signature(item):
 
 def _facts(db, now):
     corrected = {c["root"] for c in db.decision_events("correction")}
+    revisions = {r["topic"]: r["request"] for r in db.decision_events("delivery_revision")}
+    grant = (db.decision_event("delivery_grant", "current") or {}).get("id")
     return {
         r["root"]: r
         for r in db.decision_events("delivery_fact")
         if r.get("eligible") is True
+        and r.get("grant") == grant
+        and r.get("revision") == revisions.get(r.get("topic"))
         and r.get("kind") in _WRITERS
         and r.get("outcome") in ("passed", "failed", "unknown")
         and 0 <= r.get("ended", -1) <= now
@@ -357,6 +331,7 @@ def global_view(db, now):
     return dict(
         enabled=_enabled(db),
         candidates=candidates,
+        experience=experience_report(db, now),
         roots=roots,
         profiles=[_profile(facts, kind) for kind in _WRITERS],
     )
@@ -372,7 +347,7 @@ def global_action(db, action, data, now):
         )
         if not row or not row.get("eligible"):
             raise DecisionError("找不到可撤回的交付记录。", 404)
-        db.put_decision("delivery_fact", root, dict(row, eligible=False))
+        db.put_decision("delivery_fact", root, dict(row, eligible=False, exclusions=["withdrawn"]))
         reconcile_global(db, now)
         return dict(status="withdrawn")
     _, items = reconcile_global(db, now)
@@ -392,3 +367,176 @@ def global_action(db, action, data, now):
         )
     db.put_decision("global_checklist", item["id"], item)
     return dict(id=item["id"], status=item["status"])
+
+
+def experience_rows(db, now, *, excluded=None):
+    """Use only current, independently attributable, session-authorized receipts."""
+    if not _enabled(db):
+        return []
+    candidates = [
+        row for row in _facts(db, now).values()
+        if row.get("experience", {}).get("version") == 1 and row.get("group")
+        and row["experience"].get("first_pass") is not None
+        and now - row["ended"] <= _DAYS * _DAY
+    ]
+    roots = [r["root"] for r in candidates if r["experience"].get("habits")]
+    verified = db.verified_habit_pairs(roots) if roots else set()
+    rows = []
+    for row in candidates:
+        ex = row.get("experience", {})
+        errors = [ExperienceLedger.first_error(ex, h.removeprefix("failure:"))
+                  for h in ex["hints"] if h.startswith("failure:")]
+        # One confirmed repeat suffices. A clean draft needs evidence for every reminder.
+        if None in errors and not any(errors):
+            if excluded is not None:
+                excluded[row["root"]] = "unverified_hint"
+            continue
+        if (row["kind"] == "file" and not ex["first_failed"]
+                and not set(ex["passed_checks"]) - {"source", "path", "publication"}
+                and not any((row["root"], h) in verified for h in ex.get("habits", []))):
+            if excluded is not None:
+                excluded[row["root"]] = "publication_only"
+            continue
+        rows.append(row)
+    return rows
+
+
+def _forecast(history, exclude_group, rejected):
+    """Count independent support only. Any observed counterexample can stop a trial."""
+    groups = {}
+    suspended = {}
+    for row in history:
+        ex = row["experience"]
+        for key in ex["first_failed"]:
+            if key in CHECK_KEY_GUARDS and "failure:" + key in ex["hints"]:
+                suspended[key] = row["root"]
+        if row["group"] != exclude_group:
+            groups.setdefault(row["group"], row)
+    rows = list(groups.values())[-32:]
+    links = {}
+    for row in rows:
+        ex = row["experience"]
+        failed = set(ex["first_failed"])
+        for key in sorted((failed | set(ex["passed_checks"])) & CHECK_KEY_GUARDS.keys()):
+            link = links.setdefault(key, dict(check=key, support=[], verified=[], status="candidate"))
+            if "failure:" + key in ex["hints"]:
+                if ex["first_pass"] and key in ex["passed_checks"]:
+                    link["verified"].append(row["root"])
+            elif key in failed and row["root"] not in rejected.get(key, ()):
+                link["support"].append(row["root"])
+            if key in suspended:
+                link.update(status="suspended", counterexample=suspended[key])
+            elif len(link["support"]) >= 2:
+                link["status"] = "verified" if link["verified"] else "trial"
+    successes = sum(r["experience"]["first_pass"] for r in rows)
+    return dict(
+        samples=len(rows),
+        first_pass_probability=round((successes + 1) / (len(rows) + 2), 4) if len(rows) >= 2 else None,
+        guards={k: len(link["support"]) for k, link in links.items() if link["status"] in ("trial", "verified")},
+        links=list(links.values()),
+    )
+
+
+def predict_delivery(db, row, now):
+    history = experience_rows(db, now) if row["eligible"] else []
+    rejected = defaultdict(set)
+    if history:
+        for item in db.decision_events("global_checklist"):
+            if item["kind"] == row["contract"]["kind"] and item["status"] in {"counterexample", "revoked"}:
+                rejected[item["cause"]].update(item["support"])
+    forecast = _forecast((r for r in history if r.get("profile") == row["profile"]), row["group"], rejected)
+    return dict(required=list(row["contract"]["required"]), **forecast)
+
+
+def _counts(rows):
+    examples = [r["experience"] for r in rows]
+    # Old receipts expose only a flag. Never turn a missing count into a zero.
+    counts = [e["rework_count"] for e in examples if type(e.get("rework_count")) is int]
+    return dict(
+        independent=len(examples), first_pass=sum(e["first_pass"] for e in examples),
+        final_pass=sum(e["outcome"] == "passed" for e in examples),
+        reworked=sum(e["reworked"] for e in examples),
+        rework_samples=len(counts), mean_reworks=sum(counts) / len(counts) if counts else None,
+        reminded=sum(any(h.startswith("failure:") for h in e["hints"]) for e in examples),
+        repeated=sum(any("failure:" + key in e["hints"] for key in e["first_failed"]) for e in examples),
+        duration_ms=sum(e["duration_ms"] for e in examples),
+    )
+
+
+def experience_report(db, now):
+    """Counts describe observations, never a claim of causal improvement."""
+    facts = db.decision_events("delivery_fact")
+    excluded = {}
+    current = {r["root"]: r for r in experience_rows(db, now, excluded=excluded)}
+    exclusions = defaultdict(int)
+    for fact in facts:
+        if not fact.get("eligible"):
+            for reason in fact.get("exclusions") or ["withdrawn_or_legacy"]:
+                exclusions[reason] += 1
+        elif fact["root"] in excluded:
+            exclusions[excluded[fact["root"]]] += 1
+        elif fact["root"] not in current:
+            exclusions["inactive_or_outside_window"] += 1
+
+    def within(days):
+        unique = {}
+        for row in current.values():
+            if now - row["ended"] <= days * _DAY:
+                unique.setdefault((row["profile"], row["group"]), row)
+        return unique.values()
+
+    month = within(_DAYS)
+    if len(current) > len(month):
+        exclusions["duplicate_source"] = len(current) - len(month)
+    windows = {"7d": _counts(within(7)), "30d": _counts(month)}
+    return dict(
+        **windows["30d"], windows=windows, exclusions=dict(exclusions),
+        calibration=calibrate([(r["experience"]["prediction"].get("first_pass_probability"),
+                                int(r["experience"]["first_pass"])) for r in month]),
+    )
+
+
+def supported_links(db, rows):
+    """Only an applied rule verified against the published version can create a link."""
+    roots = [r["root"] for r in rows if r["outcome"] == "passed" and r["experience"]["habits"]]
+    verified = db.verified_habit_pairs(roots) if roots else set()
+    pairs = defaultdict(dict)
+    for row in rows:
+        ex = row["experience"]
+        if not ex["topic"] or not ex["first_pass"]:
+            continue
+        for habit in ex["habits"]:
+            if (row["root"], habit) in verified:
+                for concept in ex["concepts"]:
+                    pairs[ex["topic"], concept, habit].setdefault(row["group"], row["root"])
+    return [
+        dict(topic=topic, concept=concept, habit=habit, support=list(support.values())[-8:])
+        for (topic, concept, habit), support in pairs.items() if len(support) >= 2
+    ][:64]
+
+
+def replay_experiences(db, now):
+    """Replay the frozen forecast. Completion order can differ from dispatch order."""
+    rows = experience_rows(db, now)[-256:]
+    current = {row["root"]: row for row in rows}
+    seen = set()
+    warned = confirmed = evaluated = 0
+    for row in rows:
+        key = row["profile"], row["group"]
+        if key not in seen:
+            seen.add(key)
+            ex = row["experience"]
+            if not ex["reworked"] or ex["first_failed"]:
+                for link in ex["prediction"].get("links", []):
+                    check = link["check"]
+                    support = {current[root]["group"] for root in link["support"] if root in current
+                               and current[root]["profile"] == row["profile"]}
+                    if check not in ex["prediction"]["guards"] or len(support - {row["group"]}) < 2:
+                        continue
+                    if ExperienceLedger.first_error(ex, check) is not None:
+                        warned += 1
+                        confirmed += int(check in ex["first_failed"])
+                evaluated += 1
+    pairs = supported_links(db, rows)
+    db.put_decision("association", "current", dict(created=now, pairs=pairs))
+    return dict(independent=evaluated, warnings=warned, matched=confirmed, associations=len(pairs))

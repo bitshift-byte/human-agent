@@ -1,14 +1,23 @@
-"""Secondary review can block a release. It cannot provide a positive fact."""
+"""Secondary advisory review for confirmed goal steps."""
+
+from __future__ import annotations
 
 from hashlib import sha256
 import logging
-import time
-
-from human_agent.core.acceptance import repair_field
 
 from .resources import BudgetStop
 
 logger = logging.getLogger(__name__)
+
+
+def _read_utf8(verifier, path: str) -> str | None:
+    data = verifier.read_bytes(path)
+    if data is None or b"\0" in data:
+        return None
+    try:
+        return data.decode("utf-8-sig")
+    except UnicodeError:
+        return None
 
 
 async def inspect_claims(review, planner, ticket, result, goal):
@@ -20,30 +29,21 @@ async def inspect_claims(review, planner, ticket, result, goal):
         if not readback or result.artifact_paths != [spec["artifact"]]:
             return
         file = readback()
-        staged = review.publisher.candidate(readback) if ticket.stage_file else None
-        evidence = review.verifier.evidence_text(spec, file, staged)
-        if not evidence:
+        if not file or not file.digest or not review.verifier.matches(file.path, file.digest):
             return
-        draft, sources = evidence
-        if staged is not None:
-            first = review.verifier.verify_text(spec, staged)
-            if any(c["status"] == "failed" for c in first):
-                citation = review._citation_patch(ticket, spec, file, staged)
-                if not (goal.allow_repair and review.repairs_enabled and (citation or repair_field(spec, staged, first))):
-                    return
-                root = ticket.root_task_id or ticket.task_id
-                if not review.history.reserve_publication(goal, ticket.acceptance_generation, root, 1, ""):
-                    question["detail"] = "修订预算不足或计划已变化。"
-                    return
-                start = time.monotonic()
-                draft = citation[0] if citation else review.verifier.repair(spec, file, first, staged_text=staged)
-                if not draft or any(c["status"] != "passed" for c in review.verifier.verify_text(spec, draft)):
-                    return
-                result.prepared_repair = lambda: (file.digest, draft, start)
-            else:
-                draft = staged
-        if any(c["status"] != "passed" for c in review.verifier.verify_text(spec, draft)):
+        draft = _read_utf8(review.verifier, file.path)
+        if draft is None:
             return
+        sources: dict[str, str] = {}
+        for src in spec.get("sources", ()):
+            path = src.get("path", "")
+            digest = src.get("digest", "")
+            if not path or not digest or not review.verifier.matches(path, digest):
+                return
+            text = _read_utf8(review.verifier, path)
+            if text is None:
+                return
+            sources[path] = text
         if not sources or len(sources) > 4 or len(draft) > 4096 or sum(map(len, sources.values())) > 8000:
             question["detail"] = "请指定较短且可定位的原文和报告，或手动复核。"
             return

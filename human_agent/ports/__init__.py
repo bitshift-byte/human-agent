@@ -1,6 +1,6 @@
 """Public abstract port sockets."""
 
-from .acceptance import AcceptancePort, DomainVerifierPack
+from .acceptance import AcceptancePort, DomainVerifierPack, VerifierAgentPort
 from .publication import PublicationPort
 from .assistant import IMGatewayPort, MemoryMarkdownPort, UserSchedulePort
 from .command_sandbox import CommandSandboxPort, CommandWorkspace
@@ -14,7 +14,7 @@ from .mcp_client import MCPConfigStore, MCPRegistryPort
 from .memory_store import MemoryEngineStore
 from .organ_plugin import OrganPlugin
 from .organ_records import OrganRecordStore
-from .peer_collaboration import PeerCollaboration
+from .peer_collaboration import A2ACollaborationPort, PeerCollaboration
 from .peer_transport import (
     PeerCardReceiver, PeerEnvelopeReceiver, PeerMeshWire, PeerTransport, ProgressCallback, RequestHandler,
 )
@@ -27,10 +27,11 @@ from .skill_evolution import SkillDraftStore, SkillEvolutionPort
 from .skill_registry import SkillRegistryPort
 from .spinal_policy import SpinalPolicy
 from .subagent_runtime import CliTicketRuntime, SubAgentRuntime, TicketRuntime
-from .worktree import WorktreeError, WorktreeManagerPort
+from .worktree import WorktreeError, WorktreeManagerPort, WorktreeRegistryPort
+from .workspace_scope import ScopeResolution, WorkspaceScopeResolverPort
 
 __all__ = [
-    "AcceptancePort", "DomainVerifierPack", "PublicationPort",
+    "AcceptancePort", "DomainVerifierPack", "PublicationPort", "VerifierAgentPort",
     "CommandSandboxPort",
     "CommandWorkspace",
     "CredentialStore",
@@ -56,6 +57,7 @@ __all__ = [
     "MemoryMarkdownPort",
     "OrganPlugin",
     "OrganRecordStore",
+    "A2ACollaborationPort",
     "PeerCardReceiver",
     "PeerCollaboration",
     "PeerEnvelopeReceiver",
@@ -74,6 +76,9 @@ __all__ = [
     "UserSchedulePort",
     "WorktreeError",
     "WorktreeManagerPort",
+    "WorktreeRegistryPort",
+    "ScopeResolution",
+    "WorkspaceScopeResolverPort",
 ]
 from .cognition import CognitionJournal, ObservationReader, ShadowObservationStore
 from .trials import TrialRunner

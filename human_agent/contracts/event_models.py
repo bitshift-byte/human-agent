@@ -8,6 +8,7 @@ from enum import Enum, IntEnum
 from typing import Any
 
 from .graph_models import utc_now_iso
+from .trace_context import current_trace, new_span_id, new_trace_id
 
 
 class SignalLamp(IntEnum):
@@ -48,6 +49,24 @@ class NeuralEvent:
     payload: dict[str, Any] = field(default_factory=dict)
     event_id: str = field(default_factory=lambda: uuid.uuid4().hex[:10])
     created_at: str = field(default_factory=utc_now_iso)
+    trace_id: str = ""
+    span_id: str = ""
+    parent_span_id: str = ""
+
+    def __post_init__(self) -> None:
+        if not self.trace_id:
+            ctx = current_trace()
+            if ctx is not None and ctx.trace_id:
+                self.trace_id = ctx.trace_id
+                if not self.span_id:
+                    self.span_id = ctx.span_id
+                if not self.parent_span_id:
+                    self.parent_span_id = ctx.parent_span_id
+            elif self.kind == EventKind.USER_MESSAGE:
+                self.trace_id = new_trace_id()
+                self.span_id = self.span_id or new_span_id()
+        if self.trace_id and not self.span_id:
+            self.span_id = new_span_id()
 
     def to_dict(self) -> dict[str, Any]:
         payload = self.payload
@@ -61,4 +80,7 @@ class NeuralEvent:
             "source": self.source,
             "payload": payload,
             "created_at": self.created_at,
+            "trace_id": self.trace_id,
+            "span_id": self.span_id,
+            "parent_span_id": self.parent_span_id,
         }

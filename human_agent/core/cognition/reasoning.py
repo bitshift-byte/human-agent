@@ -98,3 +98,94 @@ def calibrate(records):
         brier=fmean((p - y) ** 2 for p, y in rows) if rows else None,
         calibrated=len(rows) >= 100 and len(rows) >= 0.9 * len(records),
     )
+
+
+class ExperienceLedger:
+    """Compact projection of the existing delivery journal. No model verdict or raw text."""
+
+    @staticmethod
+    def attempt(ticket, result):
+        return dict(
+            id=ticket.task_id, organ=ticket.organ_id, round=ticket.followup_round,
+            exit_code=result.exit_code, verification=result.verification_passed,
+            steps=result.steps_taken, duration_ms=result.duration_ms,
+            hints=list(ticket.routing.get("intuition_item_ids") or ())[:8],
+            failed_checks=sorted({c["key"] for c in result.initial_checks or result.bundle_checks
+                                  if c.get("key") and c.get("status") == "failed"})[:16],
+        )
+
+    @staticmethod
+    def outcome(ticket, result, audit, *, blocked=False):
+        """A successful process alone says nothing about the requested deliverable."""
+        if (blocked or result.needs_input or result.spinal_violation or result.approval_denied
+                or result.merge_approved is False or result.baseline_approved is False
+                or result.task_id != ticket.task_id or result.organ_id != ticket.organ_id):
+            return "unknown"
+        if audit:
+            status = audit.get("outcome")
+            checks = audit.get("checks") or []
+            if (audit.get("legacy") or not checks or any(
+                    c.get("key") in {"source", "publication"} and c.get("status") != "passed"
+                    for c in checks)):
+                return "unknown"
+            if status == "failed":
+                mismatch = any(c.get("status") == "failed" and c.get("key") != "execution" for c in checks)
+                return "failed" if mismatch else "unknown"
+            if status != "passed" or any(c.get("status") != "passed" for c in checks):
+                return "unknown"
+        elif not (result.verification_passed is True and result.verification_exit_code == 0):
+            return "failed" if result.verification_passed is False and (result.verification_exit_code or 0) > 0 else "unknown"
+        if (not result.success or result.exit_code != 0 or result.learning_outcome is False
+                or result.verification_passed is False or result.verification_exit_code not in (None, 0)):
+            return "unknown"
+        return "passed"
+
+    @staticmethod
+    def first_error(experience, key):
+        """A final check after a rewrite cannot certify the original draft."""
+        if experience.get("first_pass") is None:
+            return None
+        if key in experience["first_failed"]:
+            return True
+        if not experience["reworked"] and key in experience["passed_checks"]:
+            return False
+        return None
+
+    @staticmethod
+    def summarize(row, audit, outcome):
+        prediction = row.get("prediction") or {}
+        attempts = row.get("attempts", [])
+        initial = audit.get("first_checks") or audit.get("checks", [])
+        failures = sorted({c["key"] for c in initial
+                           if c.get("key") and c.get("status") == "failed"})
+        if row.get("round", 0):
+            # A late attempt cannot tell us which checks the original draft failed.
+            failures = attempts[0].get("failed_checks", []) if len(attempts) > 1 else []
+        passed = sorted({c["key"] for c in audit.get("checks", [])
+                         if c.get("key") and c.get("status") == "passed"})
+        rework = bool(row.get("round") or audit.get("corrected") or audit.get("repair_count"))
+        repairs = audit.get("repair_count", 0)
+        rework_count = row.get("round", 0) + repairs if (
+            type(repairs) is int and repairs >= 0 and (repairs or not audit.get("corrected"))
+        ) else None
+        first = None if outcome == "unknown" else outcome == "passed" and not rework and not failures
+        if not failures and any(c.get("status") == "unknown" for c in initial):
+            first = None
+        probability = prediction.get("first_pass_probability")
+        return dict(
+            version=1, root=row["root"], request=row.get("request"), topic=row.get("topic", ""),
+            prediction=prediction, attempts=attempts, first_pass=first, first_failed=failures,
+            passed_checks=passed, outcome=outcome, reworked=rework, rework_count=rework_count,
+            prediction_error=round(int(first) - probability, 4) if probability is not None and first is not None else None,
+            duration_ms=sum(a["duration_ms"] for a in attempts), steps=sum(a["steps"] for a in attempts),
+            habits=row.get("habits", []), concepts=row.get("concepts", []),
+            hints=attempts[0]["hints"] if attempts else [],
+        )
+
+    @classmethod
+    def review(cls, ticket, result, audit, *, blocked=False):
+        delivery = ticket.routing.get("delivery") or {}
+        row = dict(delivery, root=ticket.root_task_id or ticket.task_id, request=ticket.request_id,
+                   topic=ticket.topic_id, round=ticket.followup_round,
+                   attempts=[*ticket.prior_attempts, cls.attempt(ticket, result)])
+        return cls.summarize(row, audit, cls.outcome(ticket, result, audit, blocked=blocked))

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import re
 from collections.abc import Collection, Sequence
 from pathlib import Path
 from typing import Any, Literal
@@ -17,6 +16,31 @@ SkillSource = Literal["workspace", "user_home", "custom"]
 _MAX_SKILL_FILE_BYTES = 128 * 1024
 _MAX_BODY_CHARS = 12000
 _MAX_REFERENCE_CHARS = 6000
+_SKILL_ID_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_-")
+_TOPIC_CHARS = frozenset("abcdefghijklmnopqrstuvwxyz0123456789_")
+_LOWER_HEX = frozenset("0123456789abcdef")
+_CUE_DELIMITERS = str.maketrans({ch: " " for ch in ",，。；;、/|:"})
+
+
+def _slugify(value: str, allowed: frozenset[str]) -> str:
+    out: list[str] = []
+    prev_sep = False
+    for ch in value.lower():
+        if ch in allowed:
+            out.append(ch)
+            prev_sep = False
+        elif not prev_sep:
+            out.append("_")
+            prev_sep = True
+    return "".join(out).strip("_")
+
+
+def _is_learned_skill_id(skill_id: str) -> bool:
+    return (
+        len(skill_id) == 28
+        and skill_id.startswith("learned_")
+        and all(ch in _LOWER_HEX for ch in skill_id[8:])
+    )
 
 
 def _first_summary_line(body: str) -> str:
@@ -94,9 +118,9 @@ class AgentSkillRegistry:
             except OSError:
                 continue
             for entry in children:
-                skill_id = re.sub(r"[^a-z0-9_-]+", "_", entry.name.lower()).strip("_") or "skill"
+                skill_id = _slugify(entry.name, _SKILL_ID_CHARS) or "skill"
                 # Reserved IDs cannot fall through to a same-named user or workspace skill on revocation.
-                if not managed and re.fullmatch(r"learned_[a-f0-9]{20}", skill_id):
+                if not managed and _is_learned_skill_id(skill_id):
                     continue
                 if managed and (not scope or entry.name not in scope.versions):
                     continue
@@ -223,7 +247,7 @@ class AgentSkillRegistry:
         meta = doc.metadata
         if Path(meta.skill_dir).parent.name == ".verified":
             raise ValueError("当前对话的技能不能转为长期专员，请在技能成长中单独授权迁移。")
-        topic_raw = re.sub(r"[^a-z0-9_]+", "_", f"skill_{meta.skill_id}".lower()).strip("_")
+        topic_raw = _slugify(f"skill_{meta.skill_id}", _TOPIC_CHARS)
         if not topic_raw or not topic_raw[0].isalpha():
             topic_raw = f"skill_{topic_raw}"
         topic_key = topic_raw[:48]
@@ -234,7 +258,7 @@ class AgentSkillRegistry:
             meta.skill_id[:48],
             display_name[:48],
         ]
-        for token in re.split(r"[\s,，。；;、/|:]+", meta.description):
+        for token in meta.description.translate(_CUE_DELIMITERS).split():
             tok = token.strip()
             if len(tok) >= 2:
                 candidates.append(tok[:48])

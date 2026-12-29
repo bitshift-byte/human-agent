@@ -121,6 +121,7 @@ class CliRuntimeTest(unittest.IsolatedAsyncioTestCase):
         result = await asyncio.wait_for(self.runtime.run_ticket(self.ticket()), timeout=3)
         self.assertFalse(result.success)
         self.assertIn("超时", result.one_line_summary)
+        self.assertEqual(result.runtime_failure, "runtime_error")
         self.assertEqual(self.approvals, [])
 
     async def test_claude_streams_visible_deltas_and_pairs_parallel_tool_receipts(self):

@@ -5,7 +5,6 @@ from __future__ import annotations
 import asyncio
 import logging
 import os
-import re
 import sqlite3
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass, field
@@ -52,7 +51,10 @@ class NightlySettings:
 
         raw_time = env.get("HUMAN_AGENT_SLEEP_TIME", "03:00").strip()
         try:
-            if not re.fullmatch(r"[0-9]{2}:[0-9]{2}(?::[0-9]{2})?", raw_time):
+            time_parts = raw_time.split(":")
+            if len(time_parts) not in (2, 3) or any(
+                len(part) != 2 or not (part.isascii() and part.isdecimal()) for part in time_parts
+            ):
                 raise ValueError(raw_time)
             at = time.fromisoformat(raw_time)
         except ValueError as exc:

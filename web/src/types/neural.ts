@@ -82,7 +82,7 @@ export interface TaskStep {
 
 export interface TaskFeedItem {
   id: string;
-  kind: "tool" | "note";
+  kind: "tool" | "note" | "thinking";
   tool: string;
   title: string;
   detail: string;
@@ -102,9 +102,9 @@ export type OrganStreamPayload = {
   request_id: string;
   step_id?: string;
 } & (
-  | { kind: "tool_start" | "tool_end" | "note"; feed_item: TaskFeedItem }
+  | { kind: "tool_start" | "tool_end" | "note" | "thinking"; feed_item: TaskFeedItem }
   | { kind: "text_delta"; delta: string; reset?: boolean }
-  | { kind: "thinking_delta"; delta: string; reset?: boolean }
+  | { kind: "thinking_delta"; delta: string; reset?: boolean; id?: string; feed_item?: TaskFeedItem }
   | { kind: "message"; text: string }
 );
 
@@ -255,6 +255,9 @@ export interface ActiveTaskItem {
   step_outputs?: Record<string, string>;
   thinking_text?: string;
   step_thinking?: Record<string, string>;
+  trace_id?: string;
+  span_id?: string;
+  parent_span_id?: string;
   followup_timeline?: OrganAttempt[];
   organ_status?: OrganLifecycle;
   organ_origin?: OrganOrigin;
@@ -395,16 +398,156 @@ export interface NightlySleepStatus extends NightlyJobStatus {
   peer_archive?: NightlyJobStatus | null;
 }
 
+export interface PeerSkillItem {
+  id: string;
+  name: string;
+  description?: string;
+  tags?: string[];
+}
+
+export interface PeerReputationItem {
+  capability: string;
+  label: string;
+  weight: number;
+  score: number;
+  verified_count: number;
+  success_streak: number;
+  source: "declared" | "observed" | "a2a";
+  last_outcome_at?: string | null;
+}
+
 export interface PeerProfileItem {
   peer_id: string;
   name: string;
   title: string;
   capabilities: string[];
+  protocol?: "mesh" | "a2a";
+  endpoint_url?: string;
+  skills?: PeerSkillItem[];
+  reputation?: PeerReputationItem[];
   updated_at?: string;
+}
+
+export interface A2APeerAgentItem {
+  agent_id: string;
+  url: string;
+  card_url: string;
+  display_name: string;
+  resolved_name: string;
+  resolved_title: string;
+  endpoint_url: string;
+  enabled: boolean;
+  auth_type: "none" | "bearer" | "api_key";
+  auth_header: string;
+  auth_secret: string;
+  auth_secret_configured: boolean;
+  timeout_sec: number;
+  capabilities: string[];
+  skills: PeerSkillItem[];
+  reputation: PeerReputationItem[];
+  last_synced_at: string;
+  last_error: string;
+}
+
+export interface A2ADiscoveredPeerItem {
+  agent_id: string;
+  name: string;
+  description: string;
+  url: string;
+  card_url: string;
+  rpc_url: string;
+  streaming: boolean;
+  requires_auth: boolean;
+  paired: boolean;
+  ready: boolean;
+  space: string;
+  discovered_at: string;
+  skills: PeerSkillItem[];
+  reputation: PeerReputationItem[];
+}
+
+export interface A2ALanDiscoveryStatus {
+  enabled: boolean;
+  active: boolean;
+  advertising: boolean;
+  space: string;
+  local_agent_id: string;
+  discovered_count: number;
+  detail: string;
+}
+
+export interface A2AServerConfigDetail {
+  enabled: boolean;
+  name: string;
+  description: string;
+  public_url: string;
+  require_auth: boolean;
+  auth_token: string;
+  auth_token_configured: boolean;
+  capabilities: string[];
+  inbound_mode?: "auto" | "approve";
+  agent_card_path?: string;
+  legacy_card_path?: string;
+  rpc_path?: string;
+  bind_host?: string;
+  bind_port?: number;
+}
+
+export interface A2APairingItem {
+  pair_id: string;
+  direction: "incoming" | "outgoing";
+  code: string;
+  peer_agent_id: string;
+  peer_name: string;
+  peer_url: string;
+  state?: "pending" | "approved" | "rejected" | "claimed" | "expired" | "canceled";
+  local_confirmed?: boolean;
+  remote_state?: "pending" | "approved" | "rejected" | "claimed" | "expired" | "canceled";
+  completed?: boolean;
+  error?: string;
+  expires_in_sec: number;
+  created_at: string;
+}
+
+export interface A2APairingsState {
+  incoming: A2APairingItem[];
+  outgoing: A2APairingItem[];
+}
+
+export interface A2AExchangeItem {
+  exchange_id: string;
+  direction: "inbound" | "outbound";
+  peer_id: string;
+  peer_name: string;
+  capability: string;
+  instruction: string;
+  reply_text: string;
+  status: "working" | "pending_approval" | "completed" | "input-required" | "failed" | string;
+  session_id: string;
+  context_id?: string;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface A2APendingConsultationItem {
+  task_id: string;
+  peer_id: string;
+  peer_name: string;
+  capability: string;
+  instruction: string;
+  source_needed?: string | null;
+  created_at: string;
+}
+
+export interface PeerSharedFileItem {
+  name: string;
+  size_bytes: number;
+  updated_at: string;
 }
 
 export interface PeerSpaceDetail {
   enabled: boolean;
+  mesh_enabled?: boolean;
   connected?: boolean;
   state?: string;
   mode?: string;
@@ -417,6 +560,16 @@ export interface PeerSpaceDetail {
   observation_count?: number;
   detail?: string | null;
   online_peers?: PeerProfileItem[];
+  a2a_server?: A2AServerConfigDetail | null;
+  a2a_agents?: A2APeerAgentItem[];
+  a2a_discovered?: A2ADiscoveredPeerItem[];
+  a2a_lan_discovery?: A2ALanDiscoveryStatus | null;
+  a2a_pairings?: A2APairingsState | null;
+  a2a_pending_consultations?: A2APendingConsultationItem[];
+  a2a_exchanges?: A2AExchangeItem[];
+  collab_session_id?: string;
+  shared_dir?: string;
+  shared_files?: PeerSharedFileItem[];
 }
 
 export interface TrustTierDescriptor {
@@ -614,6 +767,9 @@ export interface NeuralEvent {
   source: string;
   payload: Record<string, unknown>;
   created_at: string;
+  trace_id?: string;
+  span_id?: string;
+  parent_span_id?: string;
 }
 
 export interface FullStateSnapshot {
@@ -658,6 +814,7 @@ export interface WorkspaceSession {
   updated_at: string;
   pending_approvals: number;
   pinned?: boolean;
+  workspace_root?: string;
 }
 
 export interface WorkspaceReply {
@@ -668,6 +825,8 @@ export interface WorkspaceReply {
   lamp: SignalLamp;
   task_id: string | null;
   approval_id: string | null;
+  trace_id?: string;
+  span_id?: string;
 }
 
 export interface WorkspaceApproval {
@@ -683,6 +842,8 @@ export interface WorkspaceApproval {
   allow_session_grant?: boolean;
   decision_feedback?: string | null;
   grant_scope?: "once" | "session_rule" | null;
+  trace_id?: string;
+  span_id?: string;
 }
 
 export interface WorkspaceTurn {
@@ -700,6 +861,8 @@ export interface WorkspaceTurn {
   attachments?: TurnAttachment[];
   metrics?: TurnMetrics;
   thinking_text?: string;
+  trace_id?: string;
+  root_span_id?: string;
 }
 
 export interface MCPToolDescriptorItem {
@@ -945,6 +1108,113 @@ export interface ConversationTurn {
   approvals?: HeldApproval[];
   attachments?: TurnAttachment[];
   metrics?: TurnMetrics;
+  traceId?: string;
+  rootSpanId?: string;
+}
+
+export type TraceSpanKind =
+  | "turn"
+  | "activation"
+  | "desktop"
+  | "llm"
+  | "organ"
+  | "plan_step"
+  | "tool"
+  | "approval"
+  | "review"
+  | "synapse"
+  | "reply"
+  | "event";
+
+export interface TraceSpanNode {
+  span_id: string;
+  parent_span_id: string;
+  trace_id: string;
+  kind: TraceSpanKind | string;
+  name: string;
+  source: string;
+  status: "ok" | "running" | "held" | "error" | "cancelled" | string;
+  started_at: string;
+  ended_at: string;
+  start_offset_ms: number;
+  duration_ms: number;
+  tokens: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cached_tokens?: number;
+    total_tokens?: number;
+  };
+  attributes: Record<string, unknown>;
+  children: TraceSpanNode[];
+}
+
+export interface TraceStageBreakdown {
+  activation_ms: number;
+  llm_ms: number;
+  organ_ms: number;
+  approval_wait_ms: number;
+  review_ms: number;
+}
+
+export interface TraceSummary {
+  trace_id: string;
+  session_id: string;
+  request_id: string;
+  user_preview: string;
+  started_at: string;
+  ended_at: string;
+  total_duration_ms: number;
+  status: "ok" | "running" | "held" | "error" | "cancelled" | string;
+  span_count: number;
+  events_count: number;
+  llm_calls: number;
+  organ_calls: number;
+  tool_calls: number;
+  approval_count: number;
+  error_count: number;
+  tokens: {
+    input_tokens?: number;
+    output_tokens?: number;
+    cached_tokens?: number;
+    total_tokens?: number;
+  };
+  stage_breakdown_ms: TraceStageBreakdown;
+  organs: Array<{ organ_id: string; status: string; duration_ms: number }>;
+}
+
+export interface TraceDetailResponse {
+  trace_id: string;
+  summary: TraceSummary;
+  root: TraceSpanNode;
+  spans_count: number;
+  events_count: number;
+}
+
+export interface TraceAggregateStats {
+  trace_count: number;
+  completed_count: number;
+  failed_count: number;
+  held_count: number;
+  running_count: number;
+  first_pass_rate: number;
+  error_rate: number;
+  approval_rate: number;
+  latency_ms: { avg: number; p50: number; p95: number; max: number };
+  stage_avg_ms: TraceStageBreakdown;
+  tokens: {
+    total_tokens: number;
+    input_tokens: number;
+    output_tokens: number;
+    cached_tokens: number;
+    avg_tokens_per_trace: number;
+    cache_hit_ratio: number;
+  };
+  organs: Array<{ organ_id: string; count: number; error_count: number; avg_duration_ms: number }>;
+}
+
+export interface TraceListResponse {
+  traces: TraceSummary[];
+  stats: TraceAggregateStats;
 }
 
 export interface SystemProviderSetting {

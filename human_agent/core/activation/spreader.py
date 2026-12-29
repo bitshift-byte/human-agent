@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import time
 from collections import defaultdict
+from dataclasses import replace
 from collections.abc import Callable, Mapping
 
 from human_agent.contracts import (
@@ -191,3 +192,39 @@ class SpreadingActivator:
         if title_low and title_low in query_lower and (not is_short_ascii_cue(title_low) or title_low in short_tokens):
             best = max(best, 0.85)
         return best
+
+    def associate(self, store: GraphStore, trace: ActivationTrace, links: list[dict], *,
+                  rank_candidates=None) -> ActivationTrace:
+        """One scoped hop after topic routing. Never add session links to the shared graph."""
+        concepts = {a.neuron.neuron_id: a.energy for a in trace.top_nodes
+                    if a.neuron.neuron_type == NeuronType.CONCEPT}
+        selected = {a.neuron.neuron_id for a in trace.top_nodes}
+        scores = {}
+        for link in links:
+            concept, habit = link["concept"], link["habit"]
+            if concept in concepts and habit not in selected:
+                weight = min(0.84, 0.5 + 0.05 * len(set(link["support"])))
+                scores[habit] = max(scores.get(habit, 0), concepts[concept] * weight * self._damping)
+        if not scores:
+            return trace
+        candidates = list(trace.top_nodes)
+        for neuron in store.get_neurons(set(scores)):
+            if neuron.neuron_type != NeuronType.HABIT or neuron.retired_at:
+                continue
+            edges = [s.edge_id for s in store.get_adjacent_synapses([neuron.neuron_id], limit_per_direction=8)
+                     if s.is_habit_feedback and s.is_live]
+            # A connected habit may not have a self-feedback edge. Never attribute
+            # this scoped lookup to one of its unrelated concept or specialist edges.
+            if scores[neuron.neuron_id] >= 0.18:
+                candidates.append(ActivatedNode(neuron, scores[neuron.neuron_id], via_edges=edges))
+        candidates.sort(key=lambda n: (-n.energy, n.neuron.neuron_id))
+        ranked = rank_candidates(candidates) if rank_candidates else candidates
+        # Do not displace a concept or specialist, only fill spare slots or re-rank habits.
+        mandatory = [n for n in trace.top_nodes if n.neuron.neuron_type != NeuronType.HABIT]
+        kept = [n for n in ranked if n.neuron.neuron_type == NeuronType.HABIT][:3-len(mandatory)]
+        nodes = [n for n in ranked if n in mandatory or n in kept]
+        added = [n.neuron.neuron_id for n in nodes if n.neuron.neuron_id not in selected]
+        if not added:
+            return trace
+        store.record_activation(added, utc_now_iso())
+        return replace(trace, top_nodes=nodes)

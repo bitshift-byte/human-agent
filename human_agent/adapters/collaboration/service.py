@@ -124,10 +124,17 @@ class WorkspacePeerService:
 
     def status(self) -> dict[str, Any]:
         online = self._transport.peers()
-        recognized = {profile.peer_id: profile for profile in self._directory.discover(online, self._transport.observations())}
+        observations = self._transport.observations()
+        recognized = {profile.peer_id: profile for profile in self._directory.discover(online, observations)}
+        reputations = self._directory.reputation_snapshot(online, observations)
+        peers_payload = []
+        for profile in online:
+            item = asdict(recognized.get(profile.peer_id, profile))
+            item["reputation"] = [rep.to_dict() for rep in reputations.get(profile.peer_id, ())]
+            peers_payload.append(item)
         return {
             **self._transport.status(),
-            "online_peers": [asdict(recognized.get(profile.peer_id, profile)) for profile in online],
+            "online_peers": peers_payload,
         }
 
     async def archive(self) -> bool:

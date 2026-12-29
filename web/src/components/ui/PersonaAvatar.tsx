@@ -1,4 +1,4 @@
-import { BrandLogo, type BrandLogoState } from "@/components/ui/BrandLogo";
+import { type BrandLogoState } from "@/components/ui/BrandLogo";
 import { cn } from "@/lib/utils";
 
 export function PersonaAvatar({
@@ -16,10 +16,18 @@ export function PersonaAvatar({
     <span
       className={cn("persona-avatar", size >= 80 && "shadow-[var(--shadow-float)]", className)}
       data-busy={busy ? "true" : undefined}
+      data-logo-state={state}
       style={{ width: size, height: size }}
       aria-hidden="true"
     >
-      <BrandLogo state={state} size={Math.round(size * 0.68)} />
+      <img
+        src="/brand-otter.png"
+        alt=""
+        width={size}
+        height={size}
+        draggable={false}
+        className="ha-avatar-img size-full select-none rounded-full object-cover"
+      />
     </span>
   );
 }

@@ -115,6 +115,7 @@ class DynamicOrganAdapter:
                 user_request=ticket.user_request, workspace_override=ticket.worktree.worktree_path if ticket.worktree else None,
                 force_read_only=True, writable=False, context_pack=ticket.context_pack, allowed_tools=tools,
                 organ_config=ticket.organ_config,
+                execution_scope=ticket.execution_scope,
             )
         evidence = {name: getattr(out, name) for name in _OUTPUT_FIELDS}
         evidence["worktree"] = out.worktree or ticket.worktree

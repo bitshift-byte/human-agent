@@ -101,9 +101,30 @@ class WorkspaceFiles:
     def __init__(
         self, root: Path, protected_paths: Collection[Path] = (), *, write_roots: Collection[Path] | None = None,
         alias_roots: Collection[Path] = (),
+        allowed_files: Collection[Path] | None = None,
     ) -> None:
         self.root = root.resolve()
         self._alias_roots = tuple(Path(p).resolve() for p in alias_roots)
+        self._allowed_files: set[tuple[str, ...]] | None = None
+        self._allowed_prefixes: set[tuple[str, ...]] = set()
+        if allowed_files is not None:
+            self._allowed_files = set()
+            self._allowed_prefixes.add(())
+            for entry in allowed_files:
+                path = Path(entry)
+                if path.is_absolute():
+                    resolved = path.resolve()
+                    if not resolved.is_relative_to(self.root):
+                        continue
+                    rel = resolved.relative_to(self.root)
+                else:
+                    rel = path
+                parts = _normalized_parts(rel)
+                if not parts or any(part in ("", ".", "..") for part in parts):
+                    continue
+                self._allowed_files.add(parts)
+                for idx in range(1, len(parts)):
+                    self._allowed_prefixes.add(parts[:idx])
         self._write_roots: set[tuple[str, ...]] | None = None
         if write_roots is not None:
             self._write_roots = set()
@@ -159,7 +180,11 @@ class WorkspaceFiles:
         if parts[:2] == ("data", "logs") and len(parts) > 2:
             if parts[2] in _PRIVATE_LOG_DIRECTORIES or parts[2].startswith("dashboard_session_"):
                 return False
-        return not any(parts[:len(private)] == private for private in self._private_paths)
+        if any(parts[:len(private)] == private for private in self._private_paths):
+            return False
+        if self._allowed_files is not None:
+            return parts in self._allowed_files or parts in self._allowed_prefixes
+        return True
 
     @contextmanager
     def _directory(self, relative: Path, *, create: bool = False) -> Iterator[PinnedDirectory]:

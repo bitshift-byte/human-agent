@@ -1,3 +1,5 @@
+import { useState } from "react";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Button } from "@/components/ui/primitives";
 
 type Followup = { total:number; passed:number; corrected:number; complete:boolean };
@@ -22,6 +24,7 @@ const kind = (id:string)=>id==="file"?"文档":"代码";
 const writer = (id:string)=>id==="organ_code_hands"?"代码专员":"检索专员";
 
 export function DeliveryGrowth({value,save}:Props) {
+  const [withdrawRoot, setWithdrawRoot] = useState<string | null>(null);
   if(!value?.profiles) return null;
   return <details className="space-y-3 rounded-xl border border-[var(--border-subtle)] p-3">
     <summary className="cursor-pointer font-medium text-[var(--fg-primary)]">
@@ -47,7 +50,21 @@ export function DeliveryGrowth({value,save}:Props) {
     </div>)}
     {value.roots.map(r=><div key={r.root} className="flex flex-wrap items-center justify-between gap-1">
       <span>{new Date(r.ended*1000).toLocaleString()} · {kind(r.kind)} · {r.corrected?"修订后":""}{status[r.outcome]} · {r.root.slice(-6)}</span>
-      <Button size="xs" variant="ghost" onClick={()=>{if(window.confirm("撤回此项学习依据并停用依赖它的方法？交付文件会保留。")) void save("withdraw_global",{root:r.root})}}>撤回依据</Button>
+      <Button size="xs" variant="ghost" onClick={()=>setWithdrawRoot(r.root)}>撤回依据</Button>
     </div>)}
+    <ConfirmDialog
+      open={withdrawRoot !== null}
+      onOpenChange={(open)=>{ if(!open) setWithdrawRoot(null); }}
+      title="撤回学习依据"
+      description="撤回此项学习依据并停用依赖它的方法？交付文件会保留。"
+      confirmLabel="撤回依据"
+      tone="danger"
+      onConfirm={()=>{
+        if(!withdrawRoot) return;
+        const root = withdrawRoot;
+        setWithdrawRoot(null);
+        void save("withdraw_global",{root});
+      }}
+    />
   </details>;
 }

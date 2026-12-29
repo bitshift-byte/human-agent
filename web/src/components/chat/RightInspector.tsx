@@ -1,10 +1,11 @@
 import { useId, useRef, type KeyboardEvent, type ReactNode } from "react";
 import { motion } from "motion/react";
-import { Activity, Brain, ChevronLeft, Compass, Network, Radar, ShieldCheck, X } from "lucide-react";
+import { Activity, Brain, ChevronLeft, Compass, ListTree, Network, Radar, ShieldCheck, X } from "lucide-react";
 import { ActivityPane } from "@/components/chat/ActivityPane";
 import { ApprovalsPane } from "@/components/chat/ApprovalsPane";
 import { NeuralInspector } from "@/components/chat/NeuralInspector";
 import { SpecialistLivePane } from "@/components/chat/SpecialistLivePane";
+import { TraceTreePane } from "@/components/chat/TraceTreePane";
 import { ProactiveInspectorPanel } from "@/components/chat/ProactiveWorkspace";
 import { GrowthInspectorPanel } from "@/components/chat/GrowthWorkspace";
 import { ProprioceptionPanel } from "@/components/collab/ProprioceptionPanel";
@@ -21,6 +22,7 @@ const TABS: { id: TabId; label: string; ariaLabel: string; Icon: typeof Activity
   { id: "approvals", label: "批准", ariaLabel: "批准记录", Icon: ShieldCheck },
   { id: "board", label: "协作", ariaLabel: "协作看板", Icon: Network },
   { id: "memory", label: "记忆", ariaLabel: "上下文与记忆", Icon: Brain },
+  { id: "trace", label: "追踪", ariaLabel: "调用链追踪", Icon: ListTree },
   { id: "proactive", label: "感知", ariaLabel: "自主感知", Icon: Radar },
   { id: "growth", label: "成长", ariaLabel: "目标与成长", Icon: Compass },
 ];
@@ -95,6 +97,7 @@ export function RightInspector({
     approvals: tab === "approvals" && <ApprovalsPane onJumpToApproval={onJumpToApproval} />,
     board: <ProprioceptionPanel visible={tab === "board"} />,
     memory: tab === "memory" && <NeuralInspector key={memoryKey} onClose={onMemoryNavigate} />,
+    trace: tab === "trace" && <TraceTreePane visible={tab === "trace"} />,
     proactive: tab === "proactive" && (
       <ProactiveInspectorPanel key={activeSessionId ?? "workspace"} sessionId={activeSessionId} />
     ),

@@ -5,7 +5,6 @@ from __future__ import annotations
 import hashlib
 import json
 import os
-import re
 from dataclasses import asdict
 from pathlib import Path
 from tempfile import NamedTemporaryFile
@@ -19,6 +18,13 @@ from human_agent.ports import CredentialStore, CredentialStoreError
 _FIELDS = frozenset(DesktopRuntimeConfig.__dataclass_fields__)
 _SECRETS = {"api_key", "room_code"}
 _LOCAL = {"localhost", "127.0.0.1", "::1"}
+_ROOM_CODE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"
+)
+
+
+def _is_valid_room_code(room: str) -> bool:
+    return 6 <= len(room) <= 64 and all(ch in _ROOM_CODE_CHARS for ch in room)
 
 
 def _url(value: str, *, relay: bool = False) -> str:
@@ -177,7 +183,7 @@ class RuntimeSettingsStore:
                 if "room_code" in secrets:
                     updates[room_slot] = secrets["room_code"]
                 room = updates.get(room_slot) or self._get_secret(room_slot) or ""
-                if not re.fullmatch(r"[a-zA-Z0-9_-]{6,64}", room):
+                if not _is_valid_room_code(room):
                     raise ValueError("请输入 6 至 64 位的中继房间码。")
 
             applied = []

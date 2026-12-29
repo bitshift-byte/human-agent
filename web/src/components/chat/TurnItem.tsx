@@ -12,6 +12,7 @@ import {
   GitBranch,
   GitMerge,
   Info,
+  ListTree,
   MessageSquareReply,
   Paperclip,
   RotateCcw,
@@ -20,6 +21,7 @@ import {
   Users,
 } from "lucide-react";
 import { SpecialistInlineCard } from "@/components/chat/SpecialistInlineCard";
+import { TaskFeedbackButtons } from "@/components/chat/TaskLearning";
 import type {
   ActiveTaskItem,
   ConversationTurn,
@@ -173,6 +175,8 @@ function MarkdownReplyBlock({
   isDanger = false,
   createdAt,
   metrics,
+  feedbackTarget,
+  onOpenTrace,
 }: {
   text: string;
   isStreaming?: boolean;
@@ -180,6 +184,8 @@ function MarkdownReplyBlock({
   isDanger?: boolean;
   createdAt?: string;
   metrics?: TurnMetrics;
+  feedbackTarget?: { session: string; request: string; taskId: string };
+  onOpenTrace?: () => void;
 }) {
   const [copied, setCopied] = useState(false);
   const [pinnedToMemory, setPinnedToMemory] = useState(false);
@@ -194,7 +200,7 @@ function MarkdownReplyBlock({
       pushToast("已复制回复内容", "ok");
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // Ignore clipboard error
+      pushToast("复制失败，请检查剪贴板权限", "danger");
     }
   };
 
@@ -240,6 +246,14 @@ function MarkdownReplyBlock({
           >
             {copied ? <Check className="size-3.5 text-[var(--status-ok)]" /> : <Copy className="size-3.5" />}
           </button>
+          {feedbackTarget && !isDanger && (
+            <TaskFeedbackButtons
+              compact
+              session={feedbackTarget.session}
+              request={feedbackTarget.request}
+              taskId={feedbackTarget.taskId}
+            />
+          )}
           {workingState && !isDanger && (
             <button
               type="button"
@@ -254,6 +268,17 @@ function MarkdownReplyBlock({
               ) : (
                 <BookmarkPlus className="size-3.5" />
               )}
+            </button>
+          )}
+          {onOpenTrace && (
+            <button
+              type="button"
+              onClick={onOpenTrace}
+              aria-label="查看调用链追踪"
+              title="查看调用链追踪"
+              className={BUBBLE_ACTION}
+            >
+              <ListTree className="size-3.5" />
             </button>
           )}
           <RunDetails createdAt={createdAt} metrics={metrics} />
@@ -769,7 +794,7 @@ function UserMessageBubble({
       pushToast("已复制消息", "ok");
       window.setTimeout(() => setCopied(false), 1500);
     } catch {
-      // Ignore clipboard error
+      pushToast("复制失败，请检查剪贴板权限", "danger");
     }
   };
 
@@ -814,6 +839,7 @@ export function TurnItem({
   const openMemory = useNeuralStore((s) => s.setRightInspectorOpen);
   const setRightPanelTab = useNeuralStore((s) => s.setRightPanelTab);
   const openSpecialistTask = useNeuralStore((s) => s.openSpecialistTask);
+  const openTrace = useNeuralStore((s) => s.openTrace);
   const resolveApproval = useNeuralStore((s) => s.resolveApproval);
   const sendMessage = useNeuralStore((s) => s.sendMessage);
 
@@ -978,6 +1004,20 @@ export function TurnItem({
               isDanger={turn.replyLamp === "red" && approvalList.length === 0}
               createdAt={turn.replyCreatedAt}
               metrics={turn.metrics}
+              feedbackTarget={(() => {
+                const completedTask = [...taskList].reverse().find((t) => t.status === "completed");
+                if (!completedTask || !turn.sessionId || !turn.requestId) return undefined;
+                return { session: turn.sessionId, request: turn.requestId, taskId: completedTask.task_id };
+              })()}
+              onOpenTrace={
+                turn.traceId || (turn.sessionId && turn.requestId)
+                  ? () => openTrace({
+                      traceId: turn.traceId,
+                      sessionId: turn.sessionId,
+                      requestId: turn.requestId,
+                    })
+                  : undefined
+              }
             />
           ) : turn.pending && !turn.thinkingText && !turn.streamingThinking ? (
             <div className="bubble bubble-agent inline-flex items-center" role="status" aria-label="正在思考">

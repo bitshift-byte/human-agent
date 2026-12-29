@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 import logging
-import re
 from collections.abc import Iterable
 from dataclasses import replace
 from typing import Any
@@ -31,17 +30,6 @@ from human_agent.ports import ConversationStore
 from .desktop_builder import DesktopBuilder
 
 MAX_RECALL_STEPS = 2
-
-EXPLICIT_LOOKUP = re.compile(
-    r"^(?:那[，, ]*)?(?:(?:请|麻烦|帮我|你|能不能|能否|可以|能|再|先)[，, ]*)*"
-    r"(?:(?:去|在|到|从)[^。！？?，,；;\n]{0,24}?)?"
-    r"(?:找一下|查一下|搜一下|翻一下|找一找|查一查|搜一搜|翻一翻|看看[^。！？?，,；;\n]{0,24}(?:文件|日志))",
-)
-AFTER_LOOKUP_ACTION = re.compile(
-    r"(?:然后|之后|接着|查到后|找到后|查完后|再|并|顺便)\s*(?:直接|马上|把[^。！？?；;\n]{0,32}?)?"
-    r"(?:修改|改掉|改代码|生成|运行|执行|更新|写入|写文件|删除|提交|部署)",
-)
-RECENT_QUESTION = re.compile(r"(?:刚才|刚刚|上次|前面|之前)[^。！？?\n]{0,50}(?:记得|想起|忘了|是什么|是哪)")
 
 _BRAIN_LOGGER = logging.getLogger("human_agent.core.supervisor.brain_loop")
 
@@ -333,7 +321,6 @@ async def recall_context(
     if not turns and searched_store and request.scope == "auto" and request.topic_id is None and request.session_id is None:
         allow_recent_hint = bool(
             query and desktop.recent_sessions and not visible and not desktop.recalled_notes
-            and RECENT_QUESTION.search(desktop.current_input) and not EXPLICIT_LOOKUP.match(desktop.current_input)
             and not conversation_literal_patterns(query) and not conversation_literal_patterns(desktop.current_input)
         )
         return await recall_workspace(

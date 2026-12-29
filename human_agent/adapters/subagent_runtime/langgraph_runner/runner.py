@@ -6,7 +6,6 @@ import asyncio
 import inspect
 import json
 import os
-import re
 import time
 from collections.abc import Awaitable, Callable, Collection
 from pathlib import Path
@@ -21,8 +20,32 @@ from langchain.agents.middleware.model_call_limit import ModelCallLimitExceededE
 from langchain_core.callbacks import AsyncCallbackHandler
 from langchain_core.messages import AIMessage, HumanMessage, ToolMessage
 from langchain_core.tools import ToolException, tool
-from langchain_openai import ChatOpenAI
+from langchain_openai import ChatOpenAI as _BaseChatOpenAI
 from langgraph.errors import GraphRecursionError
+
+
+class ChatOpenAI(_BaseChatOpenAI):
+    """Preserve OpenAI-compatible reasoning_content/reasoning deltas stripped by langchain-openai."""
+
+    def _convert_chunk_to_generation_chunk(
+        self,
+        chunk: dict,
+        default_chunk_class: type,
+        base_generation_info: dict | None,
+    ):
+        generation_chunk = super()._convert_chunk_to_generation_chunk(
+            chunk, default_chunk_class, base_generation_info
+        )
+        if generation_chunk is None:
+            return None
+        choices = chunk.get("choices") or chunk.get("chunk", {}).get("choices") or []
+        if choices and isinstance(choices[0], dict):
+            delta = choices[0].get("delta")
+            if isinstance(delta, dict):
+                reasoning = delta.get("reasoning_content") or delta.get("reasoning")
+                if isinstance(reasoning, str) and reasoning:
+                    generation_chunk.message.additional_kwargs["reasoning_content"] = reasoning
+        return generation_chunk
 from openai import APIConnectionError, APIError, InternalServerError, RateLimitError
 
 from human_agent.adapters.verified_delivery import active_draft
@@ -30,11 +53,13 @@ from human_agent.adapters.mcp import build_mcp_tools, mcp_target_allowed, mcp_to
 from human_agent.adapters.memory_markdown import SpecialistMemory, fit_memory_context, render_ticket_context
 from human_agent.adapters.skills import active_skill_scope, build_skill_tools, preload_skill_markdown
 from human_agent.adapters.subagent_runtime.builtin_tools import build_collab_tools, build_workspace_tools, render_pinned_references
-from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceRollbackStore, command_refusal
+from human_agent.adapters.subagent_runtime.command_sandbox import (
+    ExternalReadTarget, WorkspaceRollbackStore, command_refusal, resolve_external_read_target,
+)
 from human_agent.contracts import (
-    DocumentReview, ModelProfileCredentials, OrganRuntimeConfig, SubAgentRunOutput, TaskContextPack, TaskTextFilter,
-    display_command_summary, display_tool_path, estimate_text_tokens, format_tool_input,
-    sanitize_deliverable_text, sanitize_tool_preview, select_specialist_prose, visible_task_text,
+    DocumentReview, ExecutionScope, ModelProfileCredentials, OrganRuntimeConfig, SubAgentRunOutput, TaskContextPack, TaskTextFilter,
+    current_trace, display_command_summary, display_tool_path, estimate_text_tokens, format_tool_input,
+    sanitize_deliverable_text, sanitize_tool_preview, scope_contains, select_specialist_prose, visible_task_text,
 )
 from human_agent.core.dynamic_organs import effective_scope_paths
 
@@ -51,19 +76,20 @@ _DOCUMENT_READ_CALL_SECONDS = 180
 _BOILERPLATE_SOURCE_NAMES = frozenset({
     "readme.md", "supervisor.log", "neural_events.jsonl", "dashboard_process.log",
 })
-_REPEAT_GUARD_TOOLS = frozenset({
+_RETRIEVAL_TOOLS = frozenset({
     "read_file_slice", "list_workspace_dir", "rg_search", "view_file_outline", "confirm_task_source",
-    "read_collab_board", "post_collab_note",
+    "read_collab_board",
 })
-_BARE_CD_RE = re.compile(r"^\s*cd(?:\s+(?![&|;]).*)?$", re.S)
-_STANDALONE_CD_SEPARATORS = re.compile(r"(?:&&|\|\||[;&|\n])")
+_REPEAT_GUARD_TOOLS = _RETRIEVAL_TOOLS | {"post_collab_note"}
 
 
 def _is_bare_cd_command(command: str) -> bool:
     stripped = command.strip()
-    if not stripped or _STANDALONE_CD_SEPARATORS.search(stripped):
+    if not stripped or any(ch in stripped for ch in (";", "&", "|", "\n")):
         return False
-    return _BARE_CD_RE.fullmatch(stripped) is not None
+    if stripped == "cd":
+        return True
+    return stripped.startswith("cd") and stripped[2].isspace()
 
 
 _REGULAR_MODEL_CALL_SECONDS = 180
@@ -175,10 +201,240 @@ TOOL_KINDS = {
     "organ_memory_recall": "read",
     "save_organ_memory": "write",
 }
-_READ_ONLY = re.compile(
-    r"(?:只读|只(?:能)?读取|不(?:要|允许)?(?:更改|改动|修改|改|写入|创建)(?:任何)?(?:项目)?文件)|"
-    r"\bread[ -]only\b|\b(?:do not|don't) (?:modify|write|create) (?:any )?files\b", re.I,
+_ZH_READ_ONLY_PHRASES = (
+    "只读",
+    "只读取",
+    "只能读取",
+    *(
+        neg + verb + any_mod + proj_mod + "文件"
+        for neg in ("不", "不要", "不允许")
+        for verb in ("更改", "改动", "修改", "改", "写入", "创建")
+        for any_mod in ("", "任何")
+        for proj_mod in ("", "项目")
+    ),
 )
+_EN_READ_ONLY_PHRASES = (
+    "read-only",
+    "read only",
+    *(
+        neg + verb + any_mod + "files"
+        for neg in ("do not ", "don't ")
+        for verb in ("modify ", "write ", "create ")
+        for any_mod in ("", "any ")
+    ),
+)
+_PATH_TOKEN_EXTRA = frozenset("./-")
+_SOURCE_AFTER_END_CHARS = frozenset("，。；、,;")
+_PAREN_END_CHARS = frozenset("）)，,；;")
+_DRAFT_END_CHARS = frozenset("，。；,;")
+_READONLY_PAREN_SUFFIXES = ("这一个文件", "这个文件", "该文件", "此文件", "")
+_DRAFT_READONLY_PHRASES = ("只读初稿", "只读输入材料", "只读输入文件")
+
+
+def _is_word_char(ch: str) -> bool:
+    return ch == "_" or ch.isalnum()
+
+
+def _is_path_token_char(ch: str) -> bool:
+    return _is_word_char(ch) or ch in _PATH_TOKEN_EXTRA
+
+
+def _find_word(text: str, word: str, start: int = 0) -> int:
+    pos = start
+    wlen = len(word)
+    n = len(text)
+    while True:
+        idx = text.find(word, pos)
+        if idx < 0:
+            return -1
+        before_ok = idx == 0 or not _is_word_char(text[idx - 1])
+        after_ok = idx + wlen >= n or not _is_word_char(text[idx + wlen])
+        if before_ok and after_ok:
+            return idx
+        pos = idx + 1
+
+
+def _is_read_only_instruction(text: str) -> bool:
+    if any(phrase in text for phrase in _ZH_READ_ONLY_PHRASES):
+        return True
+    lower = text.lower()
+    return any(_find_word(lower, phrase) >= 0 for phrase in _EN_READ_ONLY_PHRASES)
+
+
+def _strip_scoped_source_readonly(text: str, source: str) -> str:
+    # Strip "只读 <source>" when bounded by end or separator.
+    out: list[str] = []
+    pos = 0
+    n = len(text)
+    while pos < n:
+        idx = text.find("只读", pos)
+        if idx < 0:
+            out.append(text[pos:])
+            break
+        cur = idx + 2
+        while cur < n and text[cur].isspace():
+            cur += 1
+        if cur < n and text[cur] in "`《「":
+            cur += 1
+        if text.startswith(source, cur):
+            cur += len(source)
+            if cur < n and text[cur] in "`》」":
+                cur += 1
+            if cur == n or text[cur].isspace() or text[cur] in _SOURCE_AFTER_END_CHARS:
+                out.append(text[pos:idx])
+                pos = cur
+                continue
+        out.append(text[pos : idx + 2])
+        pos = idx + 2
+    text = "".join(out)
+
+    # Strip "<source>（只读...）" parenthetical input-only restriction.
+    out = []
+    pos = 0
+    n = len(text)
+    slen = len(source)
+    while pos < n:
+        idx = text.find(source, pos)
+        if idx < 0:
+            out.append(text[pos:])
+            break
+        if idx > 0 and _is_path_token_char(text[idx - 1]):
+            out.append(text[pos : idx + 1])
+            pos = idx + 1
+            continue
+        cur = idx + slen
+        if cur < n and text[cur] in "`》」":
+            cur += 1
+        while cur < n and text[cur].isspace():
+            cur += 1
+        if cur < n and text[cur] in "（(":
+            cur += 1
+            if text.startswith("只读", cur):
+                cur += 2
+                matched_end = -1
+                for suffix in _READONLY_PAREN_SUFFIXES:
+                    if text.startswith(suffix, cur):
+                        end = cur + len(suffix)
+                        if end < n and text[end] in _PAREN_END_CHARS:
+                            matched_end = end
+                            break
+                if matched_end >= 0:
+                    out.append(text[pos:idx])
+                    pos = matched_end
+                    continue
+        out.append(text[pos : idx + slen])
+        pos = idx + slen
+    return "".join(out)
+
+
+def _mentions_scoped_write(text: str, path: str) -> bool:
+    n = len(text)
+    for verb in ("写入", "新建", "保存到"):
+        pos = 0
+        vlen = len(verb)
+        while (idx := text.find(verb, pos)) >= 0:
+            cur = idx + vlen
+            while cur < n and text[cur].isspace():
+                cur += 1
+            if cur < n and text[cur] in "`《「":
+                cur += 1
+            if text.startswith(path, cur):
+                end = cur + len(path)
+                if end == n or not _is_path_token_char(text[end]):
+                    return True
+            pos = idx + 1
+    return False
+
+
+def _strip_draft_readonly(text: str) -> str:
+    for phrase in _DRAFT_READONLY_PHRASES:
+        out: list[str] = []
+        pos = 0
+        n = len(text)
+        plen = len(phrase)
+        while pos < n:
+            idx = text.find(phrase, pos)
+            if idx < 0:
+                out.append(text[pos:])
+                break
+            end = idx + plen
+            if end == n or text[end].isspace() or text[end] in _DRAFT_END_CHARS:
+                out.append(text[pos:idx])
+                pos = end
+            else:
+                out.append(text[pos:end])
+                pos = end
+        text = "".join(out)
+    return text
+
+
+def _strip_english_input_readonly(text: str) -> str:
+    lower = text.lower()
+    n = len(text)
+    spans: list[tuple[int, int]] = []
+    ro_tokens = ("read-only", "read only")
+
+    def find_phrase_end(start: int, max_mid: int, min_mid: int, bridges: tuple[str, ...]) -> int:
+        # Match: <ws> <min_mid..max_mid chars without .,;\n> <ws> <bridge> <ws> read[ -]only\b
+        ws1 = start
+        while ws1 < n and lower[ws1].isspace():
+            ws1 += 1
+        if ws1 == start:
+            return -1
+        for bridge in bridges:
+            for ro in ro_tokens:
+                cur = ws1 + min_mid
+                limit = min(n, ws1 + max_mid)
+                # Ensure no forbidden char in [ws1, ws1 + min_mid)
+                if any(ch in ".,;\n" for ch in lower[ws1 : min(n, ws1 + min_mid)]):
+                    continue
+                while cur <= limit:
+                    if cur > ws1 and lower[cur - 1] in ".,;\n":
+                        break
+                    ws2 = cur
+                    while ws2 < n and lower[ws2].isspace():
+                        ws2 += 1
+                    if ws2 > cur and lower.startswith(bridge, ws2):
+                        after_bridge = ws2 + len(bridge)
+                        ws3 = after_bridge
+                        while ws3 < n and lower[ws3].isspace():
+                            ws3 += 1
+                        if ws3 > after_bridge and lower.startswith(ro, ws3):
+                            end = ws3 + len(ro)
+                            if end == n or not _is_word_char(lower[end]):
+                                return end
+                    cur += 1
+        return -1
+
+    pos = 0
+    while pos < n:
+        candidates: list[tuple[int, int]] = []
+        idx_treat = _find_word(lower, "treat", pos)
+        if idx_treat >= 0:
+            end = find_phrase_end(idx_treat + 5, 60, 1, ("as",))
+            if end >= 0:
+                candidates.append((idx_treat, end))
+        for lead in ("input", "source", "provided", "existing"):
+            idx_lead = _find_word(lower, lead, pos)
+            if idx_lead >= 0:
+                end = find_phrase_end(idx_lead + len(lead), 40, 0, ("is", "are"))
+                if end >= 0:
+                    candidates.append((idx_lead, end))
+        if not candidates:
+            break
+        best_start, best_end = min(candidates, key=lambda pair: pair[0])
+        spans.append((best_start, best_end))
+        pos = best_end
+
+    if not spans:
+        return text
+    out: list[str] = []
+    prev = 0
+    for s, e in spans:
+        out.append(text[prev:s])
+        prev = e
+    out.append(text[prev:])
+    return "".join(out)
 
 
 @tool(return_direct=True)
@@ -238,9 +494,11 @@ class _TaskProgress(AsyncCallbackHandler):
         peer_review: bool = False,
         auto_confirm_exact: bool = False,
         alias_roots: Collection[Path] = (),
+        external_directory_root: bool = False,
     ) -> None:
         self._workspace = workspace.resolve()
         self._alias_roots = tuple(Path(r).resolve() for r in alias_roots)
+        self._external_directory_root = external_directory_root
         self._artifacts_dir = artifacts_dir
         self._emit = emit
         self._emit_stream = emit_stream
@@ -255,6 +513,8 @@ class _TaskProgress(AsyncCallbackHandler):
         self._saw_tool_chunk = False
         self._has_draft = False
         self._draft_parts: list[str] = []
+        self._turn_thinking_id: str | None = None
+        self._turn_thinking_parts: list[str] = []
         self.artifact_paths: list[str] = []
         self._source_label = source_needed or ""
         self._required_sources = (
@@ -272,7 +532,9 @@ class _TaskProgress(AsyncCallbackHandler):
             if source_needed else set()
         )
         self._broad_source = bool(
-            source_needed and not self._required_sources and is_broad_source_scope(self._source_label)
+            source_needed and not self._required_sources and (
+                is_broad_source_scope(self._source_label) or self._external_directory_root
+            )
         )
         self._confirmed_sources: set[str] = set()
 
@@ -287,10 +549,30 @@ class _TaskProgress(AsyncCallbackHandler):
         if not self._required_sources and skill_id == self._source_label.strip().strip("《》「」`"):
             self._confirmed_sources.add(skill_id)
 
+    def _emit_thinking_delta(self, delta: str) -> None:
+        if not delta or self._emit_stream is None:
+            return
+        if self._turn_thinking_id is None:
+            self._turn_thinking_id = f"think_{uuid4().hex[:12]}"
+        self._turn_thinking_parts.append(delta)
+        self._emit_stream({"kind": "thinking_delta", "id": self._turn_thinking_id, "delta": delta})
+
+    def _flush_thinking(self) -> None:
+        tid = self._turn_thinking_id
+        text = "".join(self._turn_thinking_parts).strip()
+        self._turn_thinking_id = None
+        self._turn_thinking_parts.clear()
+        if tid and text and self._emit_stream is not None:
+            self._emit_stream({"kind": "thinking", "id": tid, "text": text[:16000]})
+
     async def on_chat_model_start(self, serialized: Any, messages: Any, **kwargs: Any) -> None:
+        self._flush_thinking()
         self.reset_draft()
         self._saw_tool_chunk = False
         self._emit("正在整理结论" if self._has_used_tools else "正在分析工单")
+
+    async def on_llm_end(self, response: Any, **kwargs: Any) -> None:
+        self._flush_thinking()
 
     async def on_llm_new_token(self, token: str | list, *, chunk: Any = None, **kwargs: Any) -> None:
         if self._emit_stream is None:
@@ -311,14 +593,14 @@ class _TaskProgress(AsyncCallbackHandler):
                         if isinstance(value, str) and value:
                             thinking_parts.append(value)
         if thinking_parts:
-            self._emit_stream({"kind": "thinking_delta", "delta": "".join(thinking_parts)})
+            self._emit_thinking_delta("".join(thinking_parts))
         if self._saw_tool_chunk:
             return
         text = msg.text if isinstance(msg, AIMessage) else token if isinstance(token, str) else ""
         if text:
             visible, inline_thinking = self._think.feed_parts(text)
             if inline_thinking:
-                self._emit_stream({"kind": "thinking_delta", "delta": inline_thinking})
+                self._emit_thinking_delta(inline_thinking)
             if visible:
                 self._has_draft = True
                 self._draft_parts.append(visible)
@@ -342,6 +624,7 @@ class _TaskProgress(AsyncCallbackHandler):
         self._has_draft = False
 
     def publish_text(self, text: str) -> None:
+        self._flush_thinking()
         if text and self._emit_stream is not None:
             self._emit_stream({"kind": "message", "text": text})
             self._has_draft = False
@@ -350,6 +633,7 @@ class _TaskProgress(AsyncCallbackHandler):
         self, serialized: dict[str, Any] | None, input_str: str, *, run_id: UUID,
         inputs: dict[str, Any] | None = None, **kwargs: Any,
     ) -> None:
+        self._flush_thinking()
         self._flush_narration_note()
         self._has_used_tools = True
         name = (serialized or {}).get("name", "")
@@ -448,12 +732,14 @@ class _TaskProgress(AsyncCallbackHandler):
                 is_file
                 and content.strip()
                 and self._auto_confirm_exact
-                and self._required_sources
                 and not self._peer_review
             ):
-                matched = {target for target in self._required_sources if source_matches(source, target)}
-                if matched:
-                    self._confirmed_sources.update(matched)
+                if self._required_sources:
+                    matched = {target for target in self._required_sources if source_matches(source, target)}
+                    if matched:
+                        self._confirmed_sources.update(matched)
+                elif self._external_directory_root:
+                    self._confirmed_sources.add(source)
         if path:
             relative = Path(path.lstrip("/"))
             target = self._workspace
@@ -511,12 +797,13 @@ class _TaskProgress(AsyncCallbackHandler):
                 raise ToolException(f"这里读到的内容和工单指定的原文不一致。请读取并核对：{missing}。")
         elif self._broad_source:
             basename = Path(norm_source).name.casefold()
-            if basename in _BOILERPLATE_SOURCE_NAMES and not (
+            if not self._external_directory_root and basename in _BOILERPLATE_SOURCE_NAMES and not (
                 self._source_dirs and source_in_directories(norm_source, self._source_dirs)
             ):
                 raise ToolException("项目说明或运行日志不能充当所需材料。请读取实际业务或研发记录。")
             if (
-                self._source_dirs
+                not self._external_directory_root
+                and self._source_dirs
                 and "等" not in self._source_label
                 and not source_in_directories(norm_source, self._source_dirs)
             ):
@@ -601,6 +888,7 @@ class LangGraphSubAgentRuntime:
         organ_config: OrganRuntimeConfig | None = None,
         quiet: bool = False,
         approved_command: str | None = None,
+        execution_scope: ExecutionScope | None = None,
     ) -> SubAgentRunOutput:
         trace_file = self._logs_dir / f"{task_id}_react_trace.json"
         trace_path = None
@@ -635,9 +923,64 @@ class LangGraphSubAgentRuntime:
             if not quiet and self._on_stream is not None:
                 self._on_stream(task_id, organ_id, entry)
 
-        workspace = Path(workspace_override) if workspace_override else self._workspace
-        alias_roots = (self._workspace,) if workspace_override else ()
-        artifacts_dir = None if workspace_override or toolset_kind == "peer" else self._artifacts_dir
+        external_target: ExternalReadTarget | None = None
+        scope_mounts = execution_scope.mounts if execution_scope is not None else ()
+        if execution_scope is not None:
+            workspace = Path(workspace_override) if workspace_override else Path(execution_scope.workspace_root)
+            alias_roots = (Path(execution_scope.workspace_root),) if workspace_override else ()
+            artifacts_dir = None if workspace_override or toolset_kind == "peer" or (
+                execution_scope.is_external_workspace and not any(m.alias == "artifacts" for m in scope_mounts)
+            ) else self._artifacts_dir
+            allowed_files: Collection[Path] | None = (
+                tuple(Path(p) for p in execution_scope.allowed_files) if execution_scope.allowed_files else None
+            )
+            external_read = execution_scope.is_external_workspace and not execution_scope.allow_workspace_writes
+            if external_read:
+                writable = False
+                expected_result = "inspect"
+        else:
+            if workspace_override is None and toolset_kind not in {"peer", "documents"} and not quiet:
+                external_target = resolve_external_read_target(
+                    workspace=self._workspace, protected_paths=self._protected_paths,
+                    user_request=user_request, source_needed=source_needed,
+                )
+                if external_target is not None:
+                    if external_target.status == "forbidden":
+                        return SubAgentRunOutput(
+                            False, external_target.reason, trace_path, spinal_violation=True, exit_code=-1,
+                        )
+                    if external_target.status in {"missing", "ambiguous"}:
+                        return SubAgentRunOutput(
+                            False, external_target.reason, trace_path, needs_input=True, exit_code=-1,
+                        )
+                    approve = self._on_tool_action
+                    rule_aware = approve is not None and "rule" in inspect.signature(approve).parameters
+                    if approve is None or not rule_aware:
+                        return SubAgentRunOutput(
+                            False, f"访问工作区外路径 {external_target.display_path} 需要人工审批。",
+                            trace_path, approval_denied=True, exit_code=-1,
+                        )
+                    approval_text = f"只读访问工作区外路径 {external_target.display_path}"
+                    if not await approve(task_id, organ_id, approval_text, rule="external_directory_read"):
+                        return SubAgentRunOutput(
+                            False, f"未批准只读访问外部路径 {external_target.display_path}。",
+                            trace_path, approval_denied=True, exit_code=-1,
+                        )
+
+            external_read = external_target is not None and external_target.status == "ok"
+            if external_read:
+                assert external_target is not None and external_target.root is not None
+                workspace = external_target.root
+                alias_roots = ()
+                artifacts_dir = None
+                allowed_files = external_target.allowed_files
+                writable = False
+                expected_result = "inspect"
+            else:
+                workspace = Path(workspace_override) if workspace_override else self._workspace
+                alias_roots = (self._workspace,) if workspace_override else ()
+                artifacts_dir = None if workspace_override or toolset_kind == "peer" else self._artifacts_dir
+                allowed_files = None
         documents = toolset_kind == "documents"
         # In a staged document plan the parent request can name inputs reserved for later steps.
         source_request = "" if documents else user_request
@@ -645,7 +988,8 @@ class LangGraphSubAgentRuntime:
                                  emit_stream if self._on_stream else None, artifacts_dir,
                                  peer_review=(toolset_kind == "peer"),
                                  auto_confirm_exact=(not documents and not review_paths),
-                                 alias_roots=alias_roots)
+                                 alias_roots=alias_roots,
+                                 external_directory_root=(external_read and allowed_files is None))
         if documents:
             local_tools = {"read_file_slice", "confirm_task_source", "read_collab_board", "post_collab_note"}
             if review_paths:
@@ -662,30 +1006,20 @@ class LangGraphSubAgentRuntime:
             # “只读 input.csv，写报告” restricts that input. A global read-only
             # instruction, explicit write ban, and the ticket flag still apply.
             for source in sorted(document_inputs, key=len, reverse=True):
-                permission_text = re.sub(
-                    rf"只读\s*[`《「]?{re.escape(source)}[`》」]?(?=$|[\s，。；、,;])", "", permission_text,
-                )
-                permission_text = re.sub(
-                    rf"(?<![\w./-]){re.escape(source)}[`》」]?\s*[（(]只读(?:这(?:一)?个文件|该文件|此文件)?(?=[）)，,；;])",
-                    "", permission_text,
-                )
+                permission_text = _strip_scoped_source_readonly(permission_text, source)
             if (document_inputs and set(scope_paths or ()).isdisjoint(document_inputs)
-                    and any(re.search(rf"(?:写入|新建|保存到)\s*[`《「]?{re.escape(path)}(?![\w./-])", user_request)
-                            for path in scope_paths or ())):
-                permission_text = re.sub(r"只读(?:初稿|输入材料|输入文件)(?=[，。；,;\s]|$)", "", permission_text)
+                    and any(_mentions_scoped_write(user_request, path) for path in scope_paths or ())):
+                permission_text = _strip_draft_readonly(permission_text)
         if not documents and output_paths(user_request):
-            permission_text = re.sub(
-                r"\b(?:treat\s+[^.,;\n]{1,60}\s+as\s+read[ -]only|(?:input|source|provided|existing)\s+[^.,;\n]{0,40}\s+(?:is|are)\s+read[ -]only)\b",
-                "", permission_text, flags=re.I,
-            )
-        read_only = force_read_only or _READ_ONLY.search(permission_text) is not None
+            permission_text = _strip_english_input_readonly(permission_text)
+        read_only = force_read_only or external_read or _is_read_only_instruction(permission_text)
         inspect_only = force_read_only or peer_review
         verbatim_command = None if inspect_only else approved_command or requested_verbatim_command(user_request)
-        code_edit = expected_result == "code_change" and not inspect_only
-        if not code_edit and not documents:
+        code_edit = expected_result == "code_change" and not inspect_only and not external_read
+        if not code_edit and not documents and not external_read:
             expected_result = "inspect" if inspect_only else resolve_expected_result(expected_result, user_request)
         required_outputs = (
-            set() if inspect_only or code_edit
+            set() if inspect_only or code_edit or external_read
             else {_normalize_workspace_ref(p, workspace, alias_roots) for p in output_paths(user_request)}
         )
         if documents:
@@ -696,7 +1030,9 @@ class LangGraphSubAgentRuntime:
         scope_paths = effective_scope_paths(scope_paths, execution.default_scope_paths)
         if execution.default_scope_paths and not scope_paths and writable and not read_only:
             return SubAgentRunOutput(False, "工单目录与专员的可写范围没有交集。", exit_code=-1)
-        if self._write_roots is not None and scope_paths:
+        if external_read:
+            write_roots = ()
+        elif self._write_roots is not None and scope_paths:
             root = workspace.resolve()
             absolute_roots = [(root / path).absolute() for path in self._write_roots]
             configured = [path.relative_to(root).as_posix() for path in absolute_roots if path.is_relative_to(root)]
@@ -713,7 +1049,7 @@ class LangGraphSubAgentRuntime:
                 for path in protected if not path.is_absolute() or path.is_relative_to(origin)
             ]
         write_receipts = {}
-        rollback_store = WorkspaceRollbackStore(workspace) if not workspace_override else None
+        rollback_store = WorkspaceRollbackStore(workspace) if not workspace_override and not external_read else None
         tools = build_workspace_tools(
             workspace, toolset_kind, can_write=(lambda: progress.has_source) if source_needed else None,
             allowed_web_urls=allowed_urls, protected_paths=protected, write_roots=write_roots,
@@ -724,6 +1060,8 @@ class LangGraphSubAgentRuntime:
             rollback_store=rollback_store,
             rollback_task_id=task_id if rollback_store is not None else None,
             alias_roots=alias_roots,
+            allowed_files=allowed_files,
+            extra_mounts=scope_mounts,
         )
         disallowed = set(execution.disallowed_tools) - {request_missing_input.name}
         if allowed_tools is not None:
@@ -786,6 +1124,7 @@ class LangGraphSubAgentRuntime:
         tool_calls = 0
         read_calls = 0
         write_or_cmd_calls = 0
+        retrieval_only = True
         latest_messages: list[Any] = []
         approved_command_used = False
         identical_call_counts: dict[tuple[str, str], int] = {}
@@ -799,15 +1138,23 @@ class LangGraphSubAgentRuntime:
 
         @wrap_tool_call
         async def require_action_approval(request, handler):
-            nonlocal approved_command_used, tool_calls, read_calls, write_or_cmd_calls
+            nonlocal approved_command_used, tool_calls, read_calls, write_or_cmd_calls, retrieval_only
             call = request.tool_call
             name = call["name"]
+            # Mark before awaiting execution. A concurrent tool may still be in flight at abort.
+            if name not in _RETRIEVAL_TOOLS:
+                retrieval_only = False
             args = call["args"]
             if documents and name in {"read_file_slice", "write_workspace_file"}:
                 paths = document_inputs if name == "read_file_slice" else required_outputs
                 if args.get("rel_path") not in paths:
                     return ToolMessage("路径超出本步指定材料或产物范围。", tool_call_id=call["id"],
                                        name=name, status="error")
+            if toolset_kind == "research" and scope_paths and name == "write_workspace_file":
+                # Check the logical target before the desktop adapter maps it to a separate artifact store.
+                path = args.get("rel_path")
+                if not isinstance(path, str) or not any(scope_contains(root, path) for root in scope_paths):
+                    return ToolMessage("路径超出工单指定的产物范围。", tool_call_id=call["id"], name=name, status="error")
             if card and name in {"read_file_slice", "write_workspace_file"}:
                 allowed = card[:2] if name == "read_file_slice" else card[1:2]
                 if (args.get("rel_path") not in allowed or not skill_scope.active
@@ -824,7 +1171,7 @@ class LangGraphSubAgentRuntime:
                 repeat_count = identical_call_counts.get(sig, 0) + 1
                 identical_call_counts[sig] = repeat_count
                 if repeat_count >= 5:
-                    raise _ToolLoopAbort(f"专员重复调用 {name} 已达 {repeat_count} 次且无进展，已提前中止。请缩小目录范围或重试。")
+                    raise _ToolLoopAbort(f"专员重复调用 {name} 已达 {repeat_count} 次且无进展，已提前中止。")
                 if repeat_count >= 3:
                     return ToolMessage(
                         "你已经多次以相同参数调用过该工具且结果完全一致。不要重复读取相同内容，请直接基于已读材料调用 confirm_task_source / write_workspace_file 或给出结论。",
@@ -1014,8 +1361,25 @@ class LangGraphSubAgentRuntime:
                 "\n你是本次编排的汇总或收尾步骤。开始前先调用 read_collab_board 获取同伴的勘察与交接结果，"
                 "完成后直接输出完整的最终结论与核心内容，无需写交接备忘，也不要提及内部协作路径。"
             )
-        if self._write_roots is not None:
+        if external_read and (external_target is not None or execution_scope is not None):
+            ext_display = (
+                execution_scope.source_display_path or execution_scope.workspace_root
+                if execution_scope is not None
+                else (external_target.display_path if external_target is not None else str(workspace))
+            )
+            static_system_prompt += (
+                f"\n当前已获准临时只读访问外部路径：{ext_display}。"
+                "所有文件工具与命令快照的根目录（.）已直接指向该外部路径，请直接使用相对路径查看与排查。"
+                "禁止写入任何文件，结论直接回复用户。"
+            )
+        elif self._write_roots is not None:
             static_system_prompt += "\n这个工作区包含正在运行的应用。可以读取其代码。新生成的文件默认放在 data/artifacts/。"
+        if scope_mounts:
+            mount_lines = [
+                f"- @mount/{m.alias or Path(m.path).name} -> {m.path}（{'只读' if m.mode == 'ro' else '可写'}）"
+                for m in scope_mounts
+            ]
+            static_system_prompt += "\n本次额外挂载目录：\n" + "\n".join(mount_lines)
         if read_only:
             static_system_prompt += "\n用户明确要求这项任务只读。结果直接回复，无需在工作区写报告或日志。"
         if verbatim_command:
@@ -1289,11 +1653,15 @@ class LangGraphSubAgentRuntime:
                 emit_stream({"kind": "usage", "total_tokens": sum(usage)})
             step_count = len(messages)
             if not quiet:
+                _tctx = current_trace()
                 trace_file.write_text(
                     json.dumps(
                         {
                             "task_id": task_id,
                             "organ_id": organ_id,
+                            "trace_id": _tctx.trace_id if _tctx else "",
+                            "span_id": _tctx.span_id if _tctx else "",
+                            "parent_span_id": _tctx.parent_span_id if _tctx else "",
                             "model": model_name,
                             "instruction": instruction,
                             "context_pack": rendered_context or None,
@@ -1336,8 +1704,9 @@ class LangGraphSubAgentRuntime:
             missing_text = missing.text.strip() if missing is not None else ""
             if missing is None and _is_proxy_loop_stop(result_text):
                 return SubAgentRunOutput(
-                    False, "专员在检索过程中陷入重复调用并被中止，未完成整理。请缩小范围或重试。",
-                    trace_path, steps_taken=step_count, needs_input=False,
+                    False, "上游因重复调用工具而中止本轮执行。",
+                    trace_path, steps_taken=step_count, exit_code=-1,
+                    runtime_failure="retrieval_loop" if tool_calls and retrieval_only else "tool_loop",
                     artifact_paths=progress.artifact_paths,
                 )
             verified_source = prechecked_sources or progress.has_source
@@ -1474,13 +1843,18 @@ class LangGraphSubAgentRuntime:
             )
         except _ToolLoopAbort as exc:
             if not quiet:
+                _tctx = current_trace()
                 trace_file.write_text(json.dumps({
                     "task_id": task_id, "organ_id": organ_id, "model": model_name,
+                    "trace_id": _tctx.trace_id if _tctx else "",
+                    "span_id": _tctx.span_id if _tctx else "",
+                    "parent_span_id": _tctx.parent_span_id if _tctx else "",
                     "error": type(exc).__name__, "detail": str(exc), "tool_calls": tool_calls,
                     "messages": [self._serialize_msg(m) for m in latest_messages[-60:]],
                 }, ensure_ascii=False), encoding="utf-8")
             return SubAgentRunOutput(
-                False, str(exc), trace_path, steps_taken=tool_calls, needs_input=False,
+                False, str(exc), trace_path, steps_taken=tool_calls, exit_code=-1,
+                runtime_failure="retrieval_loop" if retrieval_only else "tool_loop",
                 artifact_paths=progress.artifact_paths,
             )
         except BudgetStop as exc:
@@ -1489,20 +1863,30 @@ class LangGraphSubAgentRuntime:
         except (TimeoutError, ModelCallLimitExceededError, GraphRecursionError) as exc:
             notice = "专员已达到执行时限。" if isinstance(exc, TimeoutError) else "专员已达到执行步数上限。"
             if not quiet:
+                _tctx = current_trace()
                 trace_file.write_text(json.dumps({
                     "task_id": task_id, "organ_id": organ_id, "model": model_name,
+                    "trace_id": _tctx.trace_id if _tctx else "",
+                    "span_id": _tctx.span_id if _tctx else "",
+                    "parent_span_id": _tctx.parent_span_id if _tctx else "",
                     "error": type(exc).__name__, "tool_calls": tool_calls,
                     "messages": [self._serialize_msg(m) for m in latest_messages[-60:]],
                 }, ensure_ascii=False), encoding="utf-8")
             return SubAgentRunOutput(
-                False, notice, trace_path, steps_taken=tool_calls, exit_code=-1,
+                False, notice, trace_path, steps_taken=tool_calls, exit_code=-1, runtime_failure="runtime_error",
                 artifact_paths=progress.artifact_paths,
             )
         except Exception as exc:
             detail = f"{type(exc).__name__}: {exc}".replace(credentials.api_key, "[已隐藏]")[:1800]
             if not quiet:
+                _tctx = current_trace()
                 trace_file.write_text(
-                    json.dumps({"task_id": task_id, "organ_id": organ_id, "error": detail}, ensure_ascii=False),
+                    json.dumps({
+                        "task_id": task_id, "organ_id": organ_id, "error": detail,
+                        "trace_id": _tctx.trace_id if _tctx else "",
+                        "span_id": _tctx.span_id if _tctx else "",
+                        "parent_span_id": _tctx.parent_span_id if _tctx else "",
+                    }, ensure_ascii=False),
                     encoding="utf-8",
                 )
             return SubAgentRunOutput(
@@ -1513,7 +1897,7 @@ class LangGraphSubAgentRuntime:
                     else "专员运行失败。你可以让我再试一次。"
                 ),
                 trace_file_path=trace_path,
-                steps_taken=0,
+                steps_taken=tool_calls, exit_code=-1, runtime_failure="runtime_error",
             )
         finally:
             progress.reset_draft()

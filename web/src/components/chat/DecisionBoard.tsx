@@ -1,9 +1,10 @@
 import { useEffect, useRef, useState } from "react";
+import { ConfirmDialog } from "@/components/ui/ConfirmDialog";
 import { Button } from "@/components/ui/primitives";
 import { fetchJson } from "@/store/useNeuralStore";
 import { DeliveryGrowth, type Growth } from "./DeliveryGrowth";
 import { Development, Forecast, type DevelopmentState, type PlanDetails } from "./Development";
-import { Branches, Experiments, Questions, SkillPractice, Sources, type Comparison, type ExtendedView } from "./DecisionTools";
+import { Branches, Experiments, Questions, Sources, type Comparison, type ExtendedView } from "./DecisionTools";
 
 type Study = {versions:string[];loads:number[];samples:number[][];controlled:boolean;matched:boolean;control_drift:boolean;failure_rate_exceeded:boolean};
 type Observation = {
@@ -49,15 +50,17 @@ function localTime(seconds:number) {
 
 function ObservationForm({goal,prior,save,close}:{goal:string;prior?:Observation;save:Submit;close:()=>void}) {
   const s=prior?.study;
+  const [formError,setFormError]=useState("");
   return <form className={card} onSubmit={async e=>{
     e.preventDefault();
+    setFormError("");
     const f=new FormData(e.currentTarget);
     const val=(k:string)=>String(f.get(k)??"").trim();
     const number=(k:string)=>Number(val(k));
     const instant=(k:string)=>new Date(val(k)).getTime()/1000;
     const samples=[0,1,2,3].map(n=>val("row"+n).split(/\s*[,，]\s*|\s+/).map(x=>x?Number(x):NaN));
     if(f.has("use") && samples.some(row=>row.some(v=>!Number.isFinite(v)))) {
-      window.alert("请为每一轮填写有效数字，不能保留空项。");
+      setFormError("请为每一轮填写有效数字，不能保留空项。");
       return;
     }
     const study=f.has("use")?{
@@ -72,6 +75,7 @@ function ObservationForm({goal,prior,save,close}:{goal:string;prior?:Observation
   }}>
     <p className={heading}>{prior?"更正同一时段的记录":goal?"为所选目标添加观察":"为本对话的所有目标添加观察"}</p>
     <p>请填写实际记录和出处。手工数据不会作为独立验收凭证。</p>
+    {formError && <p role="alert" className="rounded-md bg-[var(--bg-hover)] px-2.5 py-1.5 text-[var(--status-danger)]">{formError}</p>}
     <div className="grid grid-cols-2 gap-2">
       {([["subject","对象"],["context","范围或环境"],["metric","指标"],["unit","单位"],["source","来源"]] as const).map(([key,label])=>
         <label key={key}>{label}<input className={field} name={key} required maxLength={90} readOnly={!!prior} defaultValue={prior?.[key]}/></label>)}
@@ -106,6 +110,7 @@ function StudyFields({study}:{study?:Study}) {
 
 function Plan({p,save,explore}:{p:Preview;save:Submit;explore:boolean}) {
   const [consent,setConsent]=useState(false);
+  const [consultOpen,setConsultOpen]=useState(false);
   const submit=(action:string)=>save(action,{allow_repair:consent,preview_id:p.id,goal_id:p.goal_id,plan_revision:p.plan_revision,snapshot_id:p.snapshot_id});
   return <details className={card} open={p.status==="pending"}>
     <summary className={"cursor-pointer "+heading}>{states[p.status]} · {p.step}</summary>
@@ -129,10 +134,7 @@ function Plan({p,save,explore}:{p:Preview;save:Submit;explore:boolean}) {
     {p.source_withdrawn && <p>相关来源已移除。</p>}
     {p.result && <p>{p.result.summary}</p>}
     {p.status==="pending" && <>
-      {explore && p.branches && !!p.bound_count && p.bound_count<=12 && (!p.roles||p.roles.length>0) && <Button variant="ghost" size="xs" onClick={()=>{
-        if(window.confirm("将「"+p.goal_title+"」的 "+p.bound_count+" 条专属观察（含对象、环境、指标、数值、时间与行号）发送给已配置的模型。"+(p.roles?.join("、")??"三个角色")+"各独立调用一次，可能产生费用。继续吗？"))
-          void save("consult",{preview_id:p.id,goal_id:p.goal_id,plan_revision:p.plan_revision,snapshot_id:p.snapshot_id,send_facts:true,roles:p.roles});
-      }}>{p.roles?"请 "+p.roles.length+" 个角色独立复核":"请三个角色独立复核"}</Button>}
+      {explore && p.branches && !!p.bound_count && p.bound_count<=12 && (!p.roles||p.roles.length>0) && <Button variant="ghost" size="xs" onClick={()=>setConsultOpen(true)}>{p.roles?"请 "+p.roles.length+" 个角色独立复核":"请三个角色独立复核"}</Button>}
       <p>预演有效至 {new Date(p.expires*1000).toLocaleTimeString()}。确认不会代替写入或合并审批。</p>
       {p.requires_staging && <label className="block"><input type="checkbox" checked={consent} onChange={e=>setConsent(e.target.checked)}/> 允许暂存这个文件、必要时修订一次，并在验收通过后发布到上方路径</label>}
       <div className="flex flex-wrap gap-2">
@@ -140,6 +142,18 @@ function Plan({p,save,explore}:{p:Preview;save:Submit;explore:boolean}) {
         <Button size="xs" variant="ghost" onClick={()=>void submit("revoke")}>撤回预演</Button>
       </div>
     </>}
+    <ConfirmDialog
+      open={consultOpen}
+      onOpenChange={setConsultOpen}
+      title="发起独立复核"
+      description={"将「"+(p.goal_title??"")+"」的 "+p.bound_count+" 条专属观察（含对象、环境、指标、数值、时间与行号）发送给已配置的模型。"+(p.roles?.join("、")??"三个角色")+"各独立调用一次，可能产生费用。继续吗？"}
+      confirmLabel="继续复核"
+      tone="primary"
+      onConfirm={()=>{
+        setConsultOpen(false);
+        void save("consult",{preview_id:p.id,goal_id:p.goal_id,plan_revision:p.plan_revision,snapshot_id:p.snapshot_id,send_facts:true,roles:p.roles});
+      }}
+    />
   </details>;
 }
 
@@ -153,6 +167,7 @@ export function DecisionBoard({sessionId}:{sessionId:string}) {
   const last=useRef({body:"",id:""});
   const [running,track]=useState("");
   const [notice,inform]=useState("");
+  const [confirmAction,setConfirmAction]=useState<{title:string;description:string;confirmLabel:string;onConfirm:()=>void}|null>(null);
   const seq=useRef(0);
   const query="?session_id="+encodeURIComponent(sessionId);
   const url="/api/decisions";
@@ -221,10 +236,17 @@ export function DecisionBoard({sessionId}:{sessionId:string}) {
     {running && <p role="status">{running==="start_trial"?"正在运行隔离实验…":"已选角色正在分别核对…"} 可以撤回来源或关闭预演。</p>}
     {!view && !error && <p role="status">读取本地记录…</p>}
     {view && <>
-      <p>先比较时间、材料和风险，再决定是否执行。增强验收{view.enhanced?"已启用":"未启用"}。</p>
+      <p>先比较时间、材料和风险，再决定是否执行。</p>
       <label className="block"><input type="checkbox" checked={view.enabled} onChange={e=>{
-        if(!e.target.checked && (view.sources.some(s=>s.status!=="revoked")||view.skills) &&
-           !window.confirm("关闭预演将撤回本对话全部来源、删除相关观察和复核记录、停用试用方法。确认关闭吗？")) return;
+        if(!e.target.checked && (view.sources.some(s=>s.status!=="revoked")||view.skills)) {
+          setConfirmAction({
+            title:"关闭决策预演",
+            description:"关闭预演将撤回本对话全部来源、删除相关观察和复核记录、停用试用方法。确认关闭吗？",
+            confirmLabel:"确认关闭",
+            onConfirm:()=>{show(undefined);void save("settings",{enabled:false,training:false});},
+          });
+          return;
+        }
         show(undefined);void save("settings",{enabled:e.target.checked,training:false});
       }}/> 在本对话启用决策预演</label>
       {view.global_growth && <DeliveryGrowth value={view.global_growth} save={save}/>}
@@ -275,7 +297,12 @@ export function DecisionBoard({sessionId}:{sessionId:string}) {
           ((f.grant_id && (f.metric==="本月销售额" || (view.development?.policy.planning&&!view.development.policy.disabled.includes("experiments")&&f.metric==="amount")))||f.study) && <Button size="xs" onClick={()=>void save("propose_trial",{
             goal_id:goal.id,plan_revision:goal.revision,fact_id:f.id,template:view.development?.policy.planning&&!view.development.policy.disabled.includes("experiments")?"auto":f.study?"factorial":"report_order"})}>生成隔离实验单</Button>}
         {!f.grant_id && view.enabled && f.state!=="superseded" && <Button size="xs" variant="ghost" onClick={()=>show(f)}>更正观察</Button>}
-        {!f.grant_id && <Button size="xs" variant="ghost" onClick={()=>{if(window.confirm("移除后无法恢复此观察，相关预演将失效。")) void save("forget",{fact_id:f.id});}}>移除观察</Button>}
+        {!f.grant_id && <Button size="xs" variant="ghost" onClick={()=>setConfirmAction({
+          title:"移除观察记录",
+          description:"移除后无法恢复此观察，相关预演将失效。",
+          confirmLabel:"确认移除",
+          onConfirm:()=>void save("forget",{fact_id:f.id}),
+        })}>移除观察</Button>}
       </details>)}
       {view.advanced && <Experiments items={view.trials} save={save}/>}
       {view.previews.filter(p=>p.status!=="pending"||p.goal_id===goal?.id).map(p=>
@@ -283,13 +310,19 @@ export function DecisionBoard({sessionId}:{sessionId:string}) {
       {view.calibration.bins.map((b,i)=><p key={i}>{b.n} 次预估通过率约 {percent(b.predicted)} 的步骤中，实际通过 {percent(b.observed)}。</p>)}
       {view.enabled && <div className={card}>
         <label className={heading}><input type="checkbox" checked={view.training} onChange={e=>{
-          if(!e.target.checked&&(view.development?.policy.learning||view.skills)&&
-            !window.confirm("关闭离线练习将停用月报试用，清除指标表学习许可、方法和复测记录。确认关闭吗？")) return;
+          if(!e.target.checked&&(view.development?.policy.learning||view.skills)) {
+            setConfirmAction({
+              title:"关闭离线练习",
+              description:"关闭离线练习将停用月报试用，清除指标表学习许可、方法和复测记录。确认关闭吗？",
+              confirmLabel:"确认关闭",
+              onConfirm:()=>void save("settings",{enabled:true,training:false,exploration:view.exploration}),
+            });
+            return;
+          }
           void save("settings",{enabled:true,training:e.target.checked,exploration:view.exploration});
         }}/> 允许空闲时离线练习</label>
         <p>同类问题至少出现在三个独立任务中才生成建议。仅在你批准后用于本对话的派发提醒。</p>
         {view.training && <Button size="xs" onClick={()=>void save("train",{})}>现在练习</Button>}
-        {view.training && view.advanced && (view.enhanced?<SkillPractice view={view} save={save}/>:<p>月报错引练习需启用增强验收。</p>)}
         {view.candidates.map(c=><div key={c.id} className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
           <p>{states[c.status]} · {c.hint}</p>
           <p>依据 {c.support.length} 次独立记录 · 练习通过 {c.passed}/{c.total} · 原规则 {c.baseline}/{c.total} {c.reason}</p>
@@ -304,5 +337,18 @@ export function DecisionBoard({sessionId}:{sessionId:string}) {
         {d.corrected?<p>已记录人工返工</p>:<Button size="xs" onClick={()=>void save("correct",{root:d.root,category:d.checklist==="文档引文"?"citation":"regression"})}>标记人工返工</Button>}
       </div>)}
     </>}
+    <ConfirmDialog
+      open={confirmAction !== null}
+      onOpenChange={(open)=>{ if(!open) setConfirmAction(null); }}
+      title={confirmAction?.title ?? ""}
+      description={confirmAction?.description ?? ""}
+      confirmLabel={confirmAction?.confirmLabel ?? "确认"}
+      tone="danger"
+      onConfirm={()=>{
+        const action = confirmAction;
+        setConfirmAction(null);
+        action?.onConfirm();
+      }}
+    />
   </fieldset>;
 }

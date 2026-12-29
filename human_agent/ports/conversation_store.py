@@ -57,6 +57,7 @@ class ConversationStore(Protocol):
 
     def update_session(
         self, session_id: str, *, title: str | None = None, pinned: bool | None = None,
+        workspace_root: str | None = None,
     ) -> ChatSession | None: ...
 
     def delete_session(self, session_id: str) -> bool:

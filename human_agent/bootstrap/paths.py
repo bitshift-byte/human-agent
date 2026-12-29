@@ -69,3 +69,20 @@ class DesktopPaths:
     @property
     def workspace_during_setup(self) -> Path:
         return self.private_directory(self.root / "workspace")
+
+
+def resolve_agent_home(env: dict[str, str] | None = None) -> Path | None:
+    """Resolve optional HUMAN_AGENT_HOME for decoupling brain state from the active project directory."""
+    source = os.environ if env is None else env
+    raw = (source.get("HUMAN_AGENT_HOME") or "").strip()
+    if not raw:
+        return None
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute():
+        raise ValueError("HUMAN_AGENT_HOME 请填写绝对路径。")
+    absolute = Path(os.path.abspath(candidate))
+    target = absolute.parent.resolve() / absolute.name
+    if target.is_symlink() or target in {Path.home().resolve(), Path(target.anchor)}:
+        raise ValueError("HUMAN_AGENT_HOME 必须使用独立的目录（不能是根目录或用户主目录本身）。")
+    target.mkdir(mode=0o700, parents=True, exist_ok=True)
+    return target

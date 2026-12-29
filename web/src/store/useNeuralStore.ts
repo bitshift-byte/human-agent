@@ -42,7 +42,12 @@ type ActivePage = "chat" | "neurons" | "settings";
 export type SettingsTab = "api" | "agents" | "skills" | "mcp" | "schedules" | "memory" | "peers" | "im";
 const SETTINGS_TABS: readonly SettingsTab[] = ["api", "agents", "skills", "mcp", "schedules", "memory", "peers", "im"];
 type ThemeMode = "light" | "dark";
-export type RightPanelTab = "activity" | "approvals" | "specialist" | "board" | "memory" | "proactive" | "growth";
+export type RightPanelTab = "activity" | "approvals" | "specialist" | "board" | "memory" | "trace" | "proactive" | "growth";
+export interface TraceSelectionTarget {
+  traceId?: string;
+  sessionId?: string;
+  requestId?: string;
+}
 export type ToastTone = "ok" | "warn" | "danger" | "neutral";
 export interface ToastItem {
   id: string;
@@ -60,6 +65,7 @@ let toastSeq = 0;
 
 const VALID_SESSION_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const SEEN_EVENT_IDS = new Set<string>();
+const NOTIFIED_FAILED_TASK_IDS = new Set<string>();
 
 function readInitialRoute(): {
   sessionId: string | null;
@@ -269,6 +275,8 @@ function projectWorkspaceTurn(
     approvals,
     attachments: turn.attachments ?? existing?.attachments,
     metrics: turn.metrics ?? existing?.metrics,
+    traceId: turn.trace_id || existing?.traceId,
+    rootSpanId: turn.root_span_id || existing?.rootSpanId,
   };
 }
 
@@ -425,6 +433,7 @@ interface NeuralStoreState {
   sessions: WorkspaceSession[];
   activeSession: WorkspaceSession | null;
   activeSessionId: string | null;
+  defaultWorkspace: string;
   mainSessionId: string | null;
   historyBefore: number | null;
   loadingHistory: boolean;
@@ -447,6 +456,7 @@ interface NeuralStoreState {
   rightPanelTab: RightPanelTab;
   focusedTaskId: string | null;
   focusedArtifactIndex: number | null;
+  selectedTraceTarget: TraceSelectionTarget | null;
   dismissedTaskIds: Set<string>;
   seenRunningTaskIds: Set<string>;
   commandPaletteOpen: boolean;
@@ -484,6 +494,7 @@ interface NeuralStoreState {
   setMainSession: (sessionId: string) => void;
   renameSession: (sessionId: string, title: string) => Promise<void>;
   togglePinSession: (sessionId: string, pinned: boolean) => Promise<void>;
+  setSessionWorkspace: (sessionId: string, workspaceRoot: string) => Promise<string | null>;
   deleteSession: (sessionId: string) => Promise<void>;
   searchSessions: (query: string) => Promise<SessionSearchResult[]>;
   loadOlderHistory: () => Promise<void>;
@@ -506,6 +517,7 @@ interface NeuralStoreState {
   setRightInspectorOpen: (open: boolean | ((prev: boolean) => boolean)) => void;
   setRightPanelTab: (tab: RightPanelTab) => void;
   openSpecialistTask: (taskId: string, artifactIndex?: number) => void;
+  openTrace: (target: TraceSelectionTarget) => void;
   clearFocusedArtifact: () => void;
   fetchCollabPlans: (sessionId?: string | null) => Promise<void>;
   fetchBoardSnapshot: (planId: string) => Promise<PlanBoardSnapshot | null>;
@@ -597,6 +609,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           const optimistic = prev.turns.filter((turn) => turn.sessionId === sessionId && turn.sequence === undefined &&
             turn.requestId && !persistedRequests.has(turn.requestId));
           const tasksById = collectTasksFromTurns(projectedTurns, prev.tasksById);
+          for (const turn of snap.turns) {
+            for (const t of turn.tasks ?? []) {
+              if (t.status === "failed" || t.status === "rejected") {
+                NOTIFIED_FAILED_TASK_IDS.add(t.task_id);
+              }
+            }
+          }
           const lastTrace =
             [...projectedTurns].reverse().find((t) => t.trace)?.trace ??
             prev.latestTrace;
@@ -609,6 +628,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             storageError: snap.storage_error,
             activeSession: snap.session,
             sessions: snap.sessions,
+            defaultWorkspace: (snap as unknown as { default_workspace?: string }).default_workspace ?? prev.defaultWorkspace,
             mainSessionId,
             turns: [...projectedTurns, ...optimistic],
             historyBefore: snap.before,
@@ -661,6 +681,18 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       try {
         const incoming = JSON.parse((msg as MessageEvent).data) as WorkspaceTurn;
         if (incoming.session_id !== get().activeSessionId) return;
+        const newlyFailed: ActiveTaskItem[] = [];
+        const prevTasksById = get().tasksById;
+        for (const t of incoming.tasks ?? []) {
+          if (
+            (t.status === "failed" || t.status === "rejected") &&
+            !NOTIFIED_FAILED_TASK_IDS.has(t.task_id) &&
+            prevTasksById[t.task_id]?.status !== t.status
+          ) {
+            NOTIFIED_FAILED_TASK_IDS.add(t.task_id);
+            newlyFailed.push(t);
+          }
+        }
         set((prev) => {
           if (
             prev.historyBefore !== null &&
@@ -682,6 +714,11 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             heldApprovals: collectPendingApprovals(turns),
           };
         });
+        for (const t of newlyFailed) {
+          const rawSummary = (t.final_text || t.one_line_status || "任务未能完成").replace(/\s+/g, " ").trim();
+          const summary = rawSummary.length > 110 ? `${rawSummary.slice(0, 110)}…` : rawSummary;
+          get().pushToast(`${t.organ_name}：${summary}`, "danger");
+        }
       } catch {
         // Ignore malformed event
       }
@@ -725,7 +762,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         set((state) => {
           const task = state.tasksById[payload.task_id];
           if (!task || (task.status !== "running" && task.status !== "held")) return state;
-          if (payload.kind === "tool_start" || payload.kind === "tool_end" || payload.kind === "note") {
+          if (payload.kind === "tool_start" || payload.kind === "tool_end" || payload.kind === "note" || payload.kind === "thinking") {
             const entry = payload.feed_item;
             const feed = [...(task.feed ?? [])];
             const index = feed.findIndex((item) => item.id === entry.id);
@@ -746,7 +783,24 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
             const thoughts = state.taskThinking[task.task_id] ?? {};
             const prefix = !payload.reset ? thoughts[step] ?? "" : "";
             const text = (prefix + payload.delta).slice(0, 16000);
-            return { taskThinking: { ...state.taskThinking, [task.task_id]: { ...thoughts, [step]: text } } };
+            const nextThinking = { ...state.taskThinking, [task.task_id]: { ...thoughts, [step]: text } };
+            if (!payload.feed_item) {
+              return { taskThinking: nextThinking };
+            }
+            const entry = payload.feed_item;
+            const feed = [...(task.feed ?? [])];
+            const index = feed.findIndex((item) => item.id === entry.id);
+            if (index < 0) feed.push(entry);
+            else feed[index] = { ...feed[index], ...entry };
+            const updated = { ...task, feed: feed.slice(-60) };
+            return {
+              taskThinking: nextThinking,
+              tasksById: { ...state.tasksById, [task.task_id]: updated },
+              turns: state.turns.map((turn) => turn.requestId === payload.request_id ? {
+                ...turn,
+                tasks: turn.tasks?.map((item) => item.task_id === task.task_id ? updated : item),
+              } : turn),
+            };
           }
           if (payload.kind !== "message" && payload.kind !== "text_delta") return state;
           const step = payload.step_id ?? "";
@@ -795,6 +849,16 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           error: string;
         };
         set({ storageError: error, connectionState: "offline" });
+      } catch {
+        // Ignore malformed event
+      }
+    });
+
+    es.addEventListener("peer_space", (msg) => {
+      if (!isCurrent()) return;
+      try {
+        const peerSpace = JSON.parse((msg as MessageEvent).data) as PeerSpaceDetail;
+        set({ peerSpace });
       } catch {
         // Ignore malformed event
       }
@@ -925,6 +989,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     sessions: [],
     activeSession: null,
     activeSessionId: initialRoute.sessionId,
+    defaultWorkspace: "",
     mainSessionId: readMainSessionId(),
     historyBefore: null,
     loadingHistory: false,
@@ -938,6 +1003,7 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     rightPanelTab: "activity",
     focusedTaskId: null,
     focusedArtifactIndex: null,
+    selectedTraceTarget: null,
     collabPlans: [],
     boardsByPlanId: {},
     activeBoardPlanId: null,
@@ -1474,12 +1540,34 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
 
     searchWorkspaceFiles: async (query: string) => {
       try {
+        const sid = get().activeSessionId;
+        const suffix = sid ? `&session_id=${encodeURIComponent(sid)}` : "";
         const { files } = await fetchJson<{ files: WorkspaceFileItem[] }>(
-          `/api/workspace/files?q=${encodeURIComponent(query)}&limit=25`
+          `/api/workspace/files?q=${encodeURIComponent(query)}&limit=25${suffix}`
         );
         return files ?? [];
       } catch {
         return [];
+      }
+    },
+
+    setSessionWorkspace: async (sessionId: string, workspaceRoot: string) => {
+      try {
+        const { session } = await fetchJson<{ session: WorkspaceSession }>(
+          `/api/sessions/${encodeURIComponent(sessionId)}`,
+          {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ workspace_root: workspaceRoot.trim() }),
+          }
+        );
+        set((prev) => ({
+          sessions: upsertWorkspaceSession(prev.sessions, session),
+          activeSession: prev.activeSessionId === sessionId ? session : prev.activeSession,
+        }));
+        return null;
+      } catch (err) {
+        return describeError(err, "切换工作区目录失败");
       }
     },
 
@@ -1785,6 +1873,12 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
       rightInspectorOpen: true,
     }),
 
+    openTrace: (target) => set({
+      selectedTraceTarget: target,
+      rightPanelTab: "trace",
+      rightInspectorOpen: true,
+    }),
+
     clearFocusedArtifact: () => set({ focusedArtifactIndex: null }),
 
     fetchCollabPlans: async (sessionId) => {
@@ -1885,12 +1979,13 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
         toasts: [...state.toasts.slice(-3), { id, message, tone }],
       }));
       if (typeof window !== "undefined") {
+        const duration = tone === "danger" ? 6000 : tone === "warn" ? 4200 : 2600;
         const timer = window.setTimeout(() => {
           toastTimers.delete(id);
           set((state) => ({
             toasts: state.toasts.filter((t) => t.id !== id),
           }));
-        }, 2600);
+        }, duration);
         toastTimers.set(id, timer);
       }
     },

@@ -285,3 +285,32 @@
 | **Milestone 1（P0）** | 任务取消 + 结构化审批/Diff + 代码高亮 + Composer 附件与 `@` 引用 | 后端取消/审批/附件/文件检索 API；前端 `DiffViewer`、`Composer` 升级、高亮 `CodeBlock` | 能随时中断真实任务；能按文件看 Diff 并带理由打回；能贴图和 `@` 文件提问 |
 | **Milestone 2（P1）** | 环境状态条 + Token/耗时指标 + 工具调用明细 + 会话管理与搜索 | `environment` 状态接口、`LLM_TRACE` 统计聚合、FTS5 会话搜索 API、可展开工具时间线 | 主界面清晰显示目录/分支/沙箱/上下文水位；能展开看命令输出；能重命名/删除/全文搜历史对话 |
 | **Milestone 3（P2）** | 消息级类脑反馈 + 重试/编辑重发/回滚 + Mermaid 产物 | `/api/feedback` 接口、Checkpoint 回滚入口、Mermaid 懒加载渲染 | 点赞/点踩真实触发突触权重变化并在运行详情可见；失败回合可一键重试 |
+
+---
+
+## 8. Trace / Span 全链路追踪、评测复盘统计与调用树
+
+### 8.1 设计依据与状态区分
+
+- **PDF 设计目标**（《类脑设计图解 2.0》第 1–5 页）：总管保持轻巧、专员独立出力，审批、汇报与学习均需透明可溯源；主聊天界面沿用常规 Agent，内部图谱与追踪细节放入运行详情。
+- **代码已具备行为**：
+  - 纯标准库 `human_agent/contracts/trace_context.py` 提供 W3C 兼容的 `trace_id`（32-hex）、`span_id` / `parent_span_id`（16-hex）、`bind_trace` / `trace_span` 上下文管理器和短日志标签 `format_trace_tag`。
+  - `NeuralEvent` 自动继承当前 `ContextVar`（`USER_MESSAGE` 无上下文时自动签发 Root Trace；`BRAIN_REPLY_DELTA` 与 `ORGAN_STREAM` 复用父 Span 避免分片爆炸）。
+  - `NerveBus._consume` 自动绑定事件上下文，隔离多会话并发队列；`OrganTicket`、`LimbPlan`、`ActiveTaskItem`、`ChatTurn`、`ChatReply`、`ChatApproval` 均携带带默认值的可选追踪字段。
+  - `TurnCoordinator`（激活/桌面、决策）、`DispatchCoordinator` + `approval_helpers`（派单/挂起审批/审批恢复/隔离执行）、`ReviewCoordinator`（复核结算）、`Cerebellum`（编排步骤）和 `LangGraphSubAgentRuntime`（`{task_id}_react_trace.json`）已串联同一 `trace_id`。
+  - `TelemetryLogger` 在 `neural_events.jsonl` 持久化完整 `trace_id/span_id/parent_span_id`，并在 `supervisor.log` 行前缀输出 `[t:<8> s:<8><-<parent8>]`。
+  - `human_agent/core/evaluation/trace_stats.py`（纯逻辑、零 I/O）提供 `build_trace_tree`、`group_events_into_traces` 与 `summarize_traces`；`human_agent/dashboard/api/traces.py` 暴露只读 `/api/traces`、`/api/traces/by-turn`、`/api/traces/<trace_id>`；`scripts/trace_report.py` 提供 CLI 复盘报告。
+  - 前端 `RightInspector` 新增「追踪」Tab（`TraceTreePane.tsx`），展示会话聚合统计、可折叠调用树、相对时间瀑布条与节点属性明细；主对话气泡仅在悬停操作栏提供极简跳转图标。
+- **实测证据边界**：单测与前端构建结果以当次执行输出为准；真实工作区长期样本统计与浏览器端到端渲染需在实际端口与配置模型下复验。
+
+### 8.2 失败行为与旧数据兼容
+
+- **失败与恢复**：审批挂起（`SPINAL_HOLD`）与恢复（`APPROVAL_RESOLVED` → `SPINAL_RELEASED`）通过持久化在 `ChatApproval` 与 `OrganTicket` 上的 `trace_id/span_id` 续接；孤儿 `parent_span_id` 在构树时防环并挂载至根节点；`neural_events.jsonl` 仅做有界尾部读取（最多 16 MiB / 20,000 行），跳过截断或损坏行。
+- **旧数据迁移（零破坏）**：所有新增追踪字段默认值均为 `""`，旧 `conversations.db` / `brain.db` JSON 与历史 `neural_events.jsonl` 无需迁移脚本即可读取；无 `trace_id` 的历史回合自动按 `(session_id, request_id)`（或持久化 `ChatTurn`）降级构树。
+
+### 8.3 验证方式
+
+- 单测与门禁：`env -u OPENAI_API_KEY .venv/bin/python -m unittest tests/test_architecture_guardrails.py tests/test_trace_context.py -v`
+- 离线复盘：`.venv/bin/python scripts/trace_report.py data/logs/neural_events.jsonl`
+- 前端检查：`cd web && npm run typecheck && npm run build`
+

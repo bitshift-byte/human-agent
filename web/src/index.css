@@ -420,69 +420,39 @@
   border-radius: 0.375rem;
 }
 
-/* Brand Rosette Dynamic Logo Animations */
-@keyframes haSlowTurn {
-  from { transform: rotate(0deg); }
-  to { transform: rotate(360deg); }
+/* Brand Otter Dynamic Logo Animations */
+@keyframes haBrandBreathe {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+  50% {
+    transform: scale(1.06);
+    box-shadow: 0 0 10px 1px color-mix(in srgb, var(--accent-primary) 36%, transparent);
+  }
 }
 
-@keyframes haPetalWave {
-  0%, 100% { stroke-width: 10px; opacity: 0.45; }
-  50% { stroke-width: 12.5px; opacity: 1; }
+@keyframes haBrandPulse {
+  0%, 100% {
+    transform: scale(1);
+    box-shadow: 0 0 0 0 transparent;
+  }
+  45% {
+    transform: scale(1.08);
+    box-shadow: 0 0 12px 2px color-mix(in srgb, var(--accent-primary) 46%, transparent);
+  }
 }
 
-@keyframes haPetalReply {
-  0%, 100% { stroke-width: 10.5px; opacity: 0.75; }
-  45% { stroke-width: 13px; opacity: 1; }
+.ha-logo-mark[data-logo-state="thinking"] {
+  animation: haBrandBreathe 2s ease-in-out infinite;
 }
 
-@keyframes haCoreBreathe {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.2); }
-}
-
-.ha-logo-mark .ha-rosette-spin {
-  transform-box: view-box;
-  transform-origin: 60px 60px;
-}
-
-.ha-logo-mark .ha-core-node {
-  transform-box: fill-box;
-  transform-origin: center;
-}
-
-.ha-logo-mark[data-logo-state="thinking"] .ha-rosette-spin {
-  animation: haSlowTurn 10s linear infinite;
-}
-
-.ha-logo-mark[data-logo-state="thinking"] .p1 { animation: haPetalWave 1.5s ease-in-out infinite 0s; }
-.ha-logo-mark[data-logo-state="thinking"] .p2 { animation: haPetalWave 1.5s ease-in-out infinite 0.25s; }
-.ha-logo-mark[data-logo-state="thinking"] .p3 { animation: haPetalWave 1.5s ease-in-out infinite 0.5s; }
-.ha-logo-mark[data-logo-state="thinking"] .p4 { animation: haPetalWave 1.5s ease-in-out infinite 0.75s; }
-.ha-logo-mark[data-logo-state="thinking"] .p5 { animation: haPetalWave 1.5s ease-in-out infinite 1s; }
-.ha-logo-mark[data-logo-state="thinking"] .p6 { animation: haPetalWave 1.5s ease-in-out infinite 1.25s; }
-
-.ha-logo-mark[data-logo-state="replying"] .ha-rosette-spin {
-  animation: haSlowTurn 4.5s cubic-bezier(0.45, 0.05, 0.55, 0.95) infinite;
-}
-
-.ha-logo-mark[data-logo-state="replying"] .ha-core-node {
-  animation: haCoreBreathe 1s ease-in-out infinite;
-}
-
-.ha-logo-mark[data-logo-state="replying"] .p1,
-.ha-logo-mark[data-logo-state="replying"] .p3,
-.ha-logo-mark[data-logo-state="replying"] .p5 {
-  animation: haPetalReply 1s ease-in-out infinite 0s;
-}
-
-.ha-logo-mark[data-logo-state="replying"] .p2,
-.ha-logo-mark[data-logo-state="replying"] .p4,
-.ha-logo-mark[data-logo-state="replying"] .p6 {
-  animation: haPetalReply 1s ease-in-out infinite 0.5s;
+.ha-logo-mark[data-logo-state="replying"] {
+  animation: haBrandPulse 1.3s ease-in-out infinite;
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ha-logo-mark,
   .ha-logo-mark *,
   .live-scanline::after,
   .synaptic-dot-breathe,

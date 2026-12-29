@@ -6,7 +6,6 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 import time
 from collections import defaultdict
 from pathlib import Path
@@ -65,6 +64,32 @@ SLEEP_SYSTEM_PROMPT = """你是类脑智能体的「夜间睡眠复盘器（Refl
 3. 严格只输出一个符合以下结构的 JSON 对象：
 {"habits": [{"topic_key": "...", "title": "...", "trigger_cues": ["..."], "core_summary": "...", "anchor_concept_id": null, "linked_organ_id": null}]}
 """
+
+
+_SOURCE_CHARS = frozenset(
+    "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_.:/-"
+)
+
+
+def _is_valid_source(source: str) -> bool:
+    return 2 <= len(source) <= 120 and all(ch in _SOURCE_CHARS for ch in source)
+
+
+def _strip_think_tags(text: str) -> str:
+    out: list[str] = []
+    pos = 0
+    while True:
+        start = text.find("<think>", pos)
+        if start == -1:
+            out.append(text[pos:])
+            break
+        end = text.find("</think>", start + 7)
+        if end == -1:
+            out.append(text[pos:])
+            break
+        out.append(text[pos:start])
+        pos = end + 8
+    return "".join(out).strip()
 
 
 def _save_cursor(path: Path, line_number: int) -> None:
@@ -192,7 +217,7 @@ class SleepConsolidator:
         expired, removed, sources = self._proactive_store.prune(time.time())
         proposals = []
         for kind, source in sources:
-            if not re.fullmatch(r"[a-zA-Z0-9_.:/\-]{2,120}", source):
+            if not _is_valid_source(source):
                 continue
             digest = hashlib.sha256(f"{kind}:{source}".encode()).hexdigest()[:16]
             proposals.append((
@@ -308,9 +333,11 @@ class SleepConsolidator:
                 temperature=0.1,
             )
             raw_text = str(resp.choices[0].message.content or "")
-            cleaned = re.sub(r"<think>.*?</think>", "", raw_text, flags=re.DOTALL).strip()
-            m = re.search(r"(\{.*\})", cleaned, re.DOTALL)
-            parsed = SleepDistillationBatch.model_validate_json(m.group(1) if m else cleaned)
+            cleaned = _strip_think_tags(raw_text)
+            first_brace = cleaned.find("{")
+            last_brace = cleaned.rfind("}")
+            payload = cleaned[first_brace : last_brace + 1] if 0 <= first_brace < last_brace else cleaned
+            parsed = SleepDistillationBatch.model_validate_json(payload)
 
         proposals = [
             (

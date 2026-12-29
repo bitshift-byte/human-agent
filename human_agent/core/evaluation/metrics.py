@@ -49,7 +49,7 @@ def summarize(rows: list[dict]) -> dict:
     return metrics
 
 
-def _indexed(report: dict) -> dict[tuple[str, int], dict]:
+def _indexed(report: dict, *, allow_unknown: bool = False) -> dict[tuple[str, int], dict]:
     repeats = report.get("repeats")
     if (report.get("schema") != 1 or report.get("mode") not in ("offline", "live", "growth", "paired")
             or type(repeats) is not int or repeats < 1 or not report.get("source")
@@ -58,8 +58,9 @@ def _indexed(report: dict) -> dict[tuple[str, int], dict]:
     rows = {}
     for row in report["trials"]:
         key = row["id"], row["repeat"]
+        unknown = allow_unknown and "passed" in row and row["passed"] is None and row.get("first_pass") is None
         if (not isinstance(key[0], str) or not key[0] or type(key[1]) is not int or not 0 <= key[1] < repeats
-                or key in rows or type(row.get("passed")) is not bool
+                or key in rows or (not unknown and type(row.get("passed")) is not bool)
                 or (row.get("first_pass") is True and not row["passed"])):
             raise ValueError("Invalid or duplicate trial")
         for name in TARGETS:
@@ -89,8 +90,12 @@ def _interval(deltas: list[float]) -> list[float] | None:
     return [estimates[24], estimates[974]]
 
 
-def compare(baseline: dict, current: dict, *, approved: bool = False) -> dict[str, Any]:
-    before, after = _indexed(baseline), _indexed(current)
+def compare(baseline: dict, current: dict, *, approved: bool = False,
+            additional_metrics: tuple[str, ...] = (), allow_unknown: bool = False) -> dict[str, Any]:
+    if approved and allow_unknown:
+        raise ValueError("Release comparisons require complete verdicts")
+    before = _indexed(baseline, allow_unknown=allow_unknown)
+    after = _indexed(current, allow_unknown=allow_unknown)
     if before.keys() != after.keys() or any(
         baseline[field] != current[field] for field in ("mode", "controls", "repeats")
     ):
@@ -99,7 +104,7 @@ def compare(baseline: dict, current: dict, *, approved: bool = False) -> dict[st
         "independent_tasks": len(before) // current["repeats"], "paired_runs": len(before),
         "baseline_source": baseline["source"], "metrics": {},
     }
-    for name in ("passed", *TARGETS):
+    for name in ("passed", *TARGETS, *additional_metrics):
         groups: dict[str, list[tuple[float, float]]] = defaultdict(list)
         for key in sorted(before):
             left, right = before[key].get(name), after[key].get(name)

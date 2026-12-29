@@ -1,6 +1,5 @@
 """A command receipt from a sandbox, independent of execution backend."""
 
-import re
 import shlex
 from typing import NotRequired, TypedDict
 
@@ -14,7 +13,28 @@ class CommandArtifact(TypedDict):
     timed_out: NotRequired[bool]
 
 
-_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=[^\s;&|`$<>]*$")
+_ENV_KEY_FIRST = frozenset("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ_")
+_ENV_KEY_REST = _ENV_KEY_FIRST | frozenset("0123456789")
+_ENV_VAL_FORBIDDEN = frozenset(";&|`$<>")
+_SHELL_META = frozenset(";&|<>\n`")
+
+
+def _is_env_assign(token: str) -> bool:
+    key, sep, value = token.partition("=")
+    if not sep or not key or key[0] not in _ENV_KEY_FIRST:
+        return False
+    if any(ch not in _ENV_KEY_REST for ch in key[1:]):
+        return False
+    return not any(ch.isspace() or ch in _ENV_VAL_FORBIDDEN for ch in value)
+
+
+def _is_python_executable(name: str) -> bool:
+    if name in ("python", "python3"):
+        return True
+    if name.startswith("python3."):
+        minor = name[8:]
+        return bool(minor) and minor.isascii() and minor.isdecimal()
+    return False
 
 
 def strip_env_prefix(parts: list[str]) -> list[str]:
@@ -22,13 +42,13 @@ def strip_env_prefix(parts: list[str]) -> list[str]:
     idx = 0
     if idx < len(parts) and parts[idx] == "env":
         idx += 1
-    while idx < len(parts) and _ENV_ASSIGN_RE.fullmatch(parts[idx]):
+    while idx < len(parts) and _is_env_assign(parts[idx]):
         idx += 1
     return parts[idx:]
 
 
 def is_test_command(command: str) -> bool:
-    if re.search(r"[;&|<>\n`]|\$\(", command):
+    if any(ch in _SHELL_META for ch in command) or "$(" in command:
         return False
     try:
         parts = shlex.split(command)
@@ -42,7 +62,7 @@ def is_test_command(command: str) -> bool:
         return False
     return (
         parts[0] == "pytest"
-        or (re.fullmatch(r"python(?:3(?:\.\d+)?)?", parts[0]) is not None
+        or (_is_python_executable(parts[0])
             and parts[1:3] in (["-m", "unittest"], ["-m", "pytest"]))
         or parts[:2] in (["npm", "test"], ["pnpm", "test"], ["yarn", "test"], ["go", "test"], ["cargo", "test"])
     )

@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import hashlib
 import json
-import re
 from collections.abc import Callable, Collection
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -205,16 +204,17 @@ class SQLiteOrganRecordStore:
                    DO UPDATE SET digest = excluded.digest""", (organ_id, fingerprint),
             )
             lines = [line.strip() for line in raw.decode("utf-8", "replace").splitlines() if line.strip()]
-            if not row and not any(re.match(r"(?:触发词|定位)[：:]", line) for line in lines):
+            if not row and not any(line.startswith(("触发词：", "触发词:", "定位：", "定位:")) for line in lines):
                 return
             current = self.graph.get_neuron(organ_id)
             if not current:
                 return
-            body = [line for line in lines if not line.startswith("#") and not re.match(r"触发词[：:]", line)]
+            body = [line for line in lines if not line.startswith("#") and not line.startswith(("触发词：", "触发词:"))]
             summary = " ".join(body)[:240]
-            triggers = [re.split(r"[：:]", line, maxsplit=1)[1].strip() for line in lines if re.match(r"触发词[：:]", line)]
+            triggers = [line[4:].strip() for line in lines if line.startswith(("触发词：", "触发词:"))]
             tags = organ_task_tags(" ".join([*triggers, summary]))
-            cues = [CLI_ORGAN_LABELS[organ_id], *(cue.strip()[:70] for cue in re.split(r"[，、,]", "，".join(triggers)) if cue.strip())]
+            cue_parts = "，".join(triggers).replace("、", ",").replace("，", ",").split(",")
+            cues = [CLI_ORGAN_LABELS[organ_id], *(cue.strip()[:70] for cue in cue_parts if cue.strip())]
             if len(cues) == 1:
                 cues.extend(ORGAN_TASK_CUES[tag][0] for tag in tags)
             self._lock_profile(organ_id, tags[0] if tags else None)

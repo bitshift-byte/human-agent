@@ -752,6 +752,10 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
                     if any("已读取材料" in task["activity"] for task in turn["tasks"]):
                         break
                 self.assertEqual(turn["request_id"], "same-id")
+                running = (await client.get("/api/state?session_id=owner")).json()["status"]["brain_state"]
+                self.assertEqual(running["phase"], "running")
+                self.assertEqual(running["root"], turn["tasks"][0]["task_id"])
+                self.assertEqual(running["pending"][0]["root"], running["root"])
             await self.send(client, "other", "你好")
             release.set()
             async with asyncio.timeout(5):
@@ -762,6 +766,9 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
                 snapshot = await next_event(lines, "snapshot")
                 hold = snapshot["turns"][0]["approvals"][0]
                 self.assertEqual(hold["status"], "pending")
+                held = (await client.get("/api/state?session_id=owner")).json()["status"]["brain_state"]
+                self.assertEqual(held["phase"], "held")
+                self.assertEqual(held["pending"][0]["phase"], "held")
                 approval = {"task_id": hold["task_id"], "approved": False}
                 self.assertEqual((await client.post("/api/approve", json={**approval, "session_id": "other"})).status_code, 409)
                 self.assertEqual((await client.post("/api/approve", json={**approval, "session_id": "owner"})).status_code, 200)
@@ -773,6 +780,14 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
                 task_id = turn["tasks"][0]["task_id"]
                 self.assertEqual(turn["tasks"][0]["artifact_paths"], ["report.md"])
             await bundle.bus.drain_until_idle()
+            refreshed = (await client.get("/api/state?session_id=owner")).json()["status"]["brain_state"]
+            self.assertEqual(refreshed["phase"], "completed")
+            self.assertEqual(refreshed["outcome"], "unknown")
+            self.assertIsNone(refreshed["first_pass"])
+            self.assertEqual(refreshed["pending"], [])
+            separate = (await client.get("/api/state?session_id=other")).json()["status"]["brain_state"]
+            self.assertEqual(separate["phase"], "answered")
+            self.assertFalse(separate["root"])
             other, = await self.turns(client, "other")
             self.assertEqual(other["tasks"], [])
             self.assertEqual(other["approvals"], [])
