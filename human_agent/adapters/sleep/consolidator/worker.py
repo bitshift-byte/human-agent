@@ -36,6 +36,7 @@ from human_agent.contracts import (
     utc_now_iso,
 )
 from human_agent.core.bus import NerveBus
+from human_agent.core.memory import HippocampalMemoryEngine
 from human_agent.core.plasticity import SynapticPlasticity
 from human_agent.ports import ConversationStore, GraphStore, ProactiveStore
 
@@ -119,9 +120,11 @@ class SleepConsolidator:
         context_precompiler: SleepContextPrecompiler | None = None,
         proactive_store: ProactiveStore | None = None,
         conversations: ConversationStore | None = None,
+        memory_engine: HippocampalMemoryEngine | None = None,
     ) -> None:
         self._sleep_lock = asyncio.Lock()
         self._conversations = conversations
+        self._memory_engine = memory_engine
         self._store = store
         self._bus = bus
         self._logs_dir = logs_dir
@@ -188,6 +191,10 @@ class SleepConsolidator:
             if self._context_precompiler is not None:
                 _, precompiled_facts = await asyncio.to_thread(self._context_precompiler.run)
 
+            umg_stats: dict[str, int] = {}
+            if self._memory_engine is not None:
+                umg_stats = await asyncio.to_thread(self._memory_engine.consolidate)
+
             return self._run_structural_hygiene(
                 new_habit_ids | proactive_habits,
                 scheduled_night=scheduled_night,
@@ -195,6 +202,7 @@ class SleepConsolidator:
                 skill_drafts_created=skill_drafts_created,
                 precompiled_facts=precompiled_facts,
                 proactive_summary=proactive_summary,
+                umg_stats=umg_stats,
             )
 
     def run_sleep_cycle(self) -> SleepReport:
@@ -203,12 +211,14 @@ class SleepConsolidator:
         skill_drafts_created = len(self._skill_distiller.run()) if self._skill_distiller else 0
         precompiled_facts = self._context_precompiler.run()[1] if self._context_precompiler else 0
         proactive_summary, proactive_habits = self._consolidate_observations(None)
+        umg_stats = self._memory_engine.consolidate() if self._memory_engine is not None else {}
         return self._run_structural_hygiene(
             proactive_habits,
             organ_changes=changes,
             skill_drafts_created=skill_drafts_created,
             precompiled_facts=precompiled_facts,
             proactive_summary=proactive_summary,
+            umg_stats=umg_stats,
         )
 
     def _consolidate_observations(self, night: str | None) -> tuple[str, set[str]]:
@@ -364,12 +374,14 @@ class SleepConsolidator:
         skill_drafts_created: int = 0,
         precompiled_facts: int = 0,
         proactive_summary: str = "",
+        umg_stats: dict[str, int] | None = None,
     ) -> SleepReport:
-        distilled_count = len(new_habit_ids)
+        umg = umg_stats or {}
+        distilled_count = len(new_habit_ids) + int(umg.get("distilled_habits", 0))
         now = utc_now_iso()
         merged_count = 0
-        decayed_count = 0
-        pruned_count = 0
+        decayed_count = int(umg.get("decayed_edges", 0))
+        pruned_count = int(umg.get("pruned_edges", 0))
 
         # A quiet night says nothing about an explicit preference or an unclassified legacy rule.
         neurons = self._store.list_neurons()
@@ -425,9 +437,13 @@ class SleepConsolidator:
             pruned_count += len(expired)
 
         summary = (
-            f"夜间深度睡眠整理完成：从白天日志复盘提炼新试用期经验 {distilled_count} 条，"
-            f"合并同类习惯 {merged_count} 项，衰减未验证细虚线 {decayed_count} 根，剪除废线 {pruned_count} 根。"
+            f"夜间深度睡眠整理完成：提炼新试用期经验 {distilled_count} 条，"
+            f"合并同类习惯 {merged_count} 项，衰减未验证弱突触 {decayed_count} 根，剪除废线 {pruned_count} 根。"
         )
+        if umg.get("bridge_edges_created"):
+            summary += f"补齐跨天桥接边 {umg['bridge_edges_created']} 条。"
+        if umg.get("reinforced_episodes"):
+            summary += f"加固高频记忆 {umg['reinforced_episodes']} 条。"
         if organ_changes:
             summary += f"已整理 {len(organ_changes)} 项专员战绩与协作记录。"
         lifecycle = self._dynamic_organ_sleep.run(scheduled_night) if self._dynamic_organ_sleep else []

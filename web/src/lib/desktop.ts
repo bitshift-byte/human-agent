@@ -1,3 +1,4 @@
+import { isSessionId } from "@/lib/identifiers";
 declare global {
   interface Window {
     __HUMAN_AGENT_DESKTOP__?: { readonly token: string };
@@ -60,7 +61,6 @@ export interface DesktopApprovalLink {
   approvalId: string;
 }
 
-const ID = /^[a-zA-Z0-9_-]{1,64}$/;
 
 export function readDesktopApprovalLink(
   fields?: { session_id?: unknown; approval_id?: unknown },
@@ -69,9 +69,9 @@ export function readDesktopApprovalLink(
   const query = fields ? null : new URLSearchParams(window.location.search);
   const approvalId = fields?.approval_id ?? query?.get("approval_id");
   const sessionId = fields?.session_id ?? query?.get("session_id") ?? query?.get("session");
-  if (typeof approvalId !== "string" || !ID.test(approvalId)) return null;
+  if (typeof approvalId !== "string" || !isSessionId(approvalId)) return null;
   return {
     approvalId,
-    sessionId: typeof sessionId === "string" && ID.test(sessionId) ? sessionId : null,
+    sessionId: typeof sessionId === "string" && isSessionId(sessionId) ? sessionId : null,
   };
 }

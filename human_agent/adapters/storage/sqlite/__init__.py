@@ -8,6 +8,7 @@ from .proactive import SQLiteProactiveStore
 from .dynamic_organs import SQLiteDynamicOrganStore
 from .shadow import SQLiteShadowStore
 from .store import SQLiteGraphStore
+from .unified_migration import migrate_into_unified_graph
 
 __all__ = [
     "SQLiteGraphStore",
@@ -19,4 +20,5 @@ __all__ = [
     "SQLiteShadowStore",
     "seed_starter_brain",
     "wire_default_organ_synapses",
+    "migrate_into_unified_graph",
 ]

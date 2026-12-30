@@ -174,7 +174,7 @@ class MemoryEvidenceTest(MemoryFixture):
             self.ingest(f"后续材料 {i}。" * 350)
         bundle = self.ask("前端和项目规范", topic="old")
         self.assertNotIn("BLUE_MARK", str(bundle.working_state.constraints))
-        self.assertNotIn("BLUE_MARK", str(bundle.working_state.compacted_milestones))
+        self.assertNotIn("BLUE_MARK", str(bundle.recent_episodes))
         self.assertNotIn(source.episode_id, str(bundle.working_state.decisions))
         self.assertFalse(bundle.active_facts)
 

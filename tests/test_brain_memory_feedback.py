@@ -24,7 +24,7 @@ class FactIntentTests(unittest.TestCase):
     def setUp(self):
         self.store = SQLiteMemoryStore(":memory:")
         self.addCleanup(self.store.close)
-        self.engine = HippocampalMemoryEngine(self.store, HybridEmbeddingProvider(), zone_e_budget=400)
+        self.engine = HippocampalMemoryEngine(self.store, HybridEmbeddingProvider())
 
     def test_only_confirmed_choices_replace_facts_even_after_compaction(self):
         questions = [
@@ -43,7 +43,9 @@ class FactIntentTests(unittest.TestCase):
         self.assertEqual([f.dst_id for f in self.engine.query_facts(limit=300) if f.relation.startswith("uses_")],
                          ["choice:postgres"])
         state = self.store.get_topic_state("t")
-        self.assertGreater(state.last_compacted_seq, 0)
+        bundle = self.engine.assemble_consciousness_frame(session_id="s", topic_id="t", query="当前数据库方案是什么？")
+        self.assertLessEqual(len(bundle.hot_turns), 4)
+        self.assertLessEqual(bundle.budget.used_total, 2500)
         self.assertTrue(state.decisions)
         self.assertTrue(all("PostgreSQL" in d["text"] for d in state.decisions))
         self.engine.ingest_episode(session_id="s", topic_id="t", sequence=len(questions) + 2,

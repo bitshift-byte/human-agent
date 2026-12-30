@@ -123,7 +123,7 @@ class ExperienceLedger:
             return "unknown"
         if audit:
             status = audit.get("outcome")
-            checks = audit.get("checks") or []
+            checks = [c for c in (audit.get("checks") or []) if c.get("severity") != "soft"]
             if (audit.get("legacy") or not checks or any(
                     c.get("key") in {"source", "publication"} and c.get("status") != "passed"
                     for c in checks)):
@@ -155,14 +155,14 @@ class ExperienceLedger:
     def summarize(row, audit, outcome):
         prediction = row.get("prediction") or {}
         attempts = row.get("attempts", [])
-        initial = audit.get("first_checks") or audit.get("checks", [])
+        initial = [c for c in (audit.get("first_checks") or audit.get("checks", [])) if c.get("severity") != "soft"]
         failures = sorted({c["key"] for c in initial
                            if c.get("key") and c.get("status") == "failed"})
         if row.get("round", 0):
             # A late attempt cannot tell us which checks the original draft failed.
             failures = attempts[0].get("failed_checks", []) if len(attempts) > 1 else []
         passed = sorted({c["key"] for c in audit.get("checks", [])
-                         if c.get("key") and c.get("status") == "passed"})
+                         if c.get("severity") != "soft" and c.get("key") and c.get("status") == "passed"})
         rework = bool(row.get("round") or audit.get("corrected") or audit.get("repair_count"))
         repairs = audit.get("repair_count", 0)
         rework_count = row.get("round", 0) + repairs if (

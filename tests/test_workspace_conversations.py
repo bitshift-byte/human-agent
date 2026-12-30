@@ -250,7 +250,7 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
             self.assertNotIn("GINKGO7436", str(memory.list_edges(include_historical=True)))
             self.assertNotIn("GINKGO7436", str(bundle.brain._context("kept").desktop.export_state()))
             self.assertNotIn("GINKGO7436", str(bundle.brain.get_latest_memory_context("kept")))
-            with closing(sqlite3.connect(self.workspace / "data/memory.db")) as db:
+            with closing(sqlite3.connect(self.workspace / "data/brain.db")) as db:
                 saved = db.execute("SELECT user_text FROM memory_episodes WHERE episode_id = ?", (eid,)).fetchone()
                 self.assertEqual(saved, ("GINKGO7436 shared.py",))
             fresh = bundle.brain.memory_engine.record_fact(
@@ -446,6 +446,7 @@ class WorkspaceConversationsTest(unittest.IsolatedAsyncioTestCase):
                     if completed["tasks"][0]["status"] == "completed":
                         break
                 self.assertEqual(completed["tasks"][0]["final_text"], message["text"])
+                self.assertEqual(completed["tasks"][0]["acceptance"]["outcome"], "unknown")
                 await self.create(client, "after-stream")
                 pending_names = []
                 async with asyncio.timeout(5):

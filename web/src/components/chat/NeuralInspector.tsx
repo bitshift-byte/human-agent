@@ -28,18 +28,17 @@ const TYPE_LABELS: Record<string, string> = {
   peer: "同伴",
 };
 
-const EPOCH_MODE_LABELS: Record<string, string> = {
-  on: "锯齿免压缩",
-  shadow: "影子对照",
-  off: "传统窗口",
+const NODE_KIND_LABELS: Record<string, string> = {
+  episode: "经历",
+  fact: "事实",
+  habit: "习惯",
+  actor: "专员/同伴",
 };
 
-const EPOCH_EVENT_LABELS: Record<string, string> = {
-  cold_start: "冷启动",
-  topic_switch: "话题切换",
-  revise_goal: "目标修订",
-  high_water_reset: "高水位重置",
-  append: "增量追加",
+const EMBEDDING_BACKEND_LABELS: Record<string, string> = {
+  openai_compat: "双语语义 API",
+  local_onnx: "本地 ONNX",
+  degraded_hash: "降级词袋（未配向量模型）",
 };
 
 function formatAgeHours(hours: number): string {
@@ -68,11 +67,10 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
   const [newConstraint, setNewConstraint] = useState("");
   const [newRejectedOption, setNewRejectedOption] = useState("");
   const [showHistoricalFacts, setShowHistoricalFacts] = useState(false);
-  const [showOmittedIndex, setShowOmittedIndex] = useState(false);
   const [showDirectory, setShowDirectory] = useState(false);
   const [inspectedEpisode, setInspectedEpisode] = useState<MemoryEpisodeDetail | null>(null);
-  const storeEpochMode = useNeuralStore((s) => s.contextEpochMode);
-  const storeContextWindow = useNeuralStore((s) => s.contextWindow);
+  const storeFramePolicy = useNeuralStore((s) => s.framePolicy);
+  const storeUnifiedStats = useNeuralStore((s) => s.unifiedGraphStats);
   const storeFunnel = useNeuralStore((s) => s.latestMemoryFunnel);
 
   useEffect(() => {
@@ -81,35 +79,27 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
 
   const mc = latestDesktop?.memory_context ?? memoryContext;
   const ws = mc?.working_state;
-  const budget = mc?.budget;
+  const frame = latestDesktop?.consciousness_frame ?? mc?.consciousness_frame ?? null;
+  const frameBudget = frame?.budget ?? null;
+  const associativeNodes = frame?.associative_nodes ?? [];
+  const activeInvariants = frame?.active_invariants ?? [];
   const recentEpisodes = mc?.recent_episodes ?? [];
   const activeFacts = mc?.active_facts ?? [];
-  const historicalFacts = mc?.historical_facts ?? [];
+  const historicalFacts = mc?.historical_facts ?? frame?.historical_facts ?? [];
   const litNodes = latestTrace?.top_nodes ?? [];
-  const epoch = latestDesktop?.context_epoch ?? mc?.context_epoch ?? null;
-  const epochMode = mc?.context_epoch_mode ?? storeEpochMode;
-  const ctxWindow = mc?.context_window ?? storeContextWindow;
-  const omittedIndex =
-    (latestDesktop?.omitted_index && latestDesktop.omitted_index.length > 0)
-      ? latestDesktop.omitted_index
-      : (mc?.omitted_index ?? epoch?.omitted_index ?? []);
-  const foldedCount = (mc?.folded_episode_ids ?? epoch?.folded_episode_ids ?? []).length;
+  const framePolicy = mc?.frame_policy ?? storeFramePolicy;
+  const unifiedStats = mc?.unified_graph ?? storeUnifiedStats;
+  const embStatus = frame?.embedding_status;
   const funnel = (mc?.funnel && Object.keys(mc.funnel).length > 0 ? mc.funnel : storeFunnel) ?? {};
   const otherTopics = latestDesktop?.other_topics ?? mc?.desktop_context?.other_topics ?? [];
   const recentSessions = latestDesktop?.recent_sessions ?? mc?.desktop_context?.recent_sessions ?? [];
   const recalledNotes = latestDesktop?.recalled_notes ?? mc?.desktop_context?.recalled_notes ?? [];
 
-  const totalLimit = budget?.total_limit || 16000;
-  const usedTotal = budget?.used_total || 0;
-  const zoneAPct = budget ? Math.round(((budget.zone_a_tokens ?? 0) / totalLimit) * 100) : 0;
-  const zoneBPct = budget ? Math.round((budget.zone_b_tokens / totalLimit) * 100) : 0;
-  const zoneCPct = budget ? Math.round((budget.zone_c_tokens / totalLimit) * 100) : 0;
-  const zoneDPct = budget ? Math.round((budget.zone_d_tokens / totalLimit) * 100) : 0;
-  const zoneEPct = budget ? Math.round((budget.zone_e_tokens / totalLimit) * 100) : 0;
-  const epochCeiling = epoch?.high_water || ctxWindow?.high_water || 0;
-  const epochBaseline = epoch?.base_budget || ctxWindow?.base_budget || 0;
-  const epochUsedPct = epoch && epochCeiling > 0 ? Math.min(100, Math.round((epoch.estimated_tokens / epochCeiling) * 100)) : 0;
-  const epochBasePct = epochCeiling > 0 ? Math.min(100, Math.round((epochBaseline / epochCeiling) * 100)) : 0;
+  const targetTokens = frameBudget?.target_tokens || framePolicy?.target_frame_tokens || 2000;
+  const usedTotal = frameBudget?.used_total ?? mc?.budget?.used_total ?? 0;
+  const echoicPct = frameBudget ? Math.min(100, Math.round((frameBudget.echoic_tokens / targetTokens) * 100)) : 0;
+  const assocPct = frameBudget ? Math.min(100, Math.round((frameBudget.associative_tokens / targetTokens) * 100)) : 0;
+  const invPct = frameBudget ? Math.min(100, Math.round((frameBudget.invariants_tokens / targetTokens) * 100)) : 0;
 
   const openEpisodeDetail = async (episodeId: string) => {
     const cleanId = episodeId.replace(/^mem:\/\/ep\//, "");
@@ -119,76 +109,63 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
 
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col overflow-y-auto overscroll-contain text-xs">
-      {/* Section 1: Context Token Budget Gauge */}
+      {/* Section 1: V3.0 「1 + 1 + 1」 Consciousness Frame Gauge */}
       <div className="space-y-2.5 border-b border-[var(--border-subtle)] p-4">
         <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-1">
-          <span className="text-[13px] font-semibold text-[var(--fg-primary)]">上下文水位</span>
+          <span className="text-[13px] font-semibold text-[var(--fg-primary)]">「1+1+1」极简意识帧</span>
           <span className="font-mono text-xs tabular-nums text-[var(--fg-muted)]">
-            {budget
-              ? `${(usedTotal / 1000).toFixed(1)}k / ${(totalLimit / 1000).toFixed(0)}k tok · ${mc?.assembly_ms?.toFixed(0) ?? 0}ms`
-              : `共 ${neurons.length} 条记忆`}
+            {frameBudget
+              ? `${(usedTotal / 1000).toFixed(2)}k / ${(targetTokens / 1000).toFixed(1)}k tok · ${frame?.assembly_ms?.toFixed(0) ?? 0}ms`
+              : `统一图谱 ${unifiedStats?.total_nodes ?? neurons.length} 节点`}
           </span>
         </div>
 
         <div className="space-y-2.5">
-          {budget ? (
+          {frameBudget ? (
             <>
               <div className="flex h-2 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-                {(budget.zone_a_tokens ?? 0) > 0 && (
-                  <div
-                    className="h-full bg-[var(--fg-muted)]"
-                    style={{ width: `${Math.max(1, zoneAPct)}%` }}
-                    title={`系统基线：${budget.zone_a_tokens} tok`}
-                  />
-                )}
                 <div
-                  className="h-full bg-[var(--accent-primary-container)]"
-                  style={{ width: `${Math.max(2, zoneBPct)}%` }}
-                  title={`任务记忆卡：${budget.zone_b_tokens} tok`}
+                  className="h-full bg-[var(--status-warn)]"
+                  style={{ width: `${Math.max(2, echoicPct)}%` }}
+                  title={`层1·当下回声（1-2轮）：${frameBudget.echoic_tokens} / ${frameBudget.echoic_cap} tok`}
                 />
                 <div
-                  className="h-full bg-[var(--accent-tertiary)]"
-                  style={{ width: `${zoneCPct}%` }}
-                  title={`近 3 天关联背景：${budget.zone_c_tokens} tok`}
+                  className="h-full bg-[var(--accent-primary)]"
+                  style={{ width: `${Math.max(2, assocPct)}%` }}
+                  title={`层2·双通道联想子图：${frameBudget.associative_tokens} / ${frameBudget.associative_cap} tok`}
                 />
                 <div
                   className="h-full bg-[var(--status-ok)]"
-                  style={{ width: `${zoneDPct}%` }}
-                  title={`长期有效规则：${budget.zone_d_tokens} tok`}
-                />
-                <div
-                  className="h-full bg-[var(--status-warn)]"
-                  style={{ width: `${zoneEPct}%` }}
-                  title={`当前热对话：${budget.zone_e_tokens} tok`}
+                  style={{ width: `${Math.max(2, invPct)}%` }}
+                  title={`层3·硬约束钉死区：${frameBudget.invariants_tokens} / ${frameBudget.invariants_cap} tok`}
                 />
               </div>
               <div className="flex flex-wrap gap-x-3 gap-y-1 text-[11px] tabular-nums text-[var(--fg-secondary)]">
-                {(budget.zone_a_tokens ?? 0) > 0 && (
-                  <span className="inline-flex items-center gap-1.5">
-                    <span className="size-2 rounded-full bg-[var(--fg-muted)]" />
-                    基线 {budget.zone_a_tokens}
-                  </span>
-                )}
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="size-2 rounded-full bg-[var(--accent-primary-container)]" />
-                  记忆卡 {budget.zone_b_tokens}
+                  <span className="size-2 rounded-full bg-[var(--status-warn)]" />
+                  回声 {frameBudget.echoic_tokens} tok（{frame?.echoic?.recent_turns?.length ?? 0} 条）
                 </span>
                 <span className="inline-flex items-center gap-1.5">
-                  <span className="size-2 rounded-full bg-[var(--accent-tertiary)]" />
-                  近3天 {budget.zone_c_tokens}
+                  <span className="size-2 rounded-full bg-[var(--accent-primary)]" />
+                  联想 {frameBudget.associative_tokens} tok（{associativeNodes.length} 节点）
                 </span>
                 <span className="inline-flex items-center gap-1.5">
                   <span className="size-2 rounded-full bg-[var(--status-ok)]" />
-                  规则 {budget.zone_d_tokens}
-                </span>
-                <span className="inline-flex items-center gap-1.5">
-                  <span className="size-2 rounded-full bg-[var(--status-warn)]" />
-                  热对话 {mc?.hot_turns?.length ?? 0} 条
+                  钉死 {frameBudget.invariants_tokens} tok（{activeInvariants.length} 条）
                 </span>
               </div>
+              {embStatus && (
+                <div className="flex flex-wrap items-center justify-between gap-1.5 rounded-lg bg-[var(--bg-sidebar)] px-2.5 py-1.5 text-[10.5px]">
+                  <span className="text-[var(--fg-muted)]">语义向量引擎</span>
+                  <span className={embStatus.degraded ? "font-medium text-[var(--status-warn)]" : "font-medium text-[var(--status-ok)]"}>
+                    {EMBEDDING_BACKEND_LABELS[embStatus.backend] ?? embStatus.backend}
+                    {embStatus.model ? ` · ${embStatus.model}` : ""}
+                  </span>
+                </div>
+              )}
               {Object.keys(funnel).length > 0 && (
                 <div className="flex flex-wrap gap-x-2.5 gap-y-1 rounded-lg bg-[var(--bg-sidebar)] px-2.5 py-1.5 font-mono text-[10px] tabular-nums text-[var(--fg-muted)]">
-                  <span className="text-[var(--fg-secondary)]">召回漏斗</span>
+                  <span className="text-[var(--fg-secondary)]">联想漏斗</span>
                   {Object.entries(funnel).map(([k, v]) => (
                     <span key={k}>
                       {k}={v}
@@ -199,103 +176,61 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
             </>
           ) : (
             <p className="rounded-xl bg-[var(--bg-sidebar)] p-3 text-xs text-[var(--fg-muted)]">
-              发送一条消息后，将按 Token 预算自动装配任务记忆卡、近 72 小时同话题背景与热对话原文。
+              发送一条消息后，大脑将实时拼装恒定 ~2K Token 意识帧（当下回声 + 全联想激活子图 + 硬约束钉死区）。
             </p>
           )}
         </div>
       </div>
 
-      {/* Section 1.5: Sawtooth Context Epoch & Omitted Index */}
+      {/* Section 1.5: Associative Activated Subgraph (Unified 4-Node View) */}
       <div className="space-y-2 border-b border-[var(--border-subtle)] px-4 py-3">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <span className="text-[12.5px] font-semibold text-[var(--fg-primary)]">上下文纪元</span>
+          <span className="text-[12.5px] font-semibold text-[var(--fg-primary)]">全联想激活子图（跨会话/跨天/跨人脉）</span>
           <span className="rounded-full border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] px-2 py-0.5 text-[10px] font-medium text-[var(--fg-secondary)]">
-            {EPOCH_MODE_LABELS[epochMode] ?? epochMode}
+            {associativeNodes.length} 颗激活
           </span>
         </div>
-        {epoch ? (
-          <div className="space-y-2 rounded-xl bg-[var(--bg-sidebar)] p-2.5 text-[11px]">
-            <div className="flex flex-wrap items-center justify-between gap-1.5 font-mono text-[10px] text-[var(--fg-muted)]">
-              <span className="text-[var(--fg-primary)]">
-                {EPOCH_EVENT_LABELS[epoch.epoch_event] ?? epoch.epoch_event}
-              </span>
-              <span>{epoch.epoch_id}</span>
-            </div>
-            <div className="relative h-2 w-full overflow-hidden rounded-full bg-[var(--bg-elevated)]">
-              <div
-                className="h-full rounded-full bg-[var(--accent-primary)] transition-all"
-                style={{ width: `${epochUsedPct}%` }}
-                title={`当前估计：${epoch.estimated_tokens} tok`}
-              />
-              {epochBasePct > 0 && (
-                <div
-                  className="absolute inset-y-0 w-0.5 bg-[var(--status-ok)]"
-                  style={{ left: `${epochBasePct}%` }}
-                  title={`基线预算：${epochBaseline} tok`}
-                />
-              )}
-            </div>
-            <div className="flex flex-wrap items-center justify-between gap-x-2 gap-y-0.5 font-mono text-[10px] tabular-nums text-[var(--fg-secondary)]">
-              <span>当前 {(epoch.estimated_tokens / 1000).toFixed(1)}k</span>
-              <span>基线 {(epochBaseline / 1000).toFixed(1)}k</span>
-              <span>高水位 {(epochCeiling / 1000).toFixed(1)}k</span>
-            </div>
-            {(omittedIndex.length > 0 || foldedCount > 0) && (
-              <div className="border-t border-[var(--border-subtle)] pt-1.5">
-                <button
-                  type="button"
-                  onClick={() => setShowOmittedIndex((v) => !v)}
-                  className="inline-flex cursor-pointer items-center gap-1 text-[11px] text-[var(--fg-secondary)] hover:text-[var(--fg-primary)]"
-                >
-                  {showOmittedIndex ? <ChevronDown className="size-3" /> : <ChevronRight className="size-3" />}
-                  <span>
-                    已折叠/省略索引（{omittedIndex.length} 条{foldedCount > 0 ? ` · 折叠情景 ${foldedCount}` : ""}）
+        {associativeNodes.length > 0 ? (
+          <ul className="space-y-1.5">
+            {associativeNodes.map((item) => (
+              <li
+                key={item.node_id}
+                className="rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-sidebar)] p-2.5 text-[11px] space-y-1"
+              >
+                <div className="flex items-center justify-between gap-2">
+                  <span className="inline-flex items-center gap-1.5 font-semibold text-[var(--fg-primary)] truncate">
+                    <span className="rounded bg-[var(--bg-elevated)] px-1.5 py-0.5 text-[10px] font-medium text-[var(--accent-primary)]">
+                      {NODE_KIND_LABELS[item.node_kind] ?? item.node_kind}
+                    </span>
+                    <span className="truncate">{item.title}</span>
                   </span>
-                </button>
-                {showOmittedIndex && omittedIndex.length > 0 && (
-                  <ul className="mt-1.5 space-y-1">
-                    {omittedIndex.map((item, idx) => (
-                      <li key={`${item.episode_id}-${idx}`}>
-                        <button
-                          type="button"
-                          onClick={() => void openEpisodeDetail(item.episode_id)}
-                          className="w-full cursor-pointer rounded-md border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-2 py-1 text-left transition hover:border-[var(--accent-primary)]"
-                        >
-                          <div className="truncate font-mono text-[10px] text-[var(--accent-neural)]">
-                            mem://ep/{item.episode_id}
-                            {item.age_hours != null ? ` · ${formatAgeHours(item.age_hours)}` : ""}
-                          </div>
-                          {(item.label || item.title || item.summary) && (
-                            <div className="line-clamp-1 text-[11px] text-[var(--fg-secondary)]">
-                              {item.label || item.title || item.summary}
-                            </div>
-                          )}
-                          {item.artifact_paths && item.artifact_paths.length > 0 && (
-                            <div className="mt-0.5 flex flex-wrap gap-1">
-                              {item.artifact_paths.slice(0, 3).map((p) => (
-                                <span
-                                  key={p}
-                                  className="inline-flex items-center gap-0.5 rounded bg-[var(--bg-elevated)] px-1 py-0.5 font-mono text-[9px] text-[var(--fg-muted)]"
-                                >
-                                  <FileCode2 className="size-2.5 text-[var(--accent-neural)]" />
-                                  {p}
-                                </span>
-                              ))}
-                            </div>
-                          )}
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                )}
-              </div>
-            )}
-          </div>
+                  <span className="shrink-0 font-mono text-[10px] tabular-nums text-[var(--fg-muted)]">
+                    分 {item.score.toFixed(2)} · 信 {item.credit_weight.toFixed(2)}
+                  </span>
+                </div>
+                <p className="line-clamp-2 text-[11px] leading-relaxed text-[var(--fg-secondary)]">
+                  {item.summary}
+                </p>
+                <div className="flex flex-wrap items-center justify-between gap-1.5 text-[10px] text-[var(--fg-muted)]">
+                  <span>{item.reason}{item.node_kind === "episode" ? ` · ${formatAgeHours(item.age_hours)}` : ""}</span>
+                  {item.pointer_uri && item.pointer_uri.startsWith("mem://ep/") && (
+                    <button
+                      type="button"
+                      onClick={() => void openEpisodeDetail(item.pointer_uri)}
+                      className="font-mono text-[10px] text-[var(--accent-neural)] hover:underline cursor-pointer"
+                    >
+                      展开原文 {item.pointer_uri}
+                    </button>
+                  )}
+                </div>
+              </li>
+            ))}
+          </ul>
         ) : (
           <p className="text-[11px] text-[var(--fg-muted)]">
-            {ctxWindow
-              ? `窗口上限 ${(ctxWindow.model_window / 1000).toFixed(0)}k · 基线 ${(ctxWindow.base_budget / 1000).toFixed(1)}k · 高水位 ${(ctxWindow.high_water / 1000).toFixed(1)}k`
-              : "发送消息后将记录锯齿形纪元与高水位重置状态。"}
+            {unifiedStats
+              ? `统一图谱当前沉淀 ${unifiedStats.total_nodes} 颗节点、${unifiedStats.total_edges} 条突触边；提问后自动跨会话浮现相关记忆与同伴。`
+              : "发送消息后将展示系统快通道（Embedding + FTS5 + PPR）联想浮现的节点。"}
           </p>
         )}
       </div>
@@ -533,39 +468,6 @@ export function NeuralInspector({ onClose }: { onClose?: () => void }) {
                 <ul className="list-disc space-y-1 pl-4 text-[11px] text-[var(--fg-secondary)]">
                   {ws.open_questions.map((q, idx) => (
                     <li key={`${q}-${idx}`}>{q}</li>
-                  ))}
-                </ul>
-              </div>
-            )}
-
-            {/* Compacted Milestones */}
-            {ws.compacted_milestones.length > 0 && (
-              <div className="space-y-1 border-t border-[var(--border-subtle)] pt-2">
-                <div className="text-[11px] text-[var(--fg-muted)] tabular-nums">
-                  已折叠里程碑 ({ws.compacted_milestones.length})
-                </div>
-                <ul className="space-y-1.5">
-                  {ws.compacted_milestones.map((m, idx) => (
-                    <li
-                      key={`${idx}-${m.summary.slice(0, 16)}`}
-                      className="rounded-md bg-[var(--bg-surface)] px-2 py-1.5 text-[11px] space-y-1"
-                    >
-                      <div className="leading-relaxed text-[var(--fg-secondary)]">{m.summary}</div>
-                      {m.episode_ids?.length > 0 && (
-                        <div className="flex flex-wrap gap-1.5">
-                          {m.episode_ids.map((epId) => (
-                            <button
-                              key={epId}
-                              type="button"
-                              onClick={() => void openEpisodeDetail(epId)}
-                              className="font-mono text-[10px] text-[var(--accent-neural)] hover:underline cursor-pointer"
-                            >
-                              mem://ep/{epId}
-                            </button>
-                          ))}
-                        </div>
-                      )}
-                    </li>
                   ))}
                 </ul>
               </div>

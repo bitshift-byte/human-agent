@@ -1,5 +1,12 @@
 """Aggregate observations and compare repeated fixed-task runs."""
 
+from .contracts_engine import compile_contract_from_text, evaluate_explicit_contracts
+from .packs import (
+    VerifierPackRegistry,
+    apply_targeted_patch,
+    evaluate_contract,
+    verify_non_regression_patch,
+)
 from .advanced_review import Enrollment, Receipt, Registration, register_review, blind_packet, disputes, score_reviews, sign_review
 from .advanced import Phase6, evaluate_phase6
 from .metrics import TARGETS, compare, skill_accuracy, summarize, summarize_costs
@@ -14,6 +21,12 @@ from .ablation import AblationArmResult, AblationComparison, AblationTaskCase, r
 from .trace_stats import build_trace_tree, group_events_into_traces, summarize_traces
 
 __all__ = [
+    "VerifierPackRegistry",
+    "apply_targeted_patch",
+    "evaluate_contract",
+    "verify_non_regression_patch",
+    "evaluate_explicit_contracts",
+    "compile_contract_from_text",
     "AblationArmResult", "AblationComparison", "AblationTaskCase", "run_intuition_ablation",
     "build_trace_tree", "group_events_into_traces", "summarize_traces",
     "Enrollment", "Receipt", "Registration", "register_review", "blind_packet", "disputes", "score_reviews", "sign_review",

@@ -28,7 +28,7 @@ class DesktopEventStream extends EventTarget {
         headers: { Accept: "text/event-stream" },
         cache: "no-store",
       });
-      if (!response.ok || !response.body || !/^text\/event-stream(?:\s*;|$)/i.test(response.headers.get("Content-Type") ?? "")) {
+      if (!response.ok || !response.body || response.headers.get("Content-Type")?.split(";", 1)[0].trim().toLowerCase() !== "text/event-stream") {
         await response.body?.cancel();
         throw new Error("实时事件流不可用。");
       }

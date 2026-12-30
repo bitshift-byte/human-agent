@@ -11,7 +11,6 @@ from dataclasses import dataclass
 from decimal import Decimal
 import hashlib
 import io
-import re
 
 from human_agent.contracts import OrganTicket
 
@@ -94,25 +93,38 @@ def fixture(case, *, corrupt):
     return "\n".join(lines) + "\n"
 
 
+def fixed_decimal(text: str, places: int, max_whole: int, *, plus: bool = False) -> bool:
+    if text and text[0] in ("+-" if plus else "-"):
+        text = text[1:]
+    left, _, right = text.partition(".")
+    return (0 < len(left) <= max_whole and len(right) == places
+            and text.isascii() and left.isdecimal() and right.isdecimal())
+
+
+def message_total(text: str) -> str:
+    value = text.removesuffix("。").removesuffix(".")
+    if value.startswith("共") and value.endswith("条消息"):
+        count = value[1:-3].strip()
+        if count.isascii() and count.isdecimal():
+            return count
+    return ""
+
+
 def grade(case, content):
     """Compare against input data, independently of the app's own verdict."""
     if case.domain == "messages":
-        match = re.fullmatch(
-            r"```mermaid[ \t]*\n[ \t]*sequenceDiagram[ \t]*\n(.*?)\n[ \t]*```[ \t]*\n\s*共\s*(\d+)\s*条消息[。.]?",
-            content.strip().replace("\r\n", "\n"), re.S,
-        )
-        if not match:
+        lines = [line.strip() for line in content.strip().splitlines() if line.strip()]
+        if len(lines) < 4 or lines[:2] != ["```mermaid", "sequenceDiagram"] or lines[-2] != "```":
             return False
         expected = case.source.splitlines()
-        actual = [line.strip() for line in match[1].splitlines() if line.strip()]
-        return actual == expected and match[2] == str(len(expected))
+        return lines[2:-2] == expected and message_total(lines[-1]) == str(len(expected))
     expected = {row["order_id"]: int(row["amount_cents"]) for row in csv.DictReader(io.StringIO(case.source))}
     try:
         rows = csv.reader(io.StringIO(content), strict=True)
         if next(rows, None) != ["order_id", "amount_yuan"]:
             return False
         for key, amount in rows:
-            if not re.fullmatch(r"-?\d{1,18}\.\d{2}", amount) or expected.pop(key, None) != Decimal(amount) * 100:
+            if not fixed_decimal(amount, 2, 18) or expected.pop(key, None) != Decimal(amount) * 100:
                 return False
         return not expected
     except (csv.Error, ValueError):

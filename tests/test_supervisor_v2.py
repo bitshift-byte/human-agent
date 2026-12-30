@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import asyncio
-import re
 import tempfile
 import unittest
 from pathlib import Path
@@ -267,7 +266,7 @@ class SupervisorV2Tests(unittest.IsolatedAsyncioTestCase):
         with tempfile.TemporaryDirectory() as tmp:
             bundle = assemble_system(Path(tmp), enable_dashboard=False)
             bundle.brain._spinal = SpinalGuard(DefaultSpinalPolicy([
-                ("audit", re.compile(r"确认专用标记"), "需要确认这个测试动作"),
+                ("audit", "确认专用标记", "需要确认这个测试动作"),
             ]))
             entered = asyncio.Event()
             finished = asyncio.Event()

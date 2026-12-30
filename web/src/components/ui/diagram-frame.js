@@ -4,7 +4,13 @@
   const source = pre.textContent.trim();
   const resize = () => parent.postMessage({ type: "diagram-size", height: document.body.offsetHeight + 28 }, "*");
   try {
-    if (source.length > 40000 || /^\s*(?:---|%%\{|click\s)/im.test(source)) throw new Error("Unsupported directives");
+    const unsafeDirective = (line) => {
+      const value = line.trimStart().toLowerCase();
+      return value.startsWith("---") || value.startsWith("%%{") ||
+        (value.startsWith("click") && !value.slice(5, 6).trim());
+    };
+    if (source.length > 40000 || source.replaceAll("\r", "\n").replaceAll("\u2028", "\n")
+      .replaceAll("\u2029", "\n").split("\n").some(unsafeDirective)) throw new Error("Unsupported directives");
     mermaid.initialize({
       startOnLoad: false, securityLevel: "strict", htmlLabels: false,
       theme: "neutral", maxEdges: 400, suppressErrorRendering: true,

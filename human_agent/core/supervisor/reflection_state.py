@@ -124,7 +124,7 @@ class ReflectionState:
             targets = result.changed_files if result.merge_approved is True else result.artifact_paths
             verified = bool(readback and readback.digest and targets == [readback.path]
                             and readback.path in result.artifact_paths
-                            and (not scope or SynapticPlasticity.matches_template(ticket, readback)))
+                            and (not scope or SynapticPlasticity.template_outcome(ticket, result, readback) == "passed"))
         if not verified:
             return bool(closed)
         before = len(self.facts)

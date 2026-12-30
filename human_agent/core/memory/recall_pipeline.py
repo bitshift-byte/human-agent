@@ -1,4 +1,4 @@
-"""Shared System 1 + System 2 recall, PPR, fact filtering, and episode scoring pipeline for HCME v2."""
+"""Shared System 1 + System 2 recall, PPR, and bi-temporal fact filtering helpers for V3.0 Unified Memory Graph."""
 
 from __future__ import annotations
 
@@ -746,76 +746,3 @@ def select_facts_and_prune_state(
         historical_facts=historical_facts,
         used_d_tokens=used_d_tokens,
     )
-
-
-def score_candidate_episodes(
-    fact_slots: FactSlotRegistry,
-    *,
-    candidates: RecallCandidates,
-    facts: FactSelectionResult,
-    topic_id: str,
-    project_key: str,
-    now: datetime,
-    use_idf: bool,
-    same_topic_reason: str,
-    allow_same_topic_bypass: bool,
-) -> tuple[list[tuple[float, float, str, MemoryEpisode]], dict[str, float] | None]:
-    """Four-factor scoring (RRF + lexical/semantic + PPR, recency, topic affinity, importance)."""
-    ep_tokens_map = {
-        eid: jaccard_tokens(f"{ep.summary} {ep.user_text[:4000]}")
-        for eid, ep in candidates.all_candidates.items()
-    }
-    cand_idf = compute_idf(candidates.query_terms, ep_tokens_map.values()) if use_idf else None
-    scored: list[tuple[float, float, str, MemoryEpisode]] = []
-    for eid, ep in candidates.all_candidates.items():
-        if not facts.history_requested and facts.related_technology:
-            slots = fact_slots.related_relations(ep.user_text) & facts.related_technology
-            if any(
-                slot in facts.current_choices
-                and facts.current_choices[slot].source_episode_id != eid
-                and has_decision_cue(ep.user_text)
-                for slot in slots
-            ):
-                continue
-        rrf = (1.0 / (20 + candidates.fts_rank[eid]) if eid in candidates.fts_rank else 0.0) + (
-            1.0 / (20 + candidates.vec_rank[eid]) if eid in candidates.vec_rank else 0.0
-        )
-        ep_tokens = ep_tokens_map[eid]
-        if cand_idf is not None:
-            lexical_overlap = weighted_overlap(candidates.query_terms, ep_tokens, cand_idf)
-        else:
-            lexical_overlap = len(candidates.query_terms & ep_tokens) / max(1, len(candidates.query_terms))
-        semantic = candidates.ep_vec_scores[eid] if eid in candidates.vec_rank else 0.0
-        rel_hybrid = min(1.0, rrf * 16.0 + lexical_overlap * 0.65 + semantic * 0.5)
-        ppr_val = min(1.0, candidates.ppr_scores.get(f"ep:{eid}", 0.0) * 6.0)
-
-        age_h = age_hours(ep.created_at, now)
-        stability = max(24.0, float(ep.stability_hours))
-        recency = max(0.15, math.exp(-age_h / stability))
-
-        if ep.topic_id == topic_id:
-            affinity = 1.35
-            reason = same_topic_reason
-        else:
-            affinity = 1.20
-            reason = "同项目近期对话" if age_h <= 72.0 else "同项目历史记录"
-
-        if eid in candidates.semantic_hits and eid not in candidates.fts_rank:
-            reason = "本地语义关联"
-        if ppr_val > 0.25 and rel_hybrid < 0.2:
-            reason = "图谱多跳关联"
-
-        imp = max(0.6, min(1.4, 0.65 + ep.importance * 0.75))
-        combined_rel = 0.55 * rel_hybrid + 0.45 * ppr_val
-        if (not allow_same_topic_bypass or ep.topic_id != topic_id) and combined_rel < 0.06 and age_h > 72.0:
-            continue
-        final_score = max(0.02, combined_rel) * recency * affinity * imp
-        if (
-            (allow_same_topic_bypass and ep.topic_id == topic_id)
-            or (age_h <= 72.0 and ep.project_key == project_key and combined_rel >= 0.05)
-            or combined_rel >= 0.12
-        ):
-            scored.append((final_score, age_h, reason, ep))
-
-    scored.sort(key=lambda item: item[0], reverse=True)
-    return scored, cand_idf

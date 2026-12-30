@@ -45,3 +45,29 @@
 - **架构门禁**：`tests/test_architecture_guardrails.py` 6/6 全绿（含冻结模块集、core 零耦合、包公开入口、大文件行数预算、零静默吞异常、全仓库零正则）。
 - **核心与离线评测回归**：`test_architecture_guardrails` + `test_context_epoch` + `test_context_recall` + `test_brain_memory_feedback` + `test_eval_harness`（32/32 eval cases）+ `test_hcme_memory_engine` + `test_brain_defect_optimizations` + `test_brain_decision_format` 共 **120/120 通过**；`test_supervisor_v2` + `test_supervisor_state` + `test_organ_review` + `test_a2a_collaboration` + `test_peer_dispatch` + `test_peer_graph` 全绿。
 - **网络/直连/沙箱专项复验**：在非网络隔离环境复验 loopback HTTP、A2A/mDNS/WebSocket 中继与原生隔离单测，并重启 `8765` 实机服务核验运行状态。
+
+## 5. 2026-12-30 内容验收与证据边界
+
+### 设计位置
+
+2.0 图解第 1–3 页要求总管负责分派、专员负责执行。第 4–5 页要求学习依赖实际证据，审批独立于模型建议。本次改动把“是否满足用户要求”交给独立语义复核或用户本人，保留程序对审批、授权、执行、版本、出处和学习资格的约束。图解描述目标，下面列出现有实现和复验边界。
+
+### 入口及责任
+
+- 普通交付由 `bootstrap/acceptance_wiring.py` 装配，`core/supervisor/review_coordinator.py` 送交 `core/acceptance/pipeline.py`。桌面、Web 和 CLI 都使用该入口。执行失败、拒批、版本变化不能靠模型文字翻转。成功的文件、内容或明确要求进入只读复核。必选项始终包含原始请求，即便专员只提出了软偏好。
+- `adapters/acceptance/judge_adapter.py` 复用现有 LangGraph 运行时。每次调用以单独任务号记录成功的读取事件，复核前后比对来源与产物。缺项、重复项目、无可定位证据、工具失败或同版本回读失败均不能据此确认内容通过。命令退出码和测试执行记录只能证明相应执行事实。仅读取状态或同伴调用可以结束，但无证据的内容验收仍是待核对，不计成功。
+- 长期目标经 `GoalManager.scrutinize → inspect_claims → DeliveryReview.assess`。沿用目标的单独授权、材料清单与预算。只传当前步骤和已确认版本的原文、草稿，不传其他会话或专员的自评。新建计划默认人工验收。启用语义复核后，使用独立模型上下文和 Pydantic 结构化提议，检查草稿和每份材料的行号。最多 8 份来源、原文合计 24,000 字符、草稿 12,000 字符，超限或不支持的二进制转人工复核。第二次调用重新计入模型预算。
+- 暂存修订需要额外勾选。有来源依据时，模型可提出一行替换，程序仅在获准的临时稿中应用提议。新上下文独立检查完整修订稿，通过后按原目标版本及会话代次确认发布，保留首次错误和修订回执。执行中止或版本漂移时不覆盖用户编辑。未暂存的工单仍可能先写文件，后续验收失败不会自动删除它。
+- 普通交付的语义结果经 `GlobalDelivery.finish` 进入原有交付日志，软偏好不能代替必选要求。未获复核的内容不能形成成功信用。合并审批、拒绝投递、沙箱与系统级访问策略仍独立生效。
+
+### 复核与学习的交界
+
+总管把当次验收中有证据的偏好结论投影到临时字段 `OrganResult.reviewed_habits`。动态专员不提供这个字段，审批、工具调用和模型回包都不能自行写入学习资格。技能复盘和偏好权重使用同一批证据。软偏好被临时覆盖、缺项或未核实时，不会因为标题碰巧相同而记功，也不会阻断已满足用户硬要求的交付。旧的模板行工具仍可用于历史数据与派单前的模板选择，当前交付验收不调用它们决定内容通过。
+
+约束范围为业务内容验收。程序仍负责来源路径、文件版本、授权、沙箱、结构化输出和收据校验。浏览器保留展示用的高亮与分词，操作系统保留 Seatbelt 文件访问策略。离线公开数据按预设标签统计，独立于被测模型。
+
+### 迁移与复验
+
+未新增数据库列。新计划的要求版本为 2，旧计划仍可显示。仅含路径或首两行短语的旧记录不再自动推进。旧模板授权记录仍保存在 SQLite，旧字段映射入口保持关闭。历史断言工具移至 `core/evaluation/`，仅供旧基准和离线对照。旧模拟回放使用显式的合成复核记录，不用于计算真实模型正确率。
+
+[2026-12-30 评测记录](../../../../docs/qa/semantic-review-20261230/README.md)区分离线回归、真实模型、工作台和外部智能体。运行 `env -u OPENAI_API_KEY .venv/bin/python -m unittest discover -s tests -v`。专项用例见 `test_semantic_acceptance.py`、`test_phase4_delivery.py`、`test_cognition_publish.py` 和 `test_weekly_report_session_root_causes.py`。

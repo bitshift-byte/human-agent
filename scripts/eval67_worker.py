@@ -35,6 +35,17 @@ async def generate(ticket, sources, controls):
         return result.choices[0].message.content
 
 
+class RecordedReview:
+    """Only offline controls may use a frozen response transcript."""
+
+    def __init__(self, reviews):
+        self.reviews = reviews
+
+    async def scrutinize(self, task, excerpt, sources):
+        from human_agent.contracts import SemanticReview
+        return SemanticReview.model_validate(self.reviews[hashlib.sha256(excerpt.encode()).hexdigest()])
+
+
 async def execute(store, material, controls):
     from human_agent.adapters.acceptance import AcceptanceVerifier
     from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
@@ -47,12 +58,17 @@ async def execute(store, material, controls):
     session, task = uuid4().hex, uuid4().hex
     db = store.open_conversations()
     db.create_session(session)
-    review = DeliveryReview(db, project, AcceptanceVerifier(workspace, enhanced=controls["enhanced"]),
+    review = DeliveryReview(db, project, AcceptanceVerifier(workspace),
                             StagedDelivery(workspace), repairs_enabled=True)
-    goals = GoalManager(db, None, project, review, rates=controls["prices"])
+    if material["draft"] is not None:
+        planner = RecordedReview(material.get("simulated_reviews", {}))
+    else:
+        from human_agent.adapters.llm import build_llm_client
+        planner = build_llm_client(model=controls["model"])
+    goals = GoalManager(db, planner, project, review, rates=controls["prices"])
     step = {name: material[name] for name in ("artifact", "instruction", "acceptance")}
     goal = await goals.change(session, dict(action="create", title="交付复验", steps=[step],
-                                         budget={"calls": 1, "seconds": controls["timeout_seconds"]}))
+                                         semantic_review=True, budget={"calls": 3, "seconds": controls["timeout_seconds"]}))
     goal = await goals.change(session, dict(action="run", goal_id=goal.goal_id,
                                          revision=goal.revision, allow_repair=True))
     turn = goals.turn(goal)
@@ -76,7 +92,9 @@ async def execute(store, material, controls):
     result = OrganResult(task, ticket.organ_id, True, "已暂存", artifact_paths=[target],
                          file_readback=receipts[target], merge_approved=not rejected)
     try:
-        audit = goals.assess(ticket, result)
+        with goals.account(session, turn.request_id):
+            semantic = await goals.scrutinize(ticket, result)
+        audit = goals.assess(ticket, result, semantic=semantic)
     except ValueError:
         if not rejected or review.can_deliver(result) or (workspace / target).exists():
             raise

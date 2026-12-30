@@ -38,7 +38,7 @@ function ScopedGrowth({ sessionId }: { sessionId: string }) {
   const [code, setCode] = useState("");
   const [values, setValues] = useState<Record<string, string>>({});
   const shape = /^(?:session|project)-(12|1d2|1|2|tests|command)-/.exec(code)?.[1];
-  const slots = shape === "1d2" ? ["1"] : shape && /^[12]+$/.test(shape) ? [...shape] : [];
+  const slots = shape === "1d2" ? ["1"] : shape && [...shape].every((ch) => ch === "1" || ch === "2") ? [...shape] : [];
   const url = `/api/skill-growth?session_id=${encodeURIComponent(sessionId)}`;
 
   useEffect(() => {

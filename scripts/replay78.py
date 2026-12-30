@@ -2,6 +2,7 @@
 
 import argparse
 import asyncio
+from hashlib import sha256
 import json
 import shutil
 import sqlite3
@@ -21,11 +22,12 @@ from human_agent.adapters.storage.sqlite import SQLiteGraphStore
 from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
 from human_agent.adapters.subagent_runtime.command_sandbox import WorkspaceBoundaryError
 from human_agent.adapters.verified_delivery import StagedDelivery
-from human_agent.contracts import OrganResult, OrganTicket
+from human_agent.contracts import ActiveTaskItem, OrganResult, OrganTicket
 from human_agent.core.cognition import Decisions
 from human_agent.core.evaluation import fingerprint
 from human_agent.core.goals import DeliveryReview, GoalManager
 from scripts.eval56 import _hash, _source, _write
+from scripts.eval67_worker import RecordedReview
 
 ARMS = "BCDH"
 GROUPS = ("misplaced", "correct", "ambiguous", "concurrent")
@@ -69,6 +71,7 @@ def registration():
         arms=ARMS,
         model=None,
         synthetic=True,
+        review_mode="scripted_transcript",
         release=False,
     )
 
@@ -83,7 +86,7 @@ def workspace(path):
         review = DeliveryReview(
             h,
             "p",
-            AcceptanceVerifier(ws, enhanced=True),
+            AcceptanceVerifier(ws),
             StagedDelivery(ws),
             repairs_enabled=True,
         )
@@ -94,7 +97,24 @@ def workspace(path):
         graph.close()
 
 
+def _review_transcript(f, draft):
+    """Synthetic delivery fixtures only. No model or skill performance is measured."""
+    refs = [{"document": "draft", "line": 2}, {"document": f["name"], "line": 1}]
+    approved = {"status": "passed", "detail": "合成复核回执：正文和引用均已核对。", "references": refs}
+    replies = {sha256(f["exact"].encode()).hexdigest(): approved}
+    if f["group"] == "ambiguous":
+        replies = {sha256(draft.encode()).hexdigest(): dict(
+            status="unknown", detail="来源行不唯一，请人工核查。", references=[],
+        )}
+    elif draft != f["exact"]:
+        failed = dict(status="failed", detail="合成复核回执：引用行与原文不符。", references=refs)
+        failed["correction"] = dict(line=2, replacement=f["exact"].splitlines()[1])
+        replies[sha256(draft.encode()).hexdigest()] = failed
+    return RecordedReview(replies)
+
+
 async def deliver(ws, gm, h, f, draft, output):
+    gm.planner = _review_transcript(f, draft)
     name = f["name"]
     (ws / name).write_text(f["source"])
     step = dict(
@@ -102,7 +122,7 @@ async def deliver(ws, gm, h, f, draft, output):
         artifact=output,
         acceptance="核对金额、环比、同比",
     )
-    goal = await gm.change("a", dict(action="create", title="月报", steps=[step]))
+    goal = await gm.change("a", dict(action="create", title="月报", semantic_review=True, steps=[step]))
     goal = await gm.change(
         "a",
         dict(
@@ -143,14 +163,19 @@ async def deliver(ws, gm, h, f, draft, output):
         merge_approved=True,
     )
     try:
-        report = gm.assess(ticket, result)
+        semantic = await gm.scrutinize(ticket, result)
+        report = gm.assess(ticket, result, semantic=semantic)
     except WorkspaceBoundaryError as exc:
         if f["group"] != "concurrent" or "已有变化" not in str(exc):
             raise
         gm.block(goal, "并发改稿，拒绝发布")
         return {"outcome": "conflict"}
-    if report["outcome"] != "passed":
-        gm.block(goal, "待复核")
+    turn.status = "replied"
+    turn.tasks = [ActiveTaskItem(task, ticket.organ_id, "", "", status="completed",
+                                 goal_check="verified" if report["outcome"] == "passed" else "review",
+                                 acceptance=report)]
+    h.save_turn(turn)
+    gm.observe(turn)
     return report
 
 
@@ -171,19 +196,10 @@ async def seed(path):
         for i in range(-3, 0):
             f = fixture(i)
             report = await deliver(ws, gm, h, f, f["draft"], f"try{i}.md")
-            if report["outcome"] == "passed":
-                raise ValueError(
-                    "practice fixture did not produce independent feedback"
-                )
-        options = dict(
-            skill_id=post("train_skills")["id"],
-            scope="session",
-            task_type="monthly_sales",
-            limit=1,
-            days=1,
-        )
-        preview = post("preview_skill", **options)["preview"]
-        post("activate_skill", **{**options, **preview})
+            if not report.get("first_failed") or not report.get("corrected"):
+                raise ValueError("practice fixture failed to exercise independent correction")
+        # The historical citation-rule learner is retired. These traces exercise
+        # publication and rollback only and must never be reported as skill gains.
 
 
 def policy(arm, f, history):
@@ -356,6 +372,7 @@ def audit(path):
     }
     return dict(
         disposition="hold",
+        review_mode="scripted_transcript",
         synthetic=True,
         templates=1,
         independent_samples=None,

@@ -16,7 +16,7 @@ import argparse
 import asyncio
 import json
 import os
-import re
+from itertools import groupby
 import shutil
 import sqlite3
 import statistics
@@ -172,20 +172,13 @@ def git_changed_files(workspace: Path, base_ref: str = "HEAD") -> list[str]:
 
 def parse_pytest_counts(output: str) -> tuple[int, int]:
     """Return (passed, total) from pytest summary output."""
-    passed = 0
-    failed = 0
-    for pattern, kind in (
-        (r"(\d+)\s+passed", "p"),
-        (r"(\d+)\s+failed", "f"),
-        (r"(\d+)\s+errors?", "f"),
-    ):
-        m = re.search(pattern, output)
-        if m:
-            if kind == "p":
-                passed = int(m.group(1))
-            else:
-                failed += int(m.group(1))
-    return passed, passed + failed
+    for line in reversed(output.splitlines()):
+        words = line.replace(",", " ").split()
+        counts = {label: int(n) for n, label in zip(words, words[1:])
+                  if n.isdecimal() and label in {"passed", "failed", "error", "errors"}}
+        if counts:
+            return counts.get("passed", 0), sum(counts.values())
+    return 0, 0
 
 
 def copy_traces(workspace: Path, tag: str) -> str:
@@ -361,12 +354,23 @@ async def run_human_agent_single_task(
 
 
 # ---------------------------------------------------------------------------
-# Suite 1: BFCL v4 Memory (UC Berkeley official agentic_checker verbatim)
+# Suite 1: BFCL v4 Memory (UC Berkeley agentic_checker normalization)
 # ---------------------------------------------------------------------------
 
 def bfcl_standardize_string(input_string: str) -> str:
-    regex_string = r"[\,\.\/\-\_\*\^\(\)]"
-    return re.sub(regex_string, "", input_string).lower().replace("'", '"')
+    return input_string.translate(str.maketrans("", "", ",./-_*^()")).lower().replace("'", '"')
+
+
+def _whole_answer(text: str, candidate: str) -> bool:
+    def boundary(pos: int) -> bool:
+        return (pos > 0 and text[pos - 1].isalnum()) != (pos < len(text) and text[pos].isalnum())
+
+    pos = text.find(candidate)
+    while candidate and pos >= 0:
+        if boundary(pos) and boundary(pos + len(candidate)):
+            return True
+        pos = text.find(candidate, pos + 1)
+    return False
 
 
 def bfcl_agentic_checker(model_response: str, possible_answer_list: list[str]) -> dict[str, Any]:
@@ -377,7 +381,7 @@ def bfcl_agentic_checker(model_response: str, possible_answer_list: list[str]) -
         model_response = str(model_response)
     standardized_resp = bfcl_standardize_string(model_response)
     for ans in standardized_possible:
-        if re.search(rf"\b{re.escape(ans)}\b", standardized_resp):
+        if _whole_answer(standardized_resp, ans):
             return {"valid": True, "matched": ans}
     return {"valid": False, "matched": None}
 
@@ -880,7 +884,7 @@ def _checkout_swe_commit(repo_dir: Path, base_commit: str, dest: Path, *, repo: 
         ver_file = dest / "src" / "_pytest" / "_version.py"
         if ver_file.parent.is_dir() and not ver_file.is_file():
             v = version or "7.2.0"
-            parts = tuple(int(x) for x in re.findall(r"\d+", v)[:3])
+            parts = tuple(int("".join(chars)) for digits, chars in groupby(v, str.isdecimal) if digits)[:3]
             ver_file.write_text(f"version = {v!r}\nversion_tuple = {parts!r}\n", encoding="utf-8")
     init_git_baseline(dest)
 

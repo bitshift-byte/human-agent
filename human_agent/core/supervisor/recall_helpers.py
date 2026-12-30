@@ -149,13 +149,11 @@ def build_context_pack(
 def has_memory_pointers(memory_context: dict[str, Any] | None) -> bool:
     if not isinstance(memory_context, dict):
         return False
+    frame = memory_context.get("consciousness_frame")
+    if isinstance(frame, dict) and frame.get("pointers_available"):
+        return True
     ws = memory_context.get("working_state") or {}
     if any(isinstance(d, dict) and str(d.get("episode_id", "")).strip() for d in ws.get("decisions") or ()):
-        return True
-    if any(
-        isinstance(m, dict) and any(str(eid).strip() for eid in m.get("episode_ids") or ())
-        for m in ws.get("compacted_milestones") or ()
-    ):
         return True
     return any(
         isinstance(ep, dict) and str(ep.get("episode_id", "")).strip()
@@ -198,7 +196,7 @@ async def recall_workspace(
             target_session_id=request.session_id, query=query or None, limit=limit,
         )
         if not turns and memory_engine is not None and query.strip():
-            # Fall back to HCME v2 episodes (memory.db) when workspace_turns is empty or misses.
+            # Fall back to unified memory episodes when workspace_turns is empty or misses.
             mem_eps = await asyncio.to_thread(
                 memory_engine.search_episodes, query, project_key=project_key, limit=min(limit, 4),
             )

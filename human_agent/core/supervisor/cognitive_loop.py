@@ -24,7 +24,7 @@ class CognitiveLoop:
             concepts=tuple(node.neuron.neuron_id for node in desktop.lit_neurons
                            if node.neuron.neuron_type == NeuronType.CONCEPT),
             recalled=len(desktop.recalled_notes),
-            used_tokens=(desktop.context_epoch or {}).get("estimated_tokens"),
+            used_tokens=((desktop.consciousness_frame or {}).get("budget") or {}).get("used_total"),
         )
 
     def _current(self, session):

@@ -27,12 +27,12 @@ from human_agent.contracts import (
 from human_agent.core.acceptance import (
     AcceptancePipeline,
     aggregate_outcome,
-    evaluate_explicit_contracts,
     evaluate_invariants,
     parse_judge_verdicts,
     select_tier,
 )
 from human_agent.core.bus import NerveBus
+from human_agent.core.evaluation import evaluate_explicit_contracts
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.core.supervisor.organ_review import build_report
 
@@ -77,7 +77,7 @@ class _DummyReviewer:
 
 
 class TestAcceptancePipeline(unittest.IsolatedAsyncioTestCase):
-    def test_l1_file_invariants_syntax_and_zero_keyword_false_positive(self) -> None:
+    async def test_l1_file_receipt_does_not_decide_content_or_requested_syntax(self) -> None:
         files = {
             "data/artifacts/settlement.md": "# 结算报告\n\nEast 净额: 2846.00 元\n总计: 7190.50 元\n".encode("utf-8"),
             "data/artifacts/ok.json": json.dumps({"total": 60}).encode("utf-8"),
@@ -101,11 +101,17 @@ class TestAcceptancePipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(aggregate_outcome(items), "passed")
         self.assertEqual(len(manifest), 1)
 
-        # Syntax failures are caught by L1.
+        # The task may request malformed examples; the extension is not an instruction.
+        judge = _StubJudge([((CriterionVerdict("meets_request", "semantic", "failed", "hard",
+                   "要求可解析文件，实际无效", evidence="文件第 1 行"),), 10, 1)] * 3)
+        pipeline = AcceptancePipeline(read_bytes=reader, judge=judge)
         for bad_path in ("data/artifacts/bad.json", "data/artifacts/bad.py", "data/artifacts/empty.csv"):
-            bad_res = OrganResult("t_bad", "organ_code_hands", True, "done", artifact_paths=[bad_path])
+            bad_res = OrganResult(ticket.task_id, "organ_code_hands", True, "done", artifact_paths=[bad_path])
             bad_items, _ = evaluate_invariants(ticket, bad_res, read_bytes=reader)
-            self.assertEqual(aggregate_outcome(bad_items), "failed", bad_path)
+            self.assertEqual(aggregate_outcome(bad_items), "passed", bad_path)
+            invalid = replace(ticket, user_request="输出合法文件，内容不可为空。")
+            self.assertEqual((await pipeline.evaluate(invalid, bad_res)).outcome, "failed", bad_path)
+        self.assertEqual(len(judge.calls), 3)
 
         # Tampered source fails L1.
         tampered, _ = evaluate_invariants(ticket, res, read_bytes=reader, source_digests={"data/orders.csv": "0" * 64})
@@ -152,7 +158,8 @@ class TestAcceptancePipeline(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(aggregate_outcome(failed), "failed")
 
     def test_l3_tier_routing_and_anti_over_rejection(self) -> None:
-        self.assertEqual(select_tier(OrganTicket("a", "o", "q", expected_result="inspect"), OrganResult("a", "o", True, "ok")), 0)
+        self.assertEqual(select_tier(OrganTicket("a", "o", "q", expected_result="inspect"), OrganResult("a", "o", True, "")), 0)
+        self.assertEqual(select_tier(OrganTicket("a", "o", "q", expected_result="inspect"), OrganResult("a", "o", True, "ok")), 2)
         self.assertEqual(select_tier(OrganTicket("b", "o", "q", expected_result="code_change"), OrganResult("b", "o", True, "ok")), 1)
         self.assertEqual(
             select_tier(
@@ -359,6 +366,9 @@ class TestAcceptancePipeline(unittest.IsolatedAsyncioTestCase):
         class _FakeRuntime:
             async def run_task(self, **kwargs):
                 captured.update(kwargs)
+                for path in ("data/artifacts/r.md", "data/orders.csv"):
+                    runtime.call_args.kwargs["on_stream"](kwargs["task_id"], "verifier_judge",
+                        {"kind": "tool_end", "status": "done", "read_path": path})
                 return SimpleNamespace(
                     success=True,
                     deliverable_text=json.dumps({
@@ -367,7 +377,7 @@ class TestAcceptancePipeline(unittest.IsolatedAsyncioTestCase):
                     one_line_summary="",
                 )
 
-        with patch("human_agent.adapters.subagent_runtime.langgraph_runner.LangGraphSubAgentRuntime", return_value=_FakeRuntime()):
+        with patch("human_agent.adapters.subagent_runtime.langgraph_runner.LangGraphSubAgentRuntime", return_value=_FakeRuntime()) as runtime:
             adapter = ToolUsingJudgeAdapter(workspace_dir=".")
         verdicts, _tokens, _ms = await adapter.evaluate_criteria(
             user_request="核算订单",

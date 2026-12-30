@@ -200,8 +200,7 @@ class DesktopSnapshot:
     schedules_available: bool = False
     prospective_available: bool = False
     protected_project: bool = False
-    context_epoch: dict[str, Any] | None = None
-    omitted_index: list[dict[str, Any]] = field(default_factory=list)
+    consciousness_frame: dict[str, Any] | None = None
     # Original activation for a same-turn topic change. Not part of the model payload.
     unscoped_neurons: list[ActivatedNode] | None = None
 
@@ -233,8 +232,7 @@ class DesktopSnapshot:
             **({"memory_fetch_available": True} if self.memory_fetch_available else {}),
             **({"pinned_user_profile": self.pinned_user_profile} if self.pinned_user_profile else {}),
             **({"schedules_available": True} if self.schedules_available else {}),
-            **({"context_epoch": self.context_epoch} if self.context_epoch is not None else {}),
-            **({"omitted_index": list(self.omitted_index)} if self.omitted_index else {}),
+            **({"consciousness_frame": self.consciousness_frame} if self.consciousness_frame is not None else {}),
         }
 
 
@@ -498,6 +496,9 @@ class OrganResult:
     initial_checks: list[dict] = field(default_factory=list)
     repair_count: int = 0
     runtime_failure: RuntimeFailure = ""
+    # Transient projection, populated by the supervisor from the accepted audit.
+    # None distinguishes historic caller fixtures from a live review with no habit evidence.
+    reviewed_habits: dict[str, str] | None = field(default=None, repr=False, compare=False)
 
 
 class BrainReviewAction(str, Enum):

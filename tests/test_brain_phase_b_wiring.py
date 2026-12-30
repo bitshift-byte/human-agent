@@ -26,7 +26,7 @@ from human_agent.contracts import (
     VerifiedFile,
     WorkspaceBrief,
 )
-from human_agent.core.acceptance import compile_contract_from_text, evaluate_contract
+from human_agent.core.evaluation import compile_contract_from_text, evaluate_contract
 from human_agent.core.bus import NerveBus
 from human_agent.core.cognition import ShadowDeliveryObserver
 from human_agent.core.memory import HippocampalMemoryEngine

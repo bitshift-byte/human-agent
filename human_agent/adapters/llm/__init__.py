@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 from typing import Any, Callable
 
-from human_agent.contracts import ContextWindowPolicy
+from human_agent.contracts import ConsciousnessFramePolicy
 
 from .openai_compat import OpenAICompatClient
 
@@ -34,7 +34,7 @@ def build_llm_client(
     model: str | None = None,
     on_trace: Callable[[dict[str, Any]], None] | None = None,
     on_delta: Callable[[dict[str, Any]], None] | None = None,
-    context_window_policy: ContextWindowPolicy | None = None,
+    frame_policy: ConsciousnessFramePolicy | None = None,
 ) -> OpenAICompatClient:
     """Resolve `HUMAN_AGENT_LLM_PROVIDER` presets and build an LLM adapter instance.
 
@@ -51,7 +51,7 @@ def build_llm_client(
             model=model or PROVIDER_DEFAULT_MODELS["openai_compat"],
             on_trace=on_trace,
             on_delta=on_delta,
-            context_window_policy=context_window_policy,
+            frame_policy=frame_policy,
         )
     if selected not in PROVIDER_DEFAULT_BASE_URLS:
         raise ValueError(
@@ -73,7 +73,7 @@ def build_llm_client(
         model=resolved_model,
         on_trace=on_trace,
         on_delta=on_delta,
-        context_window_policy=context_window_policy,
+        frame_policy=frame_policy,
     )
 
 

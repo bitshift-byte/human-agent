@@ -14,7 +14,6 @@ import argparse
 import asyncio
 import ipaddress
 import json
-import re
 import ssl
 import time
 from contextlib import suppress
@@ -27,9 +26,6 @@ from websockets.exceptions import ConnectionClosed
 _FRAME_BYTES = 64 * 1024
 _MAX_ROOM_MEMBERS = 16
 _MAX_CONNECTIONS = 96
-_IDENTIFIER = re.compile(r"[a-zA-Z0-9][a-zA-Z0-9_.-]*")
-_ROOM = re.compile(r"[0-9a-f]{64}")
-_ENCODED = re.compile(r"[A-Za-z0-9_-]+")
 _PUBLIC_FIELDS = {"v", "room", "profile", "signing_key", "exchange_key", "signature"}
 _PROFILE_FIELDS = {"peer_id", "name", "title", "capabilities"}
 _ENVELOPE_FIELDS = {"v", "room", "sender", "recipient", "kind", "id", "issued_at", "body", "signature"}
@@ -45,11 +41,13 @@ def _short_text(value: Any, limit: int) -> bool:
 
 
 def _identifier(value: Any, limit: int = 64) -> bool:
-    return isinstance(value, str) and len(value) <= limit and _IDENTIFIER.fullmatch(value) is not None
+    return (isinstance(value, str) and 0 < len(value) <= limit and value.isascii()
+            and value[0].isalnum() and all(ch.isalnum() or ch in "_.-" for ch in value))
 
 
 def _encoded(value: Any, limit: int, minimum: int = 1) -> bool:
-    return isinstance(value, str) and minimum <= len(value) <= limit and _ENCODED.fullmatch(value) is not None
+    return (isinstance(value, str) and max(1, minimum) <= len(value) <= limit and value.isascii()
+            and all(ch.isalnum() or ch in "_-" for ch in value))
 
 
 def _json(value: Any) -> str:
@@ -70,7 +68,8 @@ def _public_card(value: Any) -> tuple[str, str] | None:
     if (
         not isinstance(value, dict) or value.keys() != _PUBLIC_FIELDS
         or type(value["v"]) is not int or value["v"] != 1
-        or not isinstance(value["room"], str) or _ROOM.fullmatch(value["room"]) is None
+        or not isinstance(value["room"], str) or len(value["room"]) != 64
+        or any(ch not in "0123456789abcdef" for ch in value["room"])
         or not _encoded(value["signing_key"], 43, 43) or not _encoded(value["exchange_key"], 43, 43)
         or not _encoded(value["signature"], 86, 86)
     ):

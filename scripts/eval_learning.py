@@ -22,7 +22,8 @@ import unittest
 
 from human_agent.bootstrap import assemble_system
 from human_agent.bootstrap.env_loader import load_dotenv_if_present
-from human_agent.contracts import EventKind, NeuralEvent, OrganResult, SignalLamp, VerifiedFile
+from human_agent.contracts import CriterionSpec, CriterionVerdict, EventKind, NeuralEvent, OrganResult, SignalLamp, VerifiedFile
+from human_agent.core.acceptance import AcceptancePipeline
 from human_agent.core.cognition import ExperienceLedger
 from human_agent.core.evaluation import compare, summarize
 from scripts import eval_growth, learning_cases
@@ -37,11 +38,11 @@ CHECKS = {
         "test_context_recall.SupervisorRecallTests.test_cross_session_recall_pins_the_report_and_dispatches_with_its_path",
     ),
     "documents": (
-        "test_global_delivery.Checks.test_B2_swap_duplicate_missing",
-        "test_global_delivery.Delivery.test_source_changes_during_final_review",
+        "test_semantic_acceptance.SemanticAcceptance.test_mutation_while_awaiting_judge",
+        "test_cognition_publish.Boundaries.test_source_change_after_approval_blocks_publication",
     ),
     "code": (
-        "test_advanced_acceptance_regression.Regression.test_failed_outcome_retains_complete_regression_failure_receipt",
+        "test_acceptance_pipeline.TestAcceptancePipeline.test_l1_code_invariants_check_commit_scope_and_tests",
         "test_cerebellum_orchestrator.CerebellumTest.test_serial_inherits_sha_and_failed_verify_retries_on_same_worktree",
     ),
     "collaboration": (
@@ -50,11 +51,11 @@ CHECKS = {
     ),
     "habits": (
         "test_habit_evidence.HabitEvidenceTests.test_only_verified_item_gains_credit_and_retries_are_idempotent",
-        "test_cognitive_loop.Experiences.test_night_replays_scoped_verified_associations_and_forgets_withdrawal",
+        "test_cognition.Journal.test_verified_result_and_correction_retract_score",
     ),
     "revision": (
         "test_brain_memory_feedback.GoalRevisionTests.test_revision_survives_recall_late_write_and_restart",
-        "test_cognitive_loop.Experiences.test_rejected_checklist_cannot_keep_reminding_from_same_support",
+        "test_cognition.Journal.test_training_requires_independent_failures_and_revokes",
     ),
 }
 
@@ -134,7 +135,15 @@ def prepare_history(system, path, domain, arm):
         (path / example.input_path).write_text(example.source, encoding="utf-8")
         ticket = brain.delivery.prepare(brain.goals.prepare(example.ticket(example.name)))
         receipt = write_fixture(path, ticket, fixture(example, corrupt=True))
-        audit = brain.delivery.finish(ticket, receipt, {})
+        # Seed only from the frozen benchmark oracle. No simulated success may be
+        # promoted to a live semantic receipt or copied into the user workspace.
+        actual = artifact_text(path, example)
+        if actual is None or grade(example, actual):
+            raise RuntimeError("Negative control did not reproduce the expected error")
+        audit = brain.delivery.finish(ticket, receipt, {
+            "outcome": "failed",
+            "checks": [dict(key=domain, status="failed", detail="独立合成样本与来源不一致。")],
+        })
         if not any(c["key"] == domain and c["status"] == "failed" for c in audit["checks"]):
             raise RuntimeError("Training receipt not independently verified")
         (path / example.target).unlink()
@@ -173,6 +182,23 @@ def control_after(brain, path, case, arm):
                     request_id="withdraw-" + example.name, root=example.name))
     (path / case.input_path).write_text(case.source, encoding="utf-8")
     return probe(brain, case.ticket("withdrawn"))
+
+
+class FixtureJudge:
+    """Labelled offline controls exercise the journal. Never used in --live runs."""
+
+    def __init__(self, path, case):
+        self.path, self.case = path, case
+
+    async def evaluate_criteria(self, *, criteria, **kwargs):
+        current = artifact_text(self.path, self.case)
+        # The offline control only certifies the exact registered positive fixture.
+        # An unrecognised draft needs an independent reviewer.
+        if current != fixture(self.case, corrupt=False):
+            return (), None, 0
+        items = tuple(CriterionVerdict(c.id, "semantic", "passed", c.severity,
+                                      "离线对照样本", evidence=self.case.fingerprint) for c in criteria)
+        return items, None, 0
 
 
 class FixtureWriter:
@@ -224,6 +250,11 @@ async def dispatch(system, path, case, live, *, root="heldout", writer=None, ins
     system.bus.tap(tap)
     system.bus.start()
     if not live:
+        if writer is None and inspect_output is None:
+            ticket = replace(ticket, acceptance_criteria=[CriterionSpec(case.domain, ticket.instruction)])
+            brain.acceptance_pipeline = AcceptancePipeline(
+                read_bytes=brain.goals.review.verifier.read_bytes, judge=FixtureJudge(path, case),
+            )
         brain.register_organ(writer or FixtureWriter(path, case))
     started = time.monotonic()
     brain._dispatch_or_hold(brain._organs[ticket.organ_id], ticket, "", "", ticket.request_id)

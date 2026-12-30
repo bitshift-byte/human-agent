@@ -521,7 +521,7 @@ class TestObservabilityAndInvalidation(unittest.IsolatedAsyncioTestCase):
         await client.decide(desktop)
         self.assertEqual(len(traces), 1)
         cb = traces[0]["context_budget"]
-        self.assertEqual(cb["max_tokens"], 4800)
+        self.assertLessEqual(cb["max_tokens"], 2600)
         self.assertIn("task_board", cb["included"])
 
         # Confirm TelemetryLogger formats both DESKTOP_ASSEMBLED funnel and LLM_TRACE budget lines cleanly

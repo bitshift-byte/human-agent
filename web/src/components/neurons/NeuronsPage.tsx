@@ -45,6 +45,7 @@ export function NeuronsPage() {
 
   const precompiler = useNeuralStore((s) => s.precompiler);
   const semanticRetrievalEnabled = useNeuralStore((s) => s.semanticRetrievalEnabled);
+  const unifiedGraphStats = useNeuralStore((s) => s.unifiedGraphStats);
   const fetchMemoryEpisode = useNeuralStore((s) => s.fetchMemoryEpisode);
 
   useEffect(() => {
@@ -248,6 +249,26 @@ export function NeuronsPage() {
             <Button variant="ghost" size="icon" onClick={dismissSleepReport} aria-label="关闭整理报告">
               <X className="h-4 w-4" />
             </Button>
+          </div>
+        )}
+
+        {/* Unified Memory Graph Summary Strip (4 Node Kinds x 4 Synapse Kinds) */}
+        {unifiedGraphStats && unifiedGraphStats.total_nodes > 0 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-[var(--border-subtle)] bg-[var(--bg-surface)] px-4 py-2.5 text-xs">
+            <span className="font-semibold text-[var(--fg-primary)]">
+              V3.0 统一联想图谱（{unifiedGraphStats.total_nodes} 节点 · {unifiedGraphStats.total_edges} 突触）
+            </span>
+            <div className="flex flex-wrap gap-x-3 gap-y-1 font-mono text-[11px] tabular-nums text-[var(--fg-secondary)]">
+              <span>经历 {unifiedGraphStats.nodes_by_kind?.episode ?? 0}</span>
+              <span>事实 {unifiedGraphStats.nodes_by_kind?.fact ?? 0}</span>
+              <span>习惯 {unifiedGraphStats.nodes_by_kind?.habit ?? 0}</span>
+              <span>专员/同伴 {unifiedGraphStats.nodes_by_kind?.actor ?? 0}</span>
+              <span className="text-[var(--fg-muted)]">|</span>
+              <span>RELATES_TO {unifiedGraphStats.edges_by_kind?.RELATES_TO ?? 0}</span>
+              <span>SUPERSEDES {unifiedGraphStats.edges_by_kind?.SUPERSEDES ?? 0}</span>
+              <span>SOLVED_BY {unifiedGraphStats.edges_by_kind?.SOLVED_BY ?? 0}</span>
+              <span>CO_ACTIVATED {unifiedGraphStats.edges_by_kind?.CO_ACTIVATED ?? 0}</span>
+            </div>
           </div>
         )}
 

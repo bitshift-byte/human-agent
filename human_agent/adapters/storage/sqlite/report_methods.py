@@ -92,6 +92,12 @@ class MethodBindings:
             )
 
     def _change_binding(self, project, session, action, f, digest):
+        if action in ("method_redeem", "method_map"):
+            columns = f.get("columns")
+            keys = set() if f.get("metric") in ("文档引文", "代码回归") else {"entity", "period", "amount", "unit"}
+            if (not isinstance(columns, dict) or set(columns) != keys
+                    or not all(isinstance(name, str) and name.strip() for name in columns.values())):
+                raise ValueError("旧版本字段映射无效。")
         code_hash = sha256(f["code"].encode()).hexdigest()
         key = f["id"]
         if action == "method_redeem":

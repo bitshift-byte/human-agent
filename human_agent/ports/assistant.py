@@ -31,7 +31,7 @@ class UserSchedulePort(Protocol):
 
 
 class MemoryMarkdownPort(Protocol):
-    """Bidirectional USER.md / MEMORY.md <-> HCME v2 sync port."""
+    """Bidirectional USER.md / MEMORY.md <-> Unified Memory Graph sync port."""
 
     def read_document(self, kind: MemoryFileKind) -> MemoryMarkdownDocument: ...
 

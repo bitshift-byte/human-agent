@@ -1,5 +1,4 @@
-"""Layer 2: explicit VerificationContract & schema assertion evaluation."""
-
+"""Offline benchmark compatibility only. Never decides a live delivery."""
 from __future__ import annotations
 
 import json
@@ -96,28 +95,6 @@ def _compile_schema_criterion(spec: CriterionSpec, artifact_path: str) -> Assert
                 key=spec.id, kind="python_ast_symbols", target=artifact_path, expected=syms,
                 required=(spec.severity == "hard"), description=spec.description,
             )
-    if expr.startswith("regex:"):
-        pat = expr.removeprefix("regex:")
-        if pat:
-            return AssertionRule.from_dict({
-                "key": spec.id,
-                "kind": "regex_match",
-                "target": artifact_path,
-                "pattern": pat,
-                "required": spec.severity == "hard",
-                "description": spec.description,
-            })
-    if expr.startswith("forbid:"):
-        pat = expr.removeprefix("forbid:")
-        if pat:
-            return AssertionRule.from_dict({
-                "key": spec.id,
-                "kind": "regex_forbid",
-                "target": artifact_path,
-                "pattern": pat,
-                "required": spec.severity == "hard",
-                "description": spec.description,
-            })
     if expr.startswith("json_contract:") or expr.startswith("{"):
         raw = expr.removeprefix("json_contract:").strip()
         try:

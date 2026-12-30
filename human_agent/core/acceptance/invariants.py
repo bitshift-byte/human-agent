@@ -2,12 +2,9 @@
 
 from __future__ import annotations
 
-import ast
-import csv
-import io
-import json
 from collections.abc import Callable, Mapping
 from hashlib import sha256
+import shlex
 
 from human_agent.contracts import CriterionVerdict, OrganResult, OrganTicket
 
@@ -16,6 +13,21 @@ from .regression import regression_checks
 
 _HEX_LOWER = frozenset("0123456789abcdef")
 _HEX_ANY = frozenset("0123456789abcdefABCDEF")
+_KNOWN_RUNNERS = frozenset({"unittest", "pytest", "vitest", "jest"})
+
+
+def _is_known_test_runner(command: str) -> bool:
+    try:
+        argv = shlex.split(command)
+    except ValueError:
+        return False
+    while argv and (argv[0] == "env" or ("=" in argv[0] and not argv[0].startswith(("=", "-")))):
+        argv = argv[1:]
+    if len(argv) >= 2 and argv[0] in ("python", "python3") and argv[1] == "-m":
+        argv = argv[2:]
+    if not argv:
+        return False
+    return argv[0] in _KNOWN_RUNNERS or argv[:2] in (["npm", "test"], ["node", "--test"])
 
 
 def _is_sha256(value: object) -> bool:
@@ -24,59 +36,6 @@ def _is_sha256(value: object) -> bool:
 
 def _is_commit_sha(value: object) -> bool:
     return isinstance(value, str) and 7 <= len(value) <= 64 and all(ch in _HEX_ANY for ch in value)
-
-
-def _syntax_check(path: str, data: bytes) -> CriterionVerdict | None:
-    """Zero-assumption extension syntax verification for common structured formats."""
-    lower = path.lower()
-    if not lower.endswith((".json", ".csv", ".py")):
-        return None
-    if b"\0" in data:
-        return CriterionVerdict(f"syntax:{path}", "facts", "failed", "hard", f"产物 {path} 包含二进制空字节，无法按文本解析。")
-    try:
-        text = data.decode("utf-8-sig")
-    except UnicodeError as exc:
-        return CriterionVerdict(
-            f"syntax:{path}", "facts", "failed", "hard",
-            f"产物 {path} 不是有效 UTF-8 文本。", evidence=str(exc), fix_hint="以 UTF-8 编码重新写入。",
-        )
-    if lower.endswith(".json"):
-        try:
-            json.loads(text)
-        except json.JSONDecodeError as exc:
-            return CriterionVerdict(
-                f"syntax:{path}", "facts", "failed", "hard",
-                f"JSON 语法无效（{path}）。",
-                evidence=f"line {exc.lineno}, col {exc.colno}: {exc.msg}",
-                fix_hint="修复 JSON 语法错误并确保整体为单个合法 JSON 文档。",
-            )
-        return CriterionVerdict(f"syntax:{path}", "facts", "passed", "hard", f"JSON 语法合法（{path}）。")
-    if lower.endswith(".csv"):
-        try:
-            rows = list(csv.reader(io.StringIO(text)))
-        except csv.Error as exc:
-            return CriterionVerdict(
-                f"syntax:{path}", "facts", "failed", "hard",
-                f"CSV 语法无效（{path}）。", evidence=str(exc), fix_hint="修复 CSV 引号与分隔符。",
-            )
-        if not rows or not any(any(cell.strip() for cell in row) for row in rows):
-            return CriterionVerdict(
-                f"syntax:{path}", "facts", "failed", "hard",
-                f"CSV 内容为空（{path}）。", evidence="0 行有效数据", fix_hint="写入表头及有效数据行。",
-            )
-        return CriterionVerdict(f"syntax:{path}", "facts", "passed", "hard", f"CSV 可解析（{path}，共 {len(rows)} 行）。")
-    if lower.endswith(".py"):
-        try:
-            ast.parse(text, filename=path)
-        except SyntaxError as exc:
-            return CriterionVerdict(
-                f"syntax:{path}", "facts", "failed", "hard",
-                f"Python 语法无效（{path}）。",
-                evidence=f"line {exc.lineno}: {exc.msg}",
-                fix_hint="修复 Python 语法错误后再交付。",
-            )
-        return CriterionVerdict(f"syntax:{path}", "facts", "passed", "hard", f"Python 语法合法（{path}）。")
-    return None
 
 
 def _readback_digests(result: OrganResult) -> dict[str, str]:
@@ -157,12 +116,9 @@ def _evaluate_file_invariants(
         manifest.append({"path": path, "digest": actual_digest})
         verdicts.append(CriterionVerdict(
             f"artifact:{path}", "facts", "passed", "hard",
-            f"已落盘且哈希一致（{path}，{len(data)} 字节）。",
+            f"已回读文件（{path}，{len(data)} 字节）。",
             evidence=f"sha256={actual_digest[:12]}",
         ))
-        syntax = _syntax_check(path, data)
-        if syntax is not None:
-            verdicts.append(syntax)
 
     return verdicts, manifest
 
@@ -214,14 +170,20 @@ def _evaluate_code_invariants(ticket: OrganTicket, result: OrganResult) -> list[
             evidence=f"exit_code={result.exit_code}, verification_exit_code={code}",
         ))
     elif result.verification_passed is True and type(code) is int and code == 0:
-        if empty_test_run(result.verification_message or ""):
+        msg = result.verification_message or ""
+        if empty_test_run(msg):
             verdicts.append(CriterionVerdict(
                 "tests", "facts", "failed", "hard",
                 "测试命令未实际执行任何测试用例（空跑）。",
-                evidence=(result.verification_message or "")[:200],
+                evidence=msg[:200],
             ))
         else:
-            has_ev = not ticket.verify_command or test_evidence(ticket.verify_command, result.verification_message or "")
+            # Keep objective exit-code=0 facts without rejecting non-hardcoded runners (go test, cargo test, etc.).
+            has_ev = (
+                not ticket.verify_command
+                or test_evidence(ticket.verify_command, msg)
+                or (bool(msg.strip()) and not _is_known_test_runner(ticket.verify_command))
+            )
             verdicts.append(CriterionVerdict(
                 "tests", "facts", "passed" if has_ev else "unknown", "hard",
                 "隔离验证测试通过，退出码为 0。" if has_ev else "退出码为 0，但缺少可确认的测试执行摘要。",

@@ -73,23 +73,24 @@ class FrontendObservabilityApisTest(unittest.TestCase):
                             self.assertEqual(res_state.status_code, 200)
                             status = res_state.json()["status"]
                             self.assertEqual(status["latest_memory_funnel"], {"candidates": 12, "selected": 4})
-                            self.assertIn(status["context_epoch_mode"], ("on", "shadow", "off"))
-                            self.assertIn("model_window", status["context_window"])
-                            self.assertIn("base_budget", status["context_window"])
-                            self.assertIn("high_water", status["context_window"])
+                            self.assertEqual(status["brain_mode"], "associative_v3")
+                            self.assertIn("target_frame_tokens", status["frame_policy"])
+                            self.assertIn("echoic_cap_tokens", status["frame_policy"])
+                            self.assertIn("associative_cap_tokens", status["frame_policy"])
+                            self.assertIn("unified_graph", status)
                             self.assertIsInstance(status["semantic_retrieval_enabled"], bool)
                             self.assertIn("compiled", status["precompiler"])
                             self.assertEqual(len(status["trust_tiers"]), 4)
                             self.assertIn("nightly_sleep", status)
 
-                            # 2) /api/memory/context exposes context_epoch, window, omitted_index, funnel
+                            # 2) /api/memory/context exposes consciousness_frame, brain_mode, frame_policy, unified_graph, funnel
                             res_mc = await http.get(f"/api/memory/context?session_id={session_id}")
                             self.assertEqual(res_mc.status_code, 200)
                             mc = res_mc.json()["memory_context"]
-                            self.assertIn("context_epoch", mc)
-                            self.assertIn("context_epoch_mode", mc)
-                            self.assertIn("context_window", mc)
-                            self.assertIn("omitted_index", mc)
+                            self.assertIn("consciousness_frame", mc)
+                            self.assertEqual(mc["brain_mode"], "associative_v3")
+                            self.assertIn("frame_policy", mc)
+                            self.assertIn("unified_graph", mc)
                             self.assertIn("desktop_context", mc)
                             self.assertEqual(mc["funnel"]["candidates"], 12)
                             self.assertEqual(mc["funnel"]["selected"], 4)

@@ -269,11 +269,6 @@ export interface WorkingStateDecision {
   episode_id?: string;
 }
 
-export interface WorkingStateMilestone {
-  summary: string;
-  episode_ids: string[];
-}
-
 export interface WorkingStateCard {
   topic_id: string;
   project_key: string;
@@ -284,9 +279,7 @@ export interface WorkingStateCard {
   rejected_options: string[];
   open_questions: string[];
   key_artifacts: string[];
-  compacted_milestones: WorkingStateMilestone[];
   excluded_episode_ids: string[];
-  last_compacted_seq: number;
   updated_at: string;
 }
 
@@ -328,35 +321,99 @@ export interface ContextTokenBudget {
   used_total: number;
 }
 
-export interface OmittedIndexItem {
-  episode_id: string;
-  label?: string;
-  title?: string;
-  summary?: string;
-  artifact_paths?: string[];
-  created_at?: string;
-  age_hours?: number;
-  reason?: string;
-}
-
-export interface ContextWindowSummary {
+export interface FramePolicySummary {
   model_window: number;
-  base_budget: number;
-  high_water: number;
+  target_frame_tokens: number;
+  echoic_max_turns: number;
+  echoic_cap_tokens: number;
+  associative_cap_tokens: number;
+  invariants_cap_tokens: number;
+  associative_top_k: number;
 }
 
-export interface ContextEpochSnapshot {
-  epoch_id: string;
+export interface EchoicBufferSnapshot {
+  recent_turns: Array<{ role: string; content: string }>;
+  current_goal: string;
+  topic_title: string;
+  tokens: number;
+  folded_episode_ids: string[];
+}
+
+export interface AssociativeNodeItem {
+  node_id: string;
+  node_kind: "episode" | "fact" | "habit" | "actor";
+  title: string;
+  summary: string;
+  pointer_uri: string;
+  score: number;
+  semantic_score: number;
+  ppr_score: number;
+  ebbinghaus_stability: number;
+  credit_weight: number;
+  age_hours: number;
+  via_edge_kinds: string[];
+  reason: string;
+  artifact_paths: string[];
+  actor_meta?: {
+    actor_role?: string;
+    peer_id?: string;
+    capabilities?: string[];
+    shared_files?: string[];
+    verified_count?: number;
+  };
+}
+
+export interface ActiveInvariantItem {
+  invariant_id: string;
+  fact_text: string;
+  kind: "fact" | "constraint" | "decision" | "rejected" | "profile";
+  src_id: string;
+  relation: string;
+  valid_from: string;
+  source_episode_id?: string | null;
+}
+
+export interface ConsciousnessFrameBudget {
+  target_tokens: number;
+  echoic_tokens: number;
+  associative_tokens: number;
+  invariants_tokens: number;
+  used_total: number;
+  echoic_cap: number;
+  associative_cap: number;
+  invariants_cap: number;
+}
+
+export interface EmbeddingStatusSummary {
+  backend: string;
+  is_semantic?: boolean;
+  degraded?: boolean;
+  degraded_reason?: string;
+  model?: string;
+  dimension?: number;
+  fallback_count?: number;
+}
+
+export interface UnifiedGraphStats {
+  total_nodes: number;
+  total_edges: number;
+  nodes_by_kind: Record<string, number>;
+  edges_by_kind: Record<string, number>;
+}
+
+export interface ConsciousnessFrameSnapshot {
+  frame_id: string;
   topic_id: string;
-  epoch_event: string;
-  estimated_tokens: number;
-  base_budget: number;
-  high_water: number;
-  anchor_tokens?: number;
-  anchor_episode_ids?: string[];
-  folded_episode_ids?: string[];
-  omitted_index?: OmittedIndexItem[];
-  created_at?: string;
+  project_key: string;
+  echoic: EchoicBufferSnapshot;
+  associative_nodes: AssociativeNodeItem[];
+  active_invariants: ActiveInvariantItem[];
+  historical_facts: BiTemporalEdge[];
+  budget: ConsciousnessFrameBudget;
+  assembly_ms: number;
+  funnel: Record<string, number>;
+  pointers_available: boolean;
+  embedding_status?: EmbeddingStatusSummary;
 }
 
 export interface DesktopContextDirectory {
@@ -599,11 +656,10 @@ export interface MemoryContextBundle {
   hot_turns: Array<{ role: string; content: string }>;
   budget: ContextTokenBudget;
   assembly_ms: number;
-  context_epoch?: ContextEpochSnapshot | null;
-  context_epoch_mode?: string;
-  context_window?: ContextWindowSummary | null;
-  omitted_index?: OmittedIndexItem[];
-  folded_episode_ids?: string[];
+  brain_mode?: string;
+  frame_policy?: FramePolicySummary | null;
+  unified_graph?: UnifiedGraphStats | null;
+  consciousness_frame?: ConsciousnessFrameSnapshot | null;
   funnel?: Record<string, number>;
   desktop_context?: DesktopContextDirectory | null;
 }
@@ -657,8 +713,7 @@ export interface DesktopSnapshot {
     core_summary: string;
   }>;
   memory_context?: MemoryContextBundle | null;
-  context_epoch?: ContextEpochSnapshot | null;
-  omitted_index?: OmittedIndexItem[];
+  consciousness_frame?: ConsciousnessFrameSnapshot | null;
 }
 
 export type ApprovalStatus = "pending" | "approved" | "rejected" | "interrupted";
@@ -753,11 +808,20 @@ export interface StatusSnapshot {
   model_tiers?: Record<string, string>;
   nightly_sleep?: NightlySleepStatus | null;
   peer_space?: PeerSpaceDetail | null;
-  context_epoch_mode?: string;
-  context_window?: ContextWindowSummary | null;
+  brain_mode?: string;
+  frame_policy?: FramePolicySummary | null;
+  unified_graph?: UnifiedGraphStats | null;
   semantic_retrieval_enabled?: boolean;
   precompiler?: PrecompilerStatus | null;
   trust_tiers?: TrustTierDescriptor[];
+  health?: {
+    embedding_backend?: string;
+    embedding_model?: string;
+    embedding_degraded?: boolean;
+    embedding_degraded_reason?: string;
+    embedding_fallback_count?: number;
+    memory_degraded_errors?: number;
+  };
 }
 
 export interface NeuralEvent {

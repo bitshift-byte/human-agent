@@ -5,10 +5,25 @@ from __future__ import annotations
 from typing import Any, Protocol, runtime_checkable
 
 from human_agent.contracts import (
-    ActivatedNode, AppraisalDecision, ObservationEvent, ProspectiveIntention,
+    ActivatedNode, AppraisalDecision, EncodedEpisodePayload, ObservationEvent, ProspectiveIntention,
     BrainDecision, BrainReviewAction, BrainReviewDecision, DesktopSnapshot, OrganReportPacket,
     TopicRouteDecision, TopicSummary,
 )
+
+
+@runtime_checkable
+class MemoryEncoderPort(Protocol):
+    async def encode_episode(
+        self,
+        *,
+        user_text: str,
+        assistant_text: str,
+        source_kind: str = "chat",
+        actor_id: str | None = None,
+        objective_success: bool | None = None,
+        artifact_paths: list[str] | None = None,
+        existing_facts: list[str] | None = None,
+    ) -> EncodedEpisodePayload | None: ...
 
 
 @runtime_checkable

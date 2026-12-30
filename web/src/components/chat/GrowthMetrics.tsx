@@ -177,20 +177,24 @@ export function GrowthMetrics({ sessionId }: { sessionId: string }) {
             快通道：{brainStatus.fast_review_skip ? "已开启" : "已关闭"}
           </p>
           <p>
-            上下文模式：{brainStatus.context_epoch_mode === "on" ? "锯齿免压缩" : brainStatus.context_epoch_mode === "shadow" ? "影子对照" : "传统窗口"}
-            {brainStatus.context_window && (
+            大脑架构：{brainStatus.brain_mode === "associative_v3" ? "V3.0 全联想神经网络大脑（1+1+1 意识帧）" : (brainStatus.brain_mode ?? "V3.0 全联想大脑")}
+            {brainStatus.frame_policy && (
               <>
-                {" · "}窗口 {(brainStatus.context_window.model_window / 1000).toFixed(0)}k
-                （基线 {(brainStatus.context_window.base_budget / 1000).toFixed(1)}k / 高水位 {(brainStatus.context_window.high_water / 1000).toFixed(1)}k）
+                {" · "}意识帧目标 {(brainStatus.frame_policy.target_frame_tokens / 1000).toFixed(1)}k tok
+                （回声 {brainStatus.frame_policy.echoic_cap_tokens} / 联想 {brainStatus.frame_policy.associative_cap_tokens} / 钉死 {brainStatus.frame_policy.invariants_cap_tokens}）
               </>
             )}
           </p>
           <p>
-            本地 ONNX 语义检索：{brainStatus.semantic_retrieval_enabled ? "已启用" : "未配置（回退混合检索）"}
+            语义向量：{brainStatus.health?.embedding_backend === "openai_compat"
+              ? `远程语义 (${brainStatus.health.embedding_model || "embeddings"})`
+              : brainStatus.health?.embedding_backend === "local_onnx"
+                ? `本地 ONNX (${brainStatus.health.embedding_model || "onnx"})`
+                : "显式降级词袋（建议配置 OPENAI_EMBEDDING_MODEL 或 LOCAL_ENCODER）"}
             {" · "}
-            睡眠预编译：{brainStatus.precompiler?.compiled
-              ? (brainStatus.precompiler.compiled_at ? brainStatus.precompiler.compiled_at.slice(0, 19).replace("T", " ") : "已编译")
-              : "未编译"}
+            统一图谱：{brainStatus.unified_graph
+              ? `${brainStatus.unified_graph.total_nodes} 节点 / ${brainStatus.unified_graph.total_edges} 突触`
+              : "就绪"}
           </p>
           {brainStatus.model_tiers && Object.keys(brainStatus.model_tiers).length > 0 && (
             <p>

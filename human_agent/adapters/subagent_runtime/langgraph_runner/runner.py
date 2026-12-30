@@ -700,6 +700,7 @@ class _TaskProgress(AsyncCallbackHandler):
             self._emit_stream({
                 "kind": "tool_end", "id": str(run_id), "tool": meta[0], "title": meta[1],
                 "detail": meta[2], "status": "done" if display_ok else "error",
+                **({"read_path": read[0]} if read and read[1] and status_ok and text_out.strip() else {}),
                 **({"output": output_preview} if output_preview else {}),
                 **({"duration_ms": duration_ms} if duration_ms is not None else {}),
             })
@@ -921,6 +922,8 @@ class LangGraphSubAgentRuntime:
 
         def emit_stream(entry: dict[str, Any]) -> None:
             if not quiet and self._on_stream is not None:
+                if organ_id != "verifier_judge":
+                    entry.pop("read_path", None)
                 self._on_stream(task_id, organ_id, entry)
 
         external_target: ExternalReadTarget | None = None
@@ -1067,7 +1070,7 @@ class LangGraphSubAgentRuntime:
         if allowed_tools is not None:
             allowed_tools = (set(allowed_tools) - disallowed) | {request_missing_input.name}
         hidden_tools = set(disallowed)
-        if not writable or force_read_only:
+        if not writable or force_read_only or read_only or expected_result == "inspect":
             hidden_tools.update({"write_workspace_file", "write_binary_file", "apply_patch"})
         if force_read_only:
             hidden_tools.add("run_workspace_command")

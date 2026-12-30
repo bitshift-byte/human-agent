@@ -1,10 +1,8 @@
-"""Verification-as-Code deterministic engine, domain verifier pack registry, and non-regression patching."""
-
+"""Offline benchmark compatibility only. Never decides a live delivery."""
 from __future__ import annotations
 
 import ast
 import csv
-import fnmatch
 import io
 import json
 import math
@@ -18,15 +16,6 @@ from human_agent.contracts import (
     VerificationContract,
 )
 from human_agent.ports import DomainVerifierPack
-
-
-def _match_text_spec(spec: str, text: str) -> bool:
-    """Match a literal substring or line-oriented glob pattern without regex."""
-    if not spec:
-        return False
-    if "*" in spec or "?" in spec:
-        return any(fnmatch.fnmatchcase(line, spec) for line in text.splitlines()) or fnmatch.fnmatchcase(text, spec)
-    return spec in text
 
 
 def _extract_labeled_numbers(label: str, text: str) -> list[str]:
@@ -92,18 +81,22 @@ def _eval_rule(
             return ok, f"行数范围检查（实际 {count} 行，期望 {expected}）。"
         return None, "line_count 规则缺少有效 expected。"
 
-    if kind in ("text_contains", "regex_match"):
+    if kind == "first_line_contains":
+        first = text.partition("\n")[0]
+        return str(rule.expected) in first, "核对首行中的预期文字。"
+
+    if kind == "text_contains":
         spec = rule.pattern or (str(rule.expected) if rule.expected is not None else "")
         if not spec:
             return None, f"{kind} 规则缺少匹配目标。"
-        hit = _match_text_spec(spec, text)
+        hit = spec in text
         return hit, "已命中要求内容。" if hit else f"未命中要求内容：{spec}"
 
-    if kind in ("text_forbid", "regex_forbid"):
+    if kind == "text_forbid":
         spec = rule.pattern or (str(rule.expected) if rule.expected is not None else "")
         if not spec:
             return None, f"{kind} 规则缺少禁用目标。"
-        hit = _match_text_spec(spec, text)
+        hit = spec in text
         return not hit, "未发现禁用内容。" if not hit else f"命中了禁用内容：{spec}"
 
     if kind == "json_keys":
@@ -157,6 +150,13 @@ def _eval_rule(
         if missing_syms:
             return False, f"AST 缺少指定符号：{', '.join(missing_syms)}"
         return True, f"Python AST 合法并包含全部 {len(expected_syms)} 个符号。"
+
+    if kind == "json_value":
+        try:
+            actual = json.loads(text)[rule.target]
+        except (KeyError, ValueError, TypeError):
+            return False, "缺少指定 JSON 字段。"
+        return actual == rule.expected and type(actual) is type(rule.expected), "比较独立样本的字段值。"
 
     if kind == "numeric_tolerance":
         if not rule.pattern or rule.expected is None:

@@ -13,7 +13,6 @@ import asyncio
 import hashlib
 import json
 import os
-import re
 import shutil
 import statistics
 import subprocess
@@ -342,11 +341,16 @@ def grade_task(spec: dict[str, Any], workspace: Path, held_count: int = 0) -> tu
             spec["verify_cmd"], cwd=workspace, capture_output=True, text=True, timeout=30,
         )
         out = (proc.stdout + "\n" + proc.stderr).strip()
-        m = re.search(r"Ran (\d+) tests?", out)
-        tests_run = int(m.group(1)) if m else 0
-        fm = re.search(r"failures=(\d+)", out)
-        em = re.search(r"errors=(\d+)", out)
-        tests_failed = (int(fm.group(1)) if fm else 0) + (int(em.group(1)) if em else 0)
+        tests_run = tests_failed = 0
+        for line in out.splitlines():
+            words = line.split()
+            if len(words) >= 3 and words[0] == "Ran" and words[1].isdecimal() and words[2] in {"test", "tests"}:
+                tests_run = int(words[1])
+            if line.startswith("FAILED ("):
+                for entry in line.removeprefix("FAILED (").removesuffix(")").split(","):
+                    name, _, count = entry.strip().partition("=")
+                    if name in {"errors", "failures"} and count.isdecimal():
+                        tests_failed += int(count)
         passed = intact and impl_modified and proc.returncode == 0 and tests_run > 0 and tests_failed == 0
         detail = out.splitlines()[-1] if out else f"rc={proc.returncode}"
         if not intact:

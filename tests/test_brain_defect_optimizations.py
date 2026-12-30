@@ -36,7 +36,7 @@ from human_agent.contracts import (
     VerifiedFile,
     WorkspaceBrief,
 )
-from human_agent.core.acceptance import (
+from human_agent.core.evaluation import (
     VerifierPackRegistry,
     apply_targeted_patch,
     evaluate_contract,
@@ -205,7 +205,7 @@ class TestBrainDefectOptimizations(unittest.IsolatedAsyncioTestCase):
             version=1,
             artifact="flow.md",
             rules=(
-                AssertionRule(key="title_20", kind="text_contains", expected="# *20 条消息*"),
+                AssertionRule(key="title_20", kind="first_line_contains", expected="# 流程图（20 条消息）"),
                 AssertionRule(key="body_20", kind="text_contains", expected="共 20 条消息"),
             ),
         )

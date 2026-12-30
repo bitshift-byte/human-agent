@@ -1,4 +1,7 @@
+"""Legacy SQLite grants are data only. They may never reactivate a content validator."""
 from pathlib import Path
+from hashlib import sha256
+import json
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -44,10 +47,21 @@ class MethodTests(unittest.TestCase):
         )
 
     def act(self, session, action, item=None, **extra):
-        data = dict(action="method_" + action, generation=self.store.session_generation(session), **extra)
+        # Exercise the migration boundary separately from the retired HTTP endpoint.
+        action = "method_" + action if action else ""
+        data = dict(id="", operation="", version="", code="", columns={}, metric="",
+                    generation=self.store.session_generation(session))
+        data.update(extra)
         if item:
             data.update(id=item["id"], version=item["version"])
-        return self.methods.manage(session, data)
+        def digest(*values):
+            return sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
+        return self.store.method_request("p", session, action, data, digest)
+
+    def test_old_grants_cannot_enable_automatic_acceptance(self):
+        self.assertFalse(self.methods.select("a", self.spec))
+        with self.assertRaises(ValueError):
+            self.methods.manage("a", {"action":"method_approve", "id":self.source["id"]})
 
     def test_single_redemption_revoke_and_abstention(self):
         code = self.act("a", "issue", self.source)["code"]
@@ -59,16 +73,20 @@ class MethodTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             self.act("b", "redeem", code=code, metric="结存量", columns=self.columns)
         self.act("b", "approve", pending)
-        self.assertFalse(self.methods.select("b", {**self.spec, "required": ["number"]})["loaded"])
-        self.assertEqual(self.methods.select("b", self.spec)["selected"], pending["id"])
+        self.assertFalse(self.methods.select("b", {**self.spec, "required": ["number"]}))
+        stored = self.act("b", "")["items"][0]
+        self.assertEqual((stored["id"], stored["state"]), (pending["id"], "approved"))
+        self.assertFalse(self.methods.select("b", self.spec))
         self.act("a", "revoke", self.source)
+        self.assertEqual(self.act("b", "")["items"][0]["state"], "disabled")
         self.assertFalse(self.methods.select("b", self.spec))
 
     def test_two_distinct_failures_disable(self):
         pending = self.act("a", "map", self.source, metric="结存量", columns=self.columns)["items"][0]
         self.act("a", "approve", pending)
-        current = self.methods.select("a", self.spec)
+        current = {"selected":pending["id"]}
         for n in ("one", "one", "two"):
-            self.assertTrue(self.methods.select("a", self.spec))
+            self.assertEqual(self.act("a", "")["items"][0]["state"], "approved")
             self.record("a", n, {**current, "loaded": True, "grade": "failed"})
+        self.assertEqual(self.act("a", "")["items"][0]["state"], "disabled")
         self.assertFalse(self.methods.select("a", self.spec))

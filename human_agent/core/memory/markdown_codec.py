@@ -187,7 +187,7 @@ def render_user_markdown(
     """Render USER.md while preserving all human-edited sections verbatim."""
     default_header = (
         "# USER.md — 个人画像与长期偏好\n\n"
-        "> 此区域可直接编辑，保存后会自动通过双时态事实写入 HCME v2 长期记忆。\n\n"
+        "> 此区域可直接编辑，保存后会自动通过双时态事实写入统一联想记忆图谱。\n\n"
         "## 我的显式偏好\n"
         "- 回复语言：简洁中文为主，代码与路径使用反引号标注\n"
     )

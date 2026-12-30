@@ -8,7 +8,6 @@ import asyncio
 import json
 import math
 import os
-import re
 import sqlite3
 import sys
 import tempfile
@@ -44,6 +43,7 @@ from human_agent.channels.scheduler import UserScheduleManager
 from human_agent.contracts import (
     ActionType,
     BrainDecision,
+    CriterionVerdict,
     DesktopSnapshot,
     EventKind,
     IMChannelConfig,
@@ -58,6 +58,7 @@ from human_agent.contracts import (
     SpecialistProposal,
     UserScheduleSpec,
 )
+from human_agent.core.acceptance import AcceptancePipeline
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager, OrganPlasticityEngine
 from human_agent.core.memory import HippocampalMemoryEngine
@@ -147,7 +148,7 @@ async def _case_hcme_compaction_fidelity() -> tuple[bool, str, float | None]:
         store = SQLiteMemoryStore(Path(tmp) / "memory.db")
         try:
             engine = HippocampalMemoryEngine(
-                store=store, embedder=HybridEmbeddingProvider(), project_key="eval-proj", zone_e_budget=600,
+                store=store, embedder=HybridEmbeddingProvider(), project_key="eval-proj",
             )
             ep1 = engine.ingest_episode(
                 session_id="s1",
@@ -171,7 +172,8 @@ async def _case_hcme_compaction_fidelity() -> tuple[bool, str, float | None]:
                 any("必须保持单机 SQLite 存储" in c for c in ws.constraints)
                 and any("human_agent/core/memory/engine.py" in a for a in ws.key_artifacts)
                 and any(d.get("episode_id") == ep1.episode_id for d in ws.decisions)
-                and len(ws.compacted_milestones) > 0
+                and len(bundle.hot_turns) <= 4
+                and bundle.budget.used_total <= 2500
                 and bundle.budget.zone_e_tokens <= 600
                 and bundle.assembly_ms < 80.0
             )
@@ -186,7 +188,7 @@ async def _case_hcme_memory_fetch_e2e() -> tuple[bool, str, float | None]:
         graph = SQLiteGraphStore(root / "brain.db")
         mem_store = SQLiteMemoryStore(root / "memory.db")
         engine = HippocampalMemoryEngine(
-            store=mem_store, embedder=HybridEmbeddingProvider(), project_key="eval-proj", zone_e_budget=400,
+            store=mem_store, embedder=HybridEmbeddingProvider(), project_key="eval-proj",
         )
         bus = NerveBus()
         replies: list[str] = []
@@ -462,7 +464,7 @@ async def _case_approval_session_whitelist() -> tuple[bool, str, float | None]:
                 return OrganResult(ticket.task_id, self.organ_id, allowed_shell and not allowed_del, "checked")
 
         policy = DefaultSpinalPolicy(extra_patterns=[
-            ("shell_command", re.compile(r"\bls\b"), "执行 shell 命令需要批准。"),
+            ("shell_command", lambda command: "ls" in command.split(), "执行 shell 命令需要批准。"),
         ])
         llm = _ScriptedBrainLLM(lambda _, __: BrainDecision(
             ActionType.DISPATCH_ORGAN, "执行检查", target_organ="organ_code_hands",
@@ -1177,8 +1179,27 @@ async def _case_per_habit_file_credit() -> tuple[bool, str, None]:
             })
             return parse_response(response.choices[0].message, desktop)
 
+        class RecordedHabitReview:
+            """Labels for these four synthetic drafts only. No online grading rules."""
+            labels = iter(("failed", "failed", "passed", "passed"))
+
+            async def evaluate_criteria(self, *, criteria, artifact_paths, **kwargs):
+                status = next(self.labels)
+                assert [c.id for c in criteria] == ["meets_request", f"habit:{habit.neuron_id}"]
+                document, = artifact_paths
+                return (
+                    CriterionVerdict("meets_request", "semantic", "passed", "hard",
+                                     "日期与原文一致。", evidence=f"{document}:L2、input.txt:L1"),
+                    CriterionVerdict(f"habit:{habit.neuron_id}", "semantic", status, "soft",
+                                     "离线标题复核样本", evidence=f"{document}:L1"),
+                ), None, 0
+
         bus = NerveBus()
         brain = SupervisorBrain(bus=bus, store=store, llm=_ScriptedBrainLLM(dispatch))
+        brain.acceptance_pipeline = AcceptancePipeline(
+            read_bytes=lambda path: (root / path).read_bytes() if (root / path).is_file() else None,
+            judge=RecordedHabitReview(),
+        )
         brain.register_organ(SearchEyesOrgan(root, LangGraphSubAgentRuntime(root, api_key="test")))
         bus.start()
         weights, deliveries = [], []
@@ -1406,7 +1427,7 @@ async def run_live_eval() -> dict[str, Any]:
             mem_store = SQLiteMemoryStore(root / "memory.db")
             try:
                 engine = HippocampalMemoryEngine(
-                    store=mem_store, embedder=HybridEmbeddingProvider(), project_key="live-eval", zone_e_budget=400,
+                    store=mem_store, embedder=HybridEmbeddingProvider(), project_key="live-eval",
                 )
                 ep1 = engine.ingest_episode(
                     session_id="ls1", topic_id="lt1", sequence=1,

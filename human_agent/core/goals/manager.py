@@ -159,15 +159,16 @@ class GoalManager:
             self.decisions.development.bind_specialist(prepared)
         return prepared
 
-    async def scrutinize(self,ticket,result):
-        if not self.review or not self.review.can_deliver(result) or not ticket.requirements.get("sources") or ticket.requirements.get("kind") not in ("document","spreadsheet"):
-            return
-        goal = self._running(ticket.session_id,ticket.request_id)
+    async def scrutinize(self, ticket: OrganTicket, result: OrganResult) -> dict | None:
+        if not self.review or not self.review.can_deliver(result) or "semantic" in self.review.disabled:
+            return None
+        goal = self._running(ticket.session_id, ticket.request_id)
         self.guard_decision(goal)
-        if goal and goal.semantic_review and goal.current:
-            await inspect_claims(self.review,self.planner,ticket,result,goal)
+        if goal and goal.semantic_review and goal.current and ticket.requirements:
+            return await inspect_claims(self.review, self.planner, ticket, result, goal)
+        return None
 
-    def assess(self, ticket: OrganTicket, result: OrganResult) -> dict:
+    def assess(self, ticket: OrganTicket, result: OrganResult, *, semantic: dict | None = None) -> dict:
         if not self.review or not ticket.requirements:
             return {}
         goal = self._running(ticket.session_id or "", ticket.request_id or "") if ticket.goal_step else None
@@ -177,7 +178,7 @@ class GoalManager:
         if self.decisions and ticket.routing.get("lesson") and self.decisions.lesson(
                 ticket.session_id, ticket.requirements["required"]).get("id")!=ticket.routing["lesson"]:
             raise GoalConflict("复核提醒已撤回，请重新确认。")
-        return self.review.assess(ticket, result, goal)
+        return self.review.assess(ticket, result, goal, semantic=semantic if goal and goal.semantic_review else None)
 
     def revoke(self, root: str) -> None:
         if self.review:
@@ -319,11 +320,18 @@ class GoalManager:
         if action == "replan":
             return await self._plan(goal, data)
         if action == "accept" and step.status == "review":
+            if self.review and (self._stale_inputs(goal) or any(
+                src.get("digest") and not self.review.verifier.matches(src["path"], src["digest"])
+                for src in step.requirements.get("sources", ())
+            )):
+                return self.block(goal, "输入材料已变化，请重新核对后再验收。")
             return self._advance(goal, step, "用户已验收")
         if action in ("run", "run_all"):
             repair = data.get("allow_repair", False)
             if type(repair) is not bool:
                 raise ValueError("请明确是否允许修订临时副本。")
+            if repair and not goal.semantic_review:
+                raise ValueError("自动修订需要先启用独立语义复核。")
             if repair and (not self.review or not self.review.repairs_enabled or not any(
                 repairable(s.requirements) for s in goal.steps if s.status != "done"
             )):
@@ -410,9 +418,8 @@ class GoalManager:
         if (not readback or not readback.digest or readback.path != step.artifact
                 or readback.path not in result.artifact_paths):
             return "mismatch"
-        if not step.contains:
-            return "review"
-        return "verified" if any(step.contains in line for line in readback.lines[:2]) else "mismatch"
+        # Legacy plans only have a phrase and no evidence of an independent decision.
+        return "review"
 
     def _advance(self, goal: LongTermGoal, step: GoalStep, evidence: str) -> LongTermGoal:
         if self.review and all(s is step or s.status == "done" for s in goal.steps):
@@ -450,25 +457,26 @@ class GoalManager:
             return self.block(goal, reason[:180] + " 请在目标中检查预算与已用额度。")
         if turn.status != "replied":
             return self.block(goal, "本次执行中断或失败，请核对再重试。")
-        if any(t.status == "needs_input" for t in turn.tasks):
-            return self.block(goal, "请查看对话中缺少的材料，补充后调整计划。")
         if goal.current and goal.current.audit and goal.current.audit.get("outcome") != "passed":
             audit = goal.current.audit
             reason = next((c["detail"] for c in audit.get("checks", []) if c["status"] != "passed"),
                           "尚无完整验收证据。")
             return self.block(goal, reason, review=bool(audit.get("manual_review")))
+        if any(t.status == "needs_input" for t in turn.tasks):
+            return self.block(goal, "请查看对话中缺少的材料，补充后调整计划。")
         if any(t.status != "completed" or t.goal_check == "failed" for t in turn.tasks):
             return self.block(goal, "任务未成功交付，请检查执行详情。")
         if any(t.goal_check == "mismatch" for t in turn.tasks):
-            return self.block(goal, "实际文件或首两行内容未通过核对，请检查结果后重试。")
+            return self.block(goal, "实际文件或内容未通过核对，请检查结果后重试。")
         if len(turn.tasks) == 1 and turn.tasks[0].goal_check == "verified" and goal.current:
             audit = goal.current.audit
-            if audit:
+            if audit and any(c.get("layer") == "semantic" and c["status"] == "passed" and c.get("evidence")
+                             for c in audit.get("checks", ())):
                 evidence = f"{len(audit['checks'])} 项核对通过"
                 if audit.get("corrected"):
                     evidence += "，已修订临时副本并重新验收"
                 return self._advance(goal, goal.current, evidence)
-            return self._advance(goal, goal.current, f"已回读 {goal.current.artifact} 并匹配指定短语")
+            return self.block(goal, "未找到独立复核证据，请人工验收。", review=True)
         return self.block(goal, "缺少可自动判定的证据，请查看对话结果后验收。", review=True)
 
     def recover(self) -> None:

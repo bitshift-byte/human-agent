@@ -49,6 +49,7 @@ from human_agent.contracts import (
     utc_now_iso,
 )
 from human_agent.core.bus import NerveBus
+from human_agent.core.memory import HippocampalMemoryEngine
 from human_agent.core.peers import PeerDirectory
 from human_agent.ports import ConversationStore, GraphStore, OrganPlugin
 
@@ -170,6 +171,7 @@ class UnifiedPeerCollaboration:
         a2a_mdns_enabled: bool | None = None,
         conversations: ConversationStore | None = None,
         default_server_name: str = "Human Agent",
+        memory_engine: HippocampalMemoryEngine | None = None,
     ) -> None:
         self._workspace = workspace.resolve()
         self._runtime_dir = runtime_dir
@@ -177,6 +179,7 @@ class UnifiedPeerCollaboration:
         self._bus = bus
         self._on_progress = on_progress
         self._conversations = conversations
+        self._memory_engine = memory_engine
         store_dir = runtime_dir if runtime_dir is not None else (self._workspace / ".human-agent")
         self._exchanges_path = store_dir / "a2a_exchanges.json"
         self._exchanges: deque[dict[str, Any]] = deque(self._load_exchanges(), maxlen=_MAX_EXCHANGES)
@@ -311,7 +314,54 @@ class UnifiedPeerCollaboration:
     def _a2a_profiles(self) -> list[PeerProfile]:
         return [_profile_from_a2a(item) for item in self._effective_a2a_configs()]
 
+    def sync_peers_to_unified_graph(self) -> int:
+        """Project online/paired A2A & LAN peers as Actor nodes with capabilities, shared files, and reputation."""
+        if self._memory_engine is None:
+            return 0
+        configs = self._effective_a2a_configs()
+        profiles = [_profile_from_a2a(item) for item in configs]
+        reputations = self._a2a_directory.reputation_snapshot(profiles)
+        cfg_map = {item.agent_id: item for item in configs}
+        synced = 0
+        for profile in profiles:
+            cfg = cfg_map.get(profile.peer_id)
+            reps = reputations.get(profile.peer_id, ())
+            best_weight = max((r.weight for r in reps), default=0.62)
+            verified_total = sum(r.verified_count for r in reps)
+            shared_files: list[str] = []
+            if cfg and isinstance(cfg.cached_card, dict):
+                raw_files = cfg.cached_card.get("sharedFiles") or cfg.cached_card.get("shared_files") or []
+                if isinstance(raw_files, list):
+                    shared_files = [str(f).strip() for f in raw_files if str(f).strip()][:16]
+            cues = [
+                profile.name,
+                profile.title,
+                *profile.capabilities,
+                *(skill.name for skill in profile.skills),
+                *(tag for skill in profile.skills for tag in skill.tags),
+                *shared_files,
+            ]
+            summary = f"{profile.title or '外部 A2A 同伴'} · 专长:{','.join(profile.capabilities[:3])}"
+            if shared_files:
+                summary = f"{summary} · 资料:{','.join(shared_files[:2])}"
+            self._memory_engine.register_actor_node(
+                actor_id=f"actor:peer:{profile.peer_id}",
+                actor_role="peer",
+                peer_id=profile.peer_id,
+                title=profile.name,
+                summary=summary[:80],
+                capabilities=list(profile.capabilities),
+                shared_files=shared_files,
+                trigger_cues=cues,
+                credit_weight=best_weight,
+                verified_count=verified_total,
+                pointer_uri=profile.endpoint_url or "",
+            )
+            synced += 1
+        return synced
+
     def candidates(self, query: str) -> list[PeerCandidate]:
+        self.sync_peers_to_unified_graph()
         mesh_items = self._mesh.candidates(query) if self._mesh is not None else []
         a2a_profiles = self._a2a_profiles()
         a2a_items = self._a2a_directory.rank(query, a2a_profiles)
@@ -400,6 +450,14 @@ class UnifiedPeerCollaboration:
                     reply.verified,
                     outcome_id=_outcome_id(profile.peer_id, ticket.task_id),
                 )
+                if self._memory_engine is not None:
+                    await asyncio.to_thread(
+                        self._memory_engine.record_objective_outcome,
+                        actor_node_id=f"actor:peer:{profile.peer_id}",
+                        success=bool(reply.verified),
+                        label=f"a2a:{capability}",
+                    )
+                    await asyncio.to_thread(self.sync_peers_to_unified_graph)
             except Exception:
                 logger.exception("Could not record A2A peer outcome for task %s", ticket.task_id)
         return OrganResult(
@@ -814,6 +872,7 @@ class UnifiedPeerCollaboration:
                 )
             except ValueError as exc:
                 self._a2a_store.save_sync_result(stored.agent_id, cached_card=None, error=str(exc))
+        self.sync_peers_to_unified_graph()
         return next(item for item in self.list_a2a_agents() if item["agent_id"] == stored.agent_id)
 
     async def refresh_a2a_agent(self, agent_id: str) -> dict[str, Any]:
@@ -867,7 +926,11 @@ class UnifiedPeerCollaboration:
         return data
 
     def build_agent_card(self, base_url: str) -> dict[str, Any] | None:
-        return self._a2a_server.build_card(base_url)
+        card = self._a2a_server.build_card(base_url)
+        if card is not None:
+            shared = self.list_shared_files().get("files") or []
+            card["sharedFiles"] = [item["name"] for item in shared if item.get("name")][:24]
+        return card
 
     def is_a2a_server_enabled(self) -> bool:
         return self._a2a_server.is_enabled()
@@ -1207,6 +1270,7 @@ class UnifiedPeerCollaboration:
             all_by_id.setdefault(cfg.agent_id, cfg)
         all_a2a_profiles = [_profile_from_a2a(item) for item in all_by_id.values()]
         archived_a2a = await asyncio.to_thread(self._a2a_directory.archive, all_a2a_profiles, ())
+        await asyncio.to_thread(self.sync_peers_to_unified_graph)
         if archived_a2a > 0 or self._mesh is None:
             self._bus.emit_nowait(
                 NeuralEvent(

@@ -181,8 +181,8 @@ class BrainAssistantIntegrationTests(unittest.IsolatedAsyncioTestCase):
         # Organ order in stable prefix is deterministic (organ_code_hands before organ_search_eyes)
         self.assertLess(m1[0]["content"].index("organ_code_hands"), m1[0]["content"].index("organ_search_eyes"))
         # Dynamic board & lit neurons reside in dynamic user message block
-        self.assertIn("正在执行 pytest", m2[1]["content"])
-        self.assertIn("先给结论", m2[1]["content"])
+        self.assertIn("正在执行 pytest", m2[-1]["content"])
+        self.assertIn("先给结论", m2[-1]["content"])
 
     async def test_openai_client_trace_emits_prefix_hash_and_cached_tokens(self) -> None:
         traces: list[dict] = []

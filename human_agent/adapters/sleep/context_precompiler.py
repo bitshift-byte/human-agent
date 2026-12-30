@@ -1,4 +1,4 @@
-"""Sleep-time Compute pre-compiler: indexes workspace structure, rules, and failure pitfalls into HCME v2."""
+"""Sleep-time Compute pre-compiler: indexes workspace structure, rules, and failure pitfalls into the Unified Memory Graph."""
 
 from __future__ import annotations
 
@@ -32,7 +32,7 @@ _ENTRYPOINT_CANDIDATES = (
 
 
 class SleepContextPrecompiler:
-    """Offline context pre-compiler backed by HCME v2 bi-temporal graph facts."""
+    """Offline context pre-compiler backed by V3.0 Unified Memory Graph bi-temporal facts."""
 
     def __init__(
         self,

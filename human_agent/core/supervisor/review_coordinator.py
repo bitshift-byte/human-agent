@@ -69,6 +69,7 @@ class ReviewCoordinator:
         self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem,
     ) -> None:
         b = self._brain
+        semantic = None
         try:
             actions, reason = allowed_review_actions(ticket, result)
             packet = build_report(
@@ -110,7 +111,7 @@ class ReviewCoordinator:
                             and not result.spinal_violation and result.exit_code == 0 and not approval_rejected(result)
                             and (decision.action == BrainReviewAction.DELIVER
                                  or ticket.stage_file and decision.action != BrainReviewAction.ASK_USER)):
-                        await b.goals.scrutinize(ticket, result)
+                        semantic = await b.goals.scrutinize(ticket, result)
             except BudgetStop as exc:
                 result.success = False
                 result.one_line_summary = result.deliverable_text = str(exc)
@@ -166,6 +167,7 @@ class ReviewCoordinator:
                 if b._stopping or b._task_state.active_tasks.get(ticket.task_id) is not task:
                     return
                 if (receipt.outcome == "failed" and receipt.repair_hint and ticket.followup_round == 0
+                        and any(item.layer == "semantic" and item.status == "failed" and item.evidence for item in receipt.items)
                         and BrainReviewAction.FOLLOWUP_SAME_ORGAN in actions and not ticket.limb_plan):
                     repair_decision = BrainReviewDecision(
                         BrainReviewAction.FOLLOWUP_SAME_ORGAN,
@@ -179,7 +181,7 @@ class ReviewCoordinator:
                     receipt = replace(receipt, corrected=True, repair_count=ticket.followup_round)
                 task.acceptance = receipt.to_audit_dict()
                 result.acceptance_outcome = receipt.outcome
-            b._finish_review(ticket, result, task, decision, packet)
+            self.finish_review(ticket, result, task, decision, packet, semantic=semantic)
         finally:
             b._task_state.reviews.discard(ticket.task_id)
             b._task_state.running_tickets.pop(ticket.task_id, None)
@@ -273,10 +275,14 @@ class ReviewCoordinator:
         b._task_state.active_tasks.pop(ticket.task_id, None)
         return True
 
-    def learn_organ_result(self, ticket: OrganTicket, result: OrganResult) -> None:
+    def learn_organ_result(
+        self, ticket: OrganTicket, result: OrganResult, *, acceptance_audit: dict | None = None,
+    ) -> None:
         b = self._brain
         try:
-            updated = b._plasticity.assess_delivery(b._store, ticket, result, project_key=b._learning_scope)
+            updated = b._plasticity.assess_delivery(
+                b._store, ticket, result, project_key=b._learning_scope, acceptance_audit=acceptance_audit,
+            )
         except Exception:
             logger.exception("Could not settle verified habit evidence for %s", ticket.task_id)
             return
@@ -289,7 +295,7 @@ class ReviewCoordinator:
 
     def finish_review(
         self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem, decision: BrainReviewDecision,
-        packet: OrganReportPacket,
+        packet: OrganReportPacket, *, semantic: dict | None = None,
     ) -> None:
         b = self._brain
         b._task_state.active_tasks.pop(ticket.task_id, None)
@@ -310,11 +316,11 @@ class ReviewCoordinator:
         )
         completed = (result.success and result.exit_code == 0
                      and result.verification_exit_code in (None, 0) and result.verification_passed is not False)
-        if (b.goals and ticket.requirements and not ask and root_id not in context.superseded_tasks
+        if (b.goals and ticket.goal_step and ticket.requirements and not ask and root_id not in context.superseded_tasks
                 and not result.spinal_violation and not result.needs_input and not approval_rejected(result)
                 and (completed or failed_regression)):
             try:
-                task.acceptance = b.goals.assess(ticket, result)
+                task.acceptance = b.goals.assess(ticket, result, semantic=semantic)
             except Exception as exc:
                 logger.exception("Independent review stopped for %s", root_id)
                 detail = str(exc) if isinstance(exc, ValueError) else "验收服务不可用，请核对已有文件。"
@@ -339,7 +345,7 @@ class ReviewCoordinator:
                 acceptance_message = prefix + reason
                 if ticket.stage_file and not task.acceptance.get("published"):
                     acceptance_message += "未发布临时副本。请核对材料后调整计划。"
-                elif outcome == "unknown" and (result.artifact_paths or ticket.requirements.get("kind") == "review"):
+                elif outcome == "unknown":
                     task.acceptance["manual_review"] = True
                 task.one_line_status = task.final_text = acceptance_message
             elif ticket.stage_file:
@@ -355,9 +361,9 @@ class ReviewCoordinator:
                 logger.exception("Cannot verify goal step for %s", root_id)
                 task.goal_check = "failed"
         pipeline_audit = task.acceptance if isinstance(task.acceptance, dict) and "tier" in task.acceptance else None
-        if pipeline_audit is not None:
-            if b.delivery and ticket.routing.get("delivery"):
-                b.delivery.stop(ticket)
+        # When a delivery journal exists it must settle this very receipt, not
+        # discard it and let a successful write stand in for content review.
+        if pipeline_audit is not None and not (b.delivery and ticket.routing.get("delivery")):
             if root_id not in context.superseded_tasks and not ask:
                 result.acceptance_outcome = pipeline_audit["outcome"]
                 if pipeline_audit["outcome"] == "failed":
@@ -371,9 +377,26 @@ class ReviewCoordinator:
                         result.success = False
                 elif pipeline_audit["outcome"] == "unknown":
                     result.learning_outcome = False
-                    if ticket.expected_result == "file":
-                        task.artifact_paths = list(result.artifact_paths)
-                        task.final_text = result.deliverable_text or result.one_line_summary
+                    task.acceptance["manual_review"] = True
+                    task.artifact_paths = list(result.artifact_paths)
+                    # A status-only read or peer call can finish without making a
+                    # verified content claim. Keep the streamed activity and withhold credit.
+                    receipt_only = (ticket.expected_result == "inspect" and not ticket.acceptance_criteria
+                                    and not result.artifact_paths and not result.deliverable_text
+                                    and not ticket.routing.get("verification_contract"))
+                    if not receipt_only:
+                        task.status = "needs_input"
+                        issue = next((c["detail"] for c in pipeline_audit["checks"] if c["status"] == "unknown"),
+                                     "无法确认全部要求。")
+                        # Preserve the specialist's actual answer on unknown (non-failing) review so transient
+                        # judge timeouts/gaps never destroy valid deliverables, while transparently flagging manual review.
+                        base_body = (result.deliverable_text or result.one_line_summary or "").strip()
+                        if base_body and not ticket.stage_file:
+                            acceptance_message = f"{base_body}\n\n> 待人工验收：{issue}"
+                        else:
+                            acceptance_message = "待人工验收。" + issue
+                        task.final_text = acceptance_message
+                        task.one_line_status = "待人工验收。" + issue
                 elif ticket.expected_result == "file":
                     task.artifact_paths = list(result.artifact_paths)
                     task.final_text = result.deliverable_text or result.one_line_summary
@@ -390,12 +413,16 @@ class ReviewCoordinator:
                 logger.exception("Delivery stopped for %s", root_id)
                 audit = {"outcome": "unknown", "checks": [{"key": "publication", "status": "unknown",
                        "detail": "无法确认交付版本，请核对现有结果。"}]}
-            if enforced:
+            if enforced or pipeline_audit is not None:
                 task.acceptance = audit
                 result.acceptance_outcome = audit["outcome"]
                 if ticket.expected_result == "file":
-                    task.artifact_paths = ([f["path"] for f in audit.get("manifest", [])]
-                                           if not audit.get("published") else list(result.artifact_paths))
+                    if audit["outcome"] == "unknown" and not ticket.stage_file:
+                        audit["manual_review"] = True
+                        task.artifact_paths = list(result.artifact_paths)
+                    else:
+                        task.artifact_paths = ([f["path"] for f in audit.get("manifest", [])]
+                                               if not audit.get("published") else list(result.artifact_paths))
                     result.artifact_paths = list(task.artifact_paths)
                     if audit["outcome"] == "passed":
                         task.final_text = result.deliverable_text or result.one_line_summary
@@ -411,7 +438,8 @@ class ReviewCoordinator:
                                 else f"安全规则已拦截：{issue}"
                             )
                         else:
-                            acceptance_message = "未完成验收。" + issue
+                            prefix = "待人工验收。" if audit["outcome"] == "unknown" else "未完成验收。"
+                            acceptance_message = prefix + issue
                         task.final_text = task.one_line_status = acceptance_message
                         result.success = False
                 elif ticket.limb_plan and ticket.limb_plan.document_plan:
@@ -440,7 +468,7 @@ class ReviewCoordinator:
             result = replace(result, learning_outcome=False)
         credit = b._settle_dynamic_attempts(ticket, result, task, allow_success=accepted)
         if accepted and decision.action == BrainReviewAction.DELIVER:
-            b._learn_organ_result(ticket, result)
+            b._learn_organ_result(ticket, result, acceptance_audit=task.acceptance)
         if not ticket.goal_step and ask and ticket.organ_id in b._organ_state.organs and (
             result.cli_session_id or result.worktree or ticket.organ_id in b._organ_state.dynamic_specs
         ):
@@ -498,6 +526,17 @@ class ReviewCoordinator:
             ticket.limb_plan is not None and any(step.organ_id in b._organ_state.all_dynamic_specs for step in ticket.limb_plan.steps)
         )
         if not uses_specialist_memory and not ticket.goal_step and (not task.acceptance or accepted or ask):
+            objective_ok: bool | None = (
+                result.learning_outcome
+                if isinstance(result.learning_outcome, bool)
+                else (
+                    True if accepted else (
+                        False if (not result.success or result.verification_passed is False or result.approval_denied or result.spinal_violation)
+                        else (result.verification_passed if isinstance(result.verification_passed, bool) else None)
+                    )
+                )
+            )
+            actor_id = f"actor:peer:{ticket.peer_id}" if ticket.peer_id else ticket.organ_id
             b._schedule_memory_ingest(
                 session_id=ticket.session_id,
                 topic_id=ticket.topic_id,
@@ -505,6 +544,9 @@ class ReviewCoordinator:
                 assistant_text=message,
                 artifact_paths=list(result.artifact_paths) if accepted else [],
                 episode_id=f"ep_{ticket.request_id}" if ticket.request_id else None,
+                source_kind="peer_result" if ticket.peer_id else "organ_result",
+                actor_id=actor_id,
+                objective_success=objective_ok,
             )
         b._deliver_organ_result({
             "session_id": ticket.session_id, "request_id": ticket.request_id, "topic_id": ticket.topic_id,
@@ -516,7 +558,8 @@ class ReviewCoordinator:
             ) else None
         ))
         if accepted or not result.success or ask or task.acceptance:
-            b._reflect_result(ticket, result, ask=ask)
+            evidence = b._plasticity.reviewed_habits(task.acceptance)
+            b._reflect_result(ticket, replace(result, reviewed_habits=evidence), ask=ask)
             if ticket.routing.get("skill_match"):
                 task.skill_match = ticket.routing["skill_match"]
                 b._emit_task_progress(task)
@@ -561,8 +604,6 @@ class ReviewCoordinator:
         request_id = payload.get("request_id") or payload.get("task", {}).get("request_id")
         history_text = safe_history or message
         context.desktop.append_turn("assistant", history_text, topic_id=topic, request_id=request_id)
-        if b._session_state.context_epoch_mode == "on" and isinstance(topic, str) and history_text:
-            context.epoch.append_exchange(topic, "", history_text, request_id=request_id)
         if result.needs_input and isinstance(topic, str):
             context.desktop.note_missing_input(topic)
         if isinstance(topic, str) and (peer_id := payload.get("peer_id")):

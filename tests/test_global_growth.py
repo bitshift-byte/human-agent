@@ -199,9 +199,9 @@ class GlobalGrowthTests(unittest.TestCase):
 
         for i in range(2):
             self.fact(i, failed=["number", "citation", "mom", "yoy"])
-        with patch(
-            "human_agent.core.cognition.global_growth.evaluate", return_value=[]
-        ):
+        # This now tests held-out warning selection, not a retired monthly text checker.
+        with patch("human_agent.core.cognition.global_growth._fixtures",
+                   return_value=[([dict(key="scope", status="passed")], True)]):
             self.fact(2, failed=["number", "citation", "mom", "yoy"])
             self.assertFalse(self.view()["candidates"])
         self.assertEqual(

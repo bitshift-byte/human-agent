@@ -149,9 +149,10 @@ class TestArchitectureGuardrails(unittest.TestCase):
         )
 
     def test_zero_regex_across_entire_package(self) -> None:
-        """Entire `human_agent/` package must never import `re` or use regex `pattern=`."""
+        """Keep regex out of runtime, benchmark scripts, and test validators."""
         violations: list[str] = []
-        for py_file in sorted(PKG_ROOT.rglob("*.py")):
+        roots = (PKG_ROOT, REPO_ROOT / "scripts", REPO_ROOT / "tests")
+        for py_file in sorted(p for folder in roots for p in folder.rglob("*.py")):
             tree = ast.parse(py_file.read_text(encoding="utf-8"), filename=str(py_file))
             rel = py_file.relative_to(REPO_ROOT)
             for node in ast.walk(tree):
@@ -164,7 +165,7 @@ class TestArchitectureGuardrails(unittest.TestCase):
                         violations.append(f"{rel}:{node.lineno}: forbidden 'from {node.module} import ...'")
                 elif isinstance(node, ast.Call):
                     for kw in node.keywords:
-                        if kw.arg == "pattern":
+                        if kw.arg == "pattern" and py_file.is_relative_to(PKG_ROOT):
                             violations.append(f"{rel}:{node.lineno}: forbidden regex keyword 'pattern='")
 
         self.assertEqual(

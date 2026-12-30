@@ -469,7 +469,7 @@ export function MarkdownView({
         <hr className="my-5 border-0 border-t border-[var(--border-subtle)]" />
       ),
       a: ({ href, children }) => {
-        const isExternal = Boolean(href && /^https?:\/\//i.test(href));
+        const isExternal = Boolean(href && ["http://", "https://"].some((prefix) => href.toLowerCase().startsWith(prefix)));
         return (
           <a
             href={href}

@@ -1,11 +1,20 @@
-"""Abstract storage port for HCME v2 (Hippocampal-Cortical Memory Engine)."""
+"""Abstract storage port for the V3.0 Unified Associative Memory Graph."""
 
 from __future__ import annotations
 
 from collections.abc import Collection
-from typing import Protocol
+from typing import Any, Protocol
 
-from human_agent.contracts import BiTemporalEdge, MemoryEpisode, MemoryNode, WorkingStateCard
+from human_agent.contracts import (
+    BiTemporalEdge,
+    MemoryEpisode,
+    MemoryNode,
+    UnifiedEdgeKind,
+    UnifiedMemoryEdge,
+    UnifiedMemoryNode,
+    UnifiedNodeKind,
+    WorkingStateCard,
+)
 
 
 class MemoryEngineStore(Protocol):
@@ -16,8 +25,6 @@ class MemoryEngineStore(Protocol):
     def list_topics(
         self, project_key: str | None = None, limit: int = 30, *, namespace: str = "global",
     ) -> list[WorkingStateCard]: ...
-
-    def mark_compacted_seq(self, topic_id: str, sequence: int, *, namespace: str = "global") -> None: ...
 
     def save_episode(self, episode: MemoryEpisode, embedding: bytes | None = None) -> None: ...
 
@@ -97,5 +104,94 @@ class MemoryEngineStore(Protocol):
     def list_embedded_facts(
         self, *, namespace: str = "global", limit: int = 30,
     ) -> list[tuple[BiTemporalEdge, bytes]]: ...
+
+    # --- V3.0 Unified Associative Memory Graph (4 Node Kinds x 4 Synapse Kinds) ---
+    def upsert_unified_node(self, node: UnifiedMemoryNode, embedding: bytes | None = None) -> None: ...
+
+    def get_unified_node(self, node_id: str, *, namespace: str = "global") -> UnifiedMemoryNode | None: ...
+
+    def list_unified_nodes(
+        self,
+        *,
+        project_key: str | None = None,
+        node_kinds: Collection[UnifiedNodeKind] | None = None,
+        include_expired: bool = False,
+        limit: int = 200,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryNode]: ...
+
+    def search_unified_nodes_fts(
+        self,
+        query: str,
+        *,
+        project_key: str | None = None,
+        node_kinds: Collection[UnifiedNodeKind] | None = None,
+        limit: int = 24,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryNode]: ...
+
+    def list_unified_node_embeddings(
+        self,
+        *,
+        project_key: str | None = None,
+        limit: int = 500,
+        namespace: str = "global",
+    ) -> dict[str, bytes]: ...
+
+    def touch_unified_nodes(
+        self, node_ids: Collection[str], *, boost_stability: bool = False, namespace: str = "global",
+    ) -> None: ...
+
+    def upsert_unified_edge(self, edge: UnifiedMemoryEdge) -> None: ...
+
+    def list_unified_edges(
+        self,
+        *,
+        project_key: str | None = None,
+        edge_kinds: Collection[UnifiedEdgeKind] | None = None,
+        include_expired: bool = False,
+        limit: int = 400,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryEdge]: ...
+
+    def list_adjacent_unified_edges(
+        self,
+        node_ids: Collection[str],
+        *,
+        project_key: str | None = None,
+        per_direction: int = 10,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryEdge]: ...
+
+    def reinforce_co_activation(
+        self,
+        node_ids: Collection[str],
+        *,
+        project_key: str,
+        delta: float = 0.08,
+        namespace: str = "global",
+    ) -> int: ...
+
+    def update_unified_credit(
+        self,
+        node_id: str,
+        *,
+        delta: float,
+        promote_threshold: float = 0.72,
+        demote_threshold: float = 0.28,
+        namespace: str = "global",
+    ) -> UnifiedMemoryNode | None: ...
+
+    def decay_and_prune_unified_edges(
+        self,
+        *,
+        decay_factor: float = 0.90,
+        prune_cutoff: float = 0.25,
+        idle_hours: float = 168.0,
+        now_iso: str | None = None,
+        namespace: str = "global",
+    ) -> tuple[int, int]: ...
+
+    def unified_graph_stats(self, *, project_key: str | None = None, namespace: str = "global") -> dict[str, Any]: ...
 
     def close(self) -> None: ...

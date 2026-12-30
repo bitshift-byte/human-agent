@@ -343,6 +343,7 @@ DEFAULT_FACT_SLOTS: tuple[FactSlotSpec, ...] = (
         candidates=(
             ("sqlite", ("sqlite", "sqlite3")),
             ("postgres", ("postgres", "postgresql")),
+            ("mysql", ("mysql",)),
             ("mongodb", ("mongodb", "mongo")),
             ("neo4j", ("neo4j",)),
         ),

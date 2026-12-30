@@ -1,4 +1,4 @@
-"""Contracts for HCME v2 (Hippocampal-Cortical Memory Engine)."""
+"""Contracts for V3.0 Unified Associative Memory Graph and 「1+1+1」 Consciousness Frame."""
 
 from __future__ import annotations
 
@@ -6,6 +6,10 @@ from dataclasses import asdict, dataclass, field
 from typing import Any, Literal
 
 from .graph_models import utc_now_iso
+
+UnifiedNodeKind = Literal["episode", "fact", "habit", "actor"]
+UnifiedEdgeKind = Literal["RELATES_TO", "SUPERSEDES", "SOLVED_BY", "CO_ACTIVATED"]
+UnifiedNodeStatus = Literal["trial", "active", "expired"]
 
 
 def estimate_text_tokens(text: str) -> int:
@@ -15,6 +19,238 @@ def estimate_text_tokens(text: str) -> int:
     cjk = sum(1 for ch in text if ord(ch) > 0x7F)
     ascii_chars = len(text) - cjk
     return max(1, round(cjk * 0.7 + ascii_chars * 0.28))
+
+
+@dataclass(slots=True)
+class UnifiedMemoryNode:
+    """Single node in the Unified Memory Graph: Episode, Fact, Habit/Skill, or Actor."""
+
+    node_id: str
+    node_kind: UnifiedNodeKind
+    project_key: str
+    title: str
+    summary: str
+    pointer_uri: str = ""
+    status: UnifiedNodeStatus = "active"
+    credit_weight: float = 0.62
+    pinned: bool = False
+    stability_hours: float = 168.0
+    access_count: int = 0
+    last_accessed_at: str | None = None
+    valid_from: str = field(default_factory=utc_now_iso)
+    valid_until: str | None = None
+    created_at: str = field(default_factory=utc_now_iso)
+    updated_at: str = field(default_factory=utc_now_iso)
+    metadata: dict[str, Any] = field(default_factory=dict)
+    namespace: str = "global"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class UnifiedMemoryEdge:
+    """Directed synapse in the Unified Memory Graph (RELATES_TO / SUPERSEDES / SOLVED_BY / CO_ACTIVATED)."""
+
+    edge_id: str
+    src_id: str
+    edge_kind: UnifiedEdgeKind
+    dst_id: str
+    label: str = ""
+    weight: float = 0.60
+    confidence: float = 0.85
+    status: UnifiedNodeStatus = "active"
+    source_episode_id: str | None = None
+    valid_from: str = field(default_factory=utc_now_iso)
+    valid_until: str | None = None
+    superseded_by: str | None = None
+    recorded_at: str = field(default_factory=utc_now_iso)
+    project_key: str = "default"
+    namespace: str = "global"
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class EncodedFactChange:
+    """Structured bi-temporal fact proposal extracted by the zero-regex async encoder."""
+
+    subject: str
+    attribute: str
+    value: str
+    fact_text: str
+    supersedes_previous: bool = True
+    confidence: float = 0.88
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class EncodedEpisodePayload:
+    """Strict structured output from the background async memory encoder (zero regex)."""
+
+    episode_summary: str
+    entities: list[str] = field(default_factory=list)
+    fact_changes: list[EncodedFactChange] = field(default_factory=list)
+    solved_by_actor_id: str | None = None
+    solved_by_label: str = ""
+    co_activated_ids: list[str] = field(default_factory=list)
+    importance: float = 0.55
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "episode_summary": self.episode_summary,
+            "entities": list(self.entities),
+            "fact_changes": [f.to_dict() for f in self.fact_changes],
+            "solved_by_actor_id": self.solved_by_actor_id,
+            "solved_by_label": self.solved_by_label,
+            "co_activated_ids": list(self.co_activated_ids),
+            "importance": self.importance,
+        }
+
+
+@dataclass(frozen=True, slots=True)
+class ConsciousnessFramePolicy:
+    """Budget policy for the constant ~1.5K-2.5K token 「1+1+1」 Consciousness Frame."""
+
+    model_window: int = 32000
+    echoic_max_turns: int = 2
+    echoic_cap_tokens: int = 420
+    associative_cap_tokens: int = 1220
+    invariants_cap_tokens: int = 360
+    associative_top_k: int = 10
+    payload_fold_tokens: int = 380
+
+    @property
+    def target_frame_tokens(self) -> int:
+        return self.echoic_cap_tokens + self.associative_cap_tokens + self.invariants_cap_tokens
+
+    @property
+    def output_reserve(self) -> int:
+        return min(
+            max(256, self.model_window // 4),
+            min(4096, max(1024, int(self.model_window * 0.15))),
+        )
+
+    def to_dict(self) -> dict[str, int]:
+        return {
+            "model_window": self.model_window,
+            "target_frame_tokens": self.target_frame_tokens,
+            "echoic_max_turns": self.echoic_max_turns,
+            "echoic_cap_tokens": self.echoic_cap_tokens,
+            "associative_cap_tokens": self.associative_cap_tokens,
+            "invariants_cap_tokens": self.invariants_cap_tokens,
+            "associative_top_k": self.associative_top_k,
+            "output_reserve": self.output_reserve,
+            "payload_fold_tokens": self.payload_fold_tokens,
+        }
+
+
+@dataclass(slots=True)
+class EchoicBuffer:
+    """Layer 1 (~400 tok): verbatim last 1-2 exchanges + current active goal for seamless coreference."""
+
+    recent_turns: list[dict[str, str]] = field(default_factory=list)
+    current_goal: str = ""
+    topic_title: str = ""
+    tokens: int = 0
+    folded_episode_ids: list[str] = field(default_factory=list)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class AssociativeNodeItem:
+    """One activated node surfaced in Layer 2 (~1.2K tok) from the Unified Memory Graph."""
+
+    node_id: str
+    node_kind: UnifiedNodeKind
+    title: str
+    summary: str
+    pointer_uri: str = ""
+    score: float = 0.0
+    semantic_score: float = 0.0
+    ppr_score: float = 0.0
+    ebbinghaus_stability: float = 1.0
+    credit_weight: float = 0.62
+    age_hours: float = 0.0
+    via_edge_kinds: list[str] = field(default_factory=list)
+    reason: str = ""
+    artifact_paths: list[str] = field(default_factory=list)
+    actor_meta: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class ActiveInvariantItem:
+    """One pinned hard constraint or active bi-temporal fact in Layer 3 (~300 tok)."""
+
+    invariant_id: str
+    fact_text: str
+    kind: Literal["fact", "constraint", "decision", "rejected", "profile"] = "fact"
+    src_id: str = ""
+    relation: str = ""
+    valid_from: str = ""
+    source_episode_id: str | None = None
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class ConsciousnessFrameBudget:
+    """Token breakdown across the three fixed-budget layers of the Consciousness Frame."""
+
+    target_tokens: int = 2000
+    echoic_tokens: int = 0
+    associative_tokens: int = 0
+    invariants_tokens: int = 0
+    used_total: int = 0
+    echoic_cap: int = 420
+    associative_cap: int = 1220
+    invariants_cap: int = 360
+
+    def to_dict(self) -> dict[str, int]:
+        return asdict(self)
+
+
+@dataclass(slots=True)
+class ConsciousnessFrame:
+    """Complete 「1+1+1」 Consciousness Frame assembled fresh on every supervisor turn (~1.5K-2.5K tok)."""
+
+    frame_id: str
+    topic_id: str
+    project_key: str
+    echoic: EchoicBuffer
+    associative_nodes: list[AssociativeNodeItem] = field(default_factory=list)
+    active_invariants: list[ActiveInvariantItem] = field(default_factory=list)
+    historical_facts: list[BiTemporalEdge] = field(default_factory=list)
+    budget: ConsciousnessFrameBudget = field(default_factory=ConsciousnessFrameBudget)
+    assembly_ms: float = 0.0
+    funnel: dict[str, int] = field(default_factory=dict)
+    pointers_available: bool = False
+    embedding_status: dict[str, Any] = field(default_factory=dict)
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "frame_id": self.frame_id,
+            "topic_id": self.topic_id,
+            "project_key": self.project_key,
+            "echoic": self.echoic.to_dict(),
+            "associative_nodes": [item.to_dict() for item in self.associative_nodes],
+            "active_invariants": [item.to_dict() for item in self.active_invariants],
+            "historical_facts": [item.to_dict() for item in self.historical_facts],
+            "budget": self.budget.to_dict(),
+            "assembly_ms": round(self.assembly_ms, 2),
+            "funnel": dict(self.funnel),
+            "pointers_available": self.pointers_available,
+            "embedding_status": dict(self.embedding_status),
+        }
 
 
 @dataclass(slots=True)
@@ -28,9 +264,7 @@ class WorkingStateCard:
     rejected_options: list[str] = field(default_factory=list)
     open_questions: list[str] = field(default_factory=list)
     key_artifacts: list[str] = field(default_factory=list)
-    compacted_milestones: list[dict[str, Any]] = field(default_factory=list)
     excluded_episode_ids: list[str] = field(default_factory=list)
-    last_compacted_seq: int = 0
     updated_at: str = field(default_factory=utc_now_iso)
     goal_after_seq: int = 0
 
@@ -49,9 +283,7 @@ class WorkingStateCard:
             rejected_options=[str(x) for x in raw.get("rejected_options", ()) if str(x).strip()],
             open_questions=[str(x) for x in raw.get("open_questions", ()) if str(x).strip()],
             key_artifacts=[str(x) for x in raw.get("key_artifacts", ()) if str(x).strip()],
-            compacted_milestones=[dict(m) for m in raw.get("compacted_milestones", ()) if isinstance(m, dict)],
             excluded_episode_ids=[str(x) for x in raw.get("excluded_episode_ids", ()) if str(x).strip()],
-            last_compacted_seq=int(raw.get("last_compacted_seq", 0)),
             goal_after_seq=int(raw.get("goal_after_seq", 0)),
             updated_at=str(raw.get("updated_at") or utc_now_iso()),
         )
@@ -82,7 +314,7 @@ class MemoryEpisode:
 @dataclass(slots=True)
 class MemoryNode:
     node_id: str
-    node_type: Literal["project", "topic", "entity", "preference", "specialist"]
+    node_type: Literal["project", "topic", "entity", "preference", "specialist", "constraint", "workspace"]
     project_key: str
     title: str
     summary: str
@@ -135,139 +367,9 @@ class RecalledEpisode:
         return asdict(self)
 
 
-@dataclass(frozen=True, slots=True)
-class ContextWindowPolicy:
-    """Clamped sawtooth context window policy derived from the configured model window."""
-
-    model_window: int = 32000
-    base_ratio: float = 0.20
-    high_water_ratio: float = 0.70
-    payload_fold_tokens: int = 500
-    min_base_tokens: int = 4000
-    max_base_tokens: int = 20000
-    min_high_water_tokens: int = 12000
-    max_high_water_tokens: int = 64000
-    omitted_index_max_items: int = 8
-    omitted_index_max_tokens: int = 240
-    exempt_recent_turns: int = 2
-
-    @property
-    def base_budget(self) -> int:
-        raw = int(self.model_window * self.base_ratio)
-        base = max(self.min_base_tokens, min(self.max_base_tokens, raw))
-        if self.model_window < self.min_base_tokens * 2:
-            base = max(400, min(base, int(self.model_window * 0.35)))
-        return base
-
-    @property
-    def high_water(self) -> int:
-        raw = int(self.model_window * self.high_water_ratio)
-        hw = min(self.max_high_water_tokens, raw)
-        if self.model_window >= 20000:
-            hw = max(self.min_high_water_tokens, hw)
-        return max(hw, min(int(self.model_window * 0.80), self.base_budget * 2))
-
-    @property
-    def pinned_quota(self) -> int:
-        return max(200, int(self.base_budget * 0.20))
-
-    @property
-    def tail_quota(self) -> int:
-        return max(400, int(self.base_budget * 0.40))
-
-    @property
-    def ranked_quota(self) -> int:
-        return max(400, self.base_budget - self.pinned_quota - self.tail_quota)
-
-    @property
-    def output_reserve(self) -> int:
-        return min(
-            max(256, self.model_window // 4),
-            min(4096, max(1024, int(self.model_window * 0.15))),
-        )
-
-    def to_dict(self) -> dict[str, int]:
-        return {
-            "model_window": self.model_window,
-            "base_budget": self.base_budget,
-            "high_water": self.high_water,
-            "pinned_quota": self.pinned_quota,
-            "tail_quota": self.tail_quota,
-            "ranked_quota": self.ranked_quota,
-            "output_reserve": self.output_reserve,
-            "payload_fold_tokens": self.payload_fold_tokens,
-        }
-
-
-@dataclass(slots=True)
-class OmittedIndexItem:
-    """Compact directory stub pointing to an episode omitted from the current epoch."""
-
-    episode_id: str
-    age_hours: float
-    label: str
-    artifact_paths: list[str] = field(default_factory=list)
-    reason: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-
-@dataclass(slots=True)
-class ContextEpochState:
-    """Serializable sawtooth epoch state for one conversation topic."""
-
-    epoch_id: str
-    topic_id: str
-    epoch_event: str = "cold_start"
-    anchor_turns: list[dict[str, str]] = field(default_factory=list)
-    anchor_episode_ids: list[str] = field(default_factory=list)
-    appended_turns: list[dict[str, str]] = field(default_factory=list)
-    appended_request_ids: list[str] = field(default_factory=list)
-    folded_episode_ids: list[str] = field(default_factory=list)
-    omitted_index: list[dict[str, Any]] = field(default_factory=list)
-    anchor_tokens: int = 0
-    estimated_tokens: int = 0
-    base_budget: int = 6400
-    high_water: int = 22400
-    created_at: str = field(default_factory=utc_now_iso)
-
-    def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
-
-    @classmethod
-    def from_dict(cls, raw: dict[str, Any]) -> ContextEpochState:
-        return cls(
-            epoch_id=str(raw.get("epoch_id", "")),
-            topic_id=str(raw.get("topic_id", "")),
-            epoch_event=str(raw.get("epoch_event") or "cold_start"),
-            anchor_turns=[
-                {"role": str(t.get("role", "user")), "content": str(t.get("content", ""))}
-                for t in raw.get("anchor_turns", ()) if isinstance(t, dict)
-            ],
-            anchor_episode_ids=[str(x) for x in raw.get("anchor_episode_ids", ()) if str(x).strip()],
-            appended_turns=[
-                {
-                    "role": str(t.get("role", "user")),
-                    "content": str(t.get("content", "")),
-                    **({"request_id": str(t["request_id"])} if t.get("request_id") else {}),
-                }
-                for t in raw.get("appended_turns", ()) if isinstance(t, dict)
-            ],
-            appended_request_ids=[str(x) for x in raw.get("appended_request_ids", ()) if str(x).strip()],
-            folded_episode_ids=[str(x) for x in raw.get("folded_episode_ids", ()) if str(x).strip()],
-            omitted_index=[dict(x) for x in raw.get("omitted_index", ()) if isinstance(x, dict)],
-            anchor_tokens=int(raw.get("anchor_tokens", 0)),
-            estimated_tokens=int(raw.get("estimated_tokens", 0)),
-            base_budget=int(raw.get("base_budget", 6400)),
-            high_water=int(raw.get("high_water", 22400)),
-            created_at=str(raw.get("created_at") or utc_now_iso()),
-        )
-
-
 @dataclass(slots=True)
 class ContextTokenBudget:
-    total_limit: int = 16000
+    total_limit: int = 2000
     zone_a_tokens: int = 0
     zone_b_tokens: int = 0
     zone_c_tokens: int = 0
@@ -291,9 +393,7 @@ class MemoryContextBundle:
     budget: ContextTokenBudget = field(default_factory=ContextTokenBudget)
     assembly_ms: float = 0.0
     funnel: dict[str, int] = field(default_factory=dict)
-    omitted_index: list[OmittedIndexItem] = field(default_factory=list)
-    epoch_event: str = ""
-    folded_episode_ids: list[str] = field(default_factory=list)
+    consciousness_frame: ConsciousnessFrame | None = None
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -307,7 +407,5 @@ class MemoryContextBundle:
             "budget": self.budget.to_dict(),
             "assembly_ms": round(self.assembly_ms, 2),
             "funnel": dict(self.funnel),
-            "omitted_index": [item.to_dict() for item in self.omitted_index],
-            "epoch_event": self.epoch_event,
-            "folded_episode_ids": list(self.folded_episode_ids),
+            **({"consciousness_frame": self.consciousness_frame.to_dict()} if self.consciousness_frame is not None else {}),
         }

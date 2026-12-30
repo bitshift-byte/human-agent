@@ -15,8 +15,7 @@ from pathlib import Path
 
 from human_agent.adapters.collaboration import UnifiedPeerCollaboration, WorkspacePeerService
 from human_agent.adapters.credentials import RuntimeSettingsStore, SystemKeyring, WorkspaceSystemSettings
-from human_agent.adapters.embedding import LocalEncoder, LocalOnnx
-from human_agent.adapters.embedding.hybrid_embedder import HybridEmbeddingProvider
+from human_agent.adapters.embedding import HybridEmbeddingProvider, LocalEncoder, LocalOnnx
 from human_agent.adapters.llm import build_llm_client
 from human_agent.adapters.mcp import JSONMCPConfigStore, MCPClientManager
 from human_agent.adapters.memory_markdown import SpecialistMemory, WorkspaceMemoryMarkdownBridge
@@ -47,14 +46,14 @@ from human_agent.adapters.telemetry.file_logger import TelemetryLogger
 from human_agent.channels.cli import run_cli_loop
 from human_agent.channels.im_gateway import IMChannelGateway, JSONIMChannelStore
 from human_agent.channels.scheduler import HeartbeatScheduler, NightlyScheduler, NightlySettings, UserScheduleManager
-from human_agent.contracts import ContextWindowPolicy, EventKind, NeuralEvent, ObservationSourceKind, SignalLamp
+from human_agent.contracts import EventKind, NeuralEvent, ObservationSourceKind, SignalLamp
 from human_agent.ports import (
     CliTicketRuntime, IMGatewayPort, MCPRegistryPort, MemoryMarkdownPort, RuntimeSettingsPort, SkillEvolutionPort,
     SkillRegistryPort, TicketRuntime, UserSchedulePort, WorktreeError,
 )
 from human_agent.core.bus import NerveBus
 from human_agent.core.dynamic_organs import DynamicOrganManager
-from human_agent.core.memory import HippocampalMemoryEngine
+from human_agent.core.memory import AsyncMemoryEncoder, HippocampalMemoryEngine
 from human_agent.core.orchestration import CerebellumOrchestrator
 from human_agent.core.cognition import Decisions, GlobalDelivery
 from human_agent.core.goals import DeliveryReview, GoalManager
@@ -161,10 +160,9 @@ def assemble_system(
             kind=EventKind.BRAIN_REPLY_DELTA, lamp=SignalLamp.GREEN, source="llm_adapter", payload=delta_payload,
         ))
 
-    context_epoch_mode = cfg.context_epoch_mode
-    window_policy = cfg.window_policy
+    frame_policy = cfg.frame_policy
     llm = build_llm_client(
-        on_trace=_on_llm_trace, on_delta=_on_llm_delta, context_window_policy=window_policy,
+        on_trace=_on_llm_trace, on_delta=_on_llm_delta, frame_policy=frame_policy,
     )
     telemetry.write_banner(f"大脑模型驱动已就绪：{llm.provider_name}")
 
@@ -178,20 +176,21 @@ def assemble_system(
     )
     memory_db_path = store.memory_db_path
     memory_store = store.open_memory()
-    embedder = HybridEmbeddingProvider()
+    embedder = HybridEmbeddingProvider(local_onnx_path=cfg.local_encoder_path or None)
     local_encoder = None
     model_path = cfg.local_encoder_path
-    if model_path:
+    if model_path and not embedder.is_semantic:
         try:
             local_encoder = LocalEncoder(LocalOnnx(Path(model_path).expanduser()))
         except Exception as exc:
             logging.getLogger(__name__).warning(
                 "Local semantic retrieval unavailable (%s). Check HUMAN_AGENT_LOCAL_ENCODER, tokenizer.json "
-                "and the optional semantic dependencies. Continuing with standard retrieval.", type(exc).__name__,
+                "and the optional semantic dependencies. Continuing with explicit degraded retrieval.", type(exc).__name__,
             )
     memory_engine = HippocampalMemoryEngine(
         store=memory_store, embedder=embedder, project_key=workspace.name, semantic_embedder=local_encoder,
     )
+    memory_encoder = AsyncMemoryEncoder(memory_engine, encoder_port=llm)
     # Desktop workspaces can share one database and have the same basename.
     learning_scope = hashlib.sha256(os.fsencode(workspace)).hexdigest()
     proactive_store = store.open_proactive(project_key=learning_scope)
@@ -202,8 +201,8 @@ def assemble_system(
         memory_engine=memory_engine, project_key=workspace.name, proactive_store=proactive_store, learning_scope=learning_scope,
         fast_review_skip=cfg.fast_review_skip,
         shadow_store=shadow_store,
-        context_epoch_mode=context_epoch_mode,
-        context_window_policy=window_policy,
+        frame_policy=frame_policy,
+        memory_encoder=memory_encoder,
     )
 
     def _apply_runtime_policy(updates: dict) -> None:
@@ -292,7 +291,7 @@ def assemble_system(
             StagedDelivery(workspace, protected_paths),
             repairs_enabled=cfg.auto_repair,
             skills_enabled=cfg.frozen.skills_learning_enabled,
-            disabled=set(cfg.frozen.phase5_disabled),
+            disabled=set(cfg.frozen.phase5_disabled) | (set() if cfg.verifier_enabled else {"semantic"}),
         )
         brain.goals = GoalManager(conversations, llm, learning_scope, review, rates=cfg.model_rates)
         if cfg.frozen.global_delivery_mode != "off":
@@ -334,9 +333,15 @@ def assemble_system(
         mcp_registry=mcp_registry, skill_registry=skill_registry, specialist_memory=specialist_memory,
         resolve_model_profile=system_settings.resolve_model_profile, skill_roots=skill_registry.source_roots,
     )
-    if conversations is not None:
-        from .acceptance_wiring import build_acceptance_pipeline
-        brain.acceptance_pipeline = build_acceptance_pipeline(workspace, protected_paths=protected_paths, verifier=review.verifier, command_sandbox=command_sandbox, cfg=cfg, logs_dir=logs, artifacts_dir=artifacts if desktop_paths else None, resolve_model_profile=system_settings.resolve_model_profile)
+    from .acceptance_wiring import build_acceptance_pipeline
+    verifier = review.verifier if conversations is not None else AcceptanceVerifier(
+        workspace, protected_paths, artifacts_dir=artifacts if desktop_paths else None,
+    )
+    brain.acceptance_pipeline = build_acceptance_pipeline(
+        workspace, protected_paths=protected_paths, verifier=verifier, command_sandbox=command_sandbox,
+        cfg=cfg, logs_dir=logs, artifacts_dir=artifacts if desktop_paths else None,
+        resolve_model_profile=system_settings.resolve_model_profile,
+    )
     sb = wire_sandbox_and_organs(
         workspace=workspace, app_root=app_root, contains_app=contains_app, logs=logs, artifacts=artifacts,
         log_prefix=log_prefix, desktop_paths=desktop_paths, protected_paths=protected_paths,
@@ -381,6 +386,7 @@ def assemble_system(
         runtime_dir=desktop_paths.root if desktop_paths else None,
         conversations=conversations,
         default_server_name=f"Human Agent · {workspace.name}",
+        memory_engine=memory_engine,
     )
     brain.set_peer_collaboration(peers)
 
@@ -393,13 +399,13 @@ def assemble_system(
         skill_distiller=skill_evolution,
         context_precompiler=context_precompiler,
         proactive_store=proactive_store,
+        memory_engine=memory_engine,
     )
 
     async def consolidate_at_night() -> bool:
         brain.sync_organ_profiles()
         occurrence = nightly.status()["last_occurrence"]
         report = await consolidator.run_sleep_cycle_async(scheduled_night=occurrence["night"] if occurrence else None)
-        await asyncio.to_thread(memory_engine.consolidate)
         if report.success and occurrence and brain.goals and brain.goals.decisions:
             return brain.goals.decisions.consolidate(occurrence["night"], is_idle)
         return report.success

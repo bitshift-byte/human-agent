@@ -10,7 +10,7 @@ import httpx
 from human_agent.adapters.storage.sqlite import SQLiteGraphStore
 from human_agent.adapters.subagent_runtime.builtin_tools import build_workspace_tools
 from human_agent.bootstrap import assemble_system
-from human_agent.contracts import ActionType, BrainDecision, OrganResult, OrganTicket
+from human_agent.contracts import ActionType, BrainDecision, OrganResult, OrganTicket, SemanticReview
 
 STEP = dict(instruction="请读取 input2.txt，生成文件 card.md。只写两行，第一行写蓝杉简讯，第二行只写原文中的活动日期。",
             acceptance="第一行为蓝杉简讯，第二行为 input2.txt 中活动日期，格式为 YYYY-MM-DD。",
@@ -115,8 +115,15 @@ class DeliveryHttpTests(unittest.IsolatedAsyncioTestCase):
         return OrganResult(ticket.task_id,ticket.organ_id,True,"已生成，日期为17日",artifact_paths=["card.md"],
                            file_readback=receipts["card.md"],learning_outcome=True)
 
-    async def start(self,repair=True):
-        res = await self.c.post(self.url,json={"action":"create","title":"生成活动卡","steps":[STEP]})
+    async def start(self,repair=True, *, semantic=True, step=STEP):
+        self.wrong = SemanticReview(status="failed", detail="活动日与原文不符。",
+            references=[{"document":"draft","line":2},{"document":"input2.txt","line":1}],
+            correction={"line":2,"replacement":"2026-12-18"})
+        self.right = SemanticReview(status="passed", detail="标题及活动日期与来源一致。",
+            references=[{"document":"draft","line":2},{"document":"input2.txt","line":1}])
+        self.reviewer = AsyncMock(side_effect=[self.wrong, self.right])
+        self.app.brain._llm.scrutinize = self.reviewer
+        res = await self.c.post(self.url,json={"action":"create","title":"生成活动卡","steps":[step],"semantic_review":semantic})
         self.assertEqual(res.status_code,200,res.text)
         goal = res.json()["goals"][0]
         req = {"action":"run","goal_id":goal["goal_id"],"revision":goal["revision"],"allow_repair":repair}
@@ -144,7 +151,10 @@ class DeliveryHttpTests(unittest.IsolatedAsyncioTestCase):
         audit = goal["steps"][0]["audit"]
         self.assertTrue(audit["corrected"] and audit["first_failed"])
         self.assertEqual(audit["repair_count"],1)
-        self.assertEqual(len(audit["checks"]),4)
+        self.assertEqual(self.reviewer.await_count, 2)
+        self.assertIn("2026-12-17", self.reviewer.await_args_list[0].args[1])
+        self.assertIn("2026-12-18", self.reviewer.await_args_list[1].args[1])
+        self.assertIn("input2.txt:L1", next(c for c in audit["checks"] if c["key"] == "semantic")["evidence"])
         self.assertTrue(all(row["status"]=="passed" for row in audit["checks"]))
         turn = (await self.c.get("/api/sessions/card")).json()["turns"][0]
         self.assertNotIn("17日",turn["replies"][-1]["text"])
@@ -175,7 +185,7 @@ class DeliveryHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(audit["first_checks"][-1]["status"], "failed")
         review = self.app.brain.goals.review
         history = review.history.acceptance_history(review.project, "organ_search_eyes", audit["task_type"])
-        self.assertEqual([h["status"] for h in history if h["key"] == "date"], ["failed"])
+        self.assertEqual([h["status"] for h in history if h["key"] == "semantic"], ["failed"])
 
     async def test_approved_dependency_uses_producer_receipt_and_rechecks_at_completion(self):
         import hashlib
@@ -234,8 +244,8 @@ class DeliveryHttpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_failed_candidate_remains_in_correction_denominator(self):
         await self.start()
-        with patch.object(self.app.brain.goals.review.verifier, "repair", return_value=None):
-            goal = await self.finish()
+        self.reviewer.side_effect = [self.wrong, self.wrong]
+        goal = await self.finish()
         audit = goal["steps"][0]["audit"]
         self.assertTrue(audit["correction_eligible"])
         self.assertFalse(audit["corrected"])
@@ -270,3 +280,27 @@ class DeliveryHttpTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn("2026-12-18",self.dest.read_text())
         self.assertEqual(goal["steps"][0]["audit"]["outcome"],"failed")
         self.assertFalse(any(row.successes for row in self.app.brain.dynamic_organs.routing.stats()))
+
+    async def test_web_form_requires_manual_acceptance_without_consent(self):
+        await self.start(False, semantic=False, step={**STEP, "contains": ""})
+        goal = await self.finish()
+        self.assertEqual(goal["steps"][0]["status"], "review")
+        self.assertEqual(goal["steps"][0]["audit"]["outcome"], "unknown")
+        self.reviewer.assert_not_awaited()
+        self.assertFalse(any(row.successes for row in self.app.brain.dynamic_organs.routing.stats()))
+
+    async def test_missing_evidence_cannot_publish_or_learn(self):
+        await self.start()
+        self.reviewer.side_effect = [SemanticReview(status="passed", detail="ok", references=[])]
+        goal = await self.finish()
+        self.assertEqual(goal["status"], "blocked")
+        self.assertFalse(self.dest.exists())
+
+    async def test_web_form_does_not_mistake_a_matching_title_for_correct_content(self):
+        await self.start(False, step={**STEP, "contains": ""})
+        goal = await self.finish()
+        self.assertEqual(goal["steps"][0]["audit"]["outcome"], "failed")
+        request, candidate, sources = self.reviewer.await_args.args
+        self.assertIn(STEP["acceptance"], request)
+        self.assertEqual(candidate, self.text)
+        self.assertEqual(sources, {"input2.txt": self.src.read_text()})

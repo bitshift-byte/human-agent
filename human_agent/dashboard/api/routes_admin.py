@@ -442,6 +442,20 @@ async def _memory_api_request(
         facts = [f.to_dict() for f in engine.query_facts(include_historical=include_hist, limit=60)]
         await send_json(writer, 200, {"facts": facts})
         return True
+    if method == "GET" and path == "/api/memory/graph":
+        engine = server._brain.memory_engine
+        if engine is None:
+            await send_json(writer, 200, {"stats": {}, "nodes": [], "edges": []})
+            return True
+        include_expired = query.get("include_expired", ["0"])[0] == "1"
+        nodes = [n.to_dict() for n in engine.store.list_unified_nodes(include_expired=include_expired, limit=160)]
+        edges = [e.to_dict() for e in engine.store.list_unified_edges(include_expired=include_expired, limit=240)]
+        await send_json(writer, 200, {
+            "stats": engine.unified_graph_stats(),
+            "nodes": nodes,
+            "edges": edges,
+        })
+        return True
     return False
 
 

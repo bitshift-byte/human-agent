@@ -37,7 +37,11 @@ class ExtraMethods(unittest.TestCase):
                 profile="research" if key == "citation" else "",
                 regression_required=key == "regression",
             )
-            self.assertTrue(self.methods.select("b", spec)["selected"])
+            stored = next(m for m in self.act("b", "")["items"] if m["id"] == mapped["id"])
+            self.assertEqual(stored["state"], "approved")
+            self.assertFalse(self.methods.select("b", spec))
             self.assertFalse(self.methods.select("b", dict(spec, required=["path"])).get("selected"))
             self.act("a", "revoke", item)
+            stored = next(m for m in self.act("b", "")["items"] if m["id"] == mapped["id"])
+            self.assertEqual(stored["state"], "disabled")
             self.assertFalse(self.methods.select("b", spec))

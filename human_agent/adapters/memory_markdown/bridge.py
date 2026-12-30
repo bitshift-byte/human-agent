@@ -1,4 +1,4 @@
-"""Bidirectional USER.md / MEMORY.md <-> HCME v2 adapter."""
+"""Bidirectional USER.md / MEMORY.md <-> Unified Memory Graph adapter."""
 
 from __future__ import annotations
 
@@ -39,7 +39,7 @@ def _atomic_write_text(path: Path, text: str) -> None:
 
 
 class WorkspaceMemoryMarkdownBridge:
-    """Safely syncs human-editable USER.md & MEMORY.md with HCME v2 and GraphStore."""
+    """Safely syncs human-editable USER.md & MEMORY.md with the Unified Memory Graph and GraphStore."""
 
     def __init__(
         self,

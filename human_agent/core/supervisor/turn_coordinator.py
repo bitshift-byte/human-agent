@@ -236,7 +236,6 @@ class TurnCoordinator:
             topic = desktop.topic_id
             if b.delivery:
                 b.delivery.revise_topic(session_id, topic, reply_to)
-            context.epoch.invalidate_topic(topic)
             context.pending_cli_topics.pop(topic, None)
             context.pending_peer_topics.pop(topic, None)
             known = (*b._task_state.active_tasks.values(), *b._task_state.recent_tasks)
@@ -466,14 +465,13 @@ class TurnCoordinator:
         if decision.action == ActionType.MANAGE_SCHEDULE and decision.schedule_action is not None:
             reply_text = self.execute_schedule_action(decision.schedule_action, session_id)
             context.desktop.append_turn("assistant", reply_text, topic_id=desktop.topic_id, request_id=reply_to)
-            if b._session_state.context_epoch_mode == "on" and not goal_step:
-                context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
             b._schedule_memory_ingest(
                 session_id=session_id,
                 topic_id=desktop.topic_id,
                 user_text="" if goal_step else text,
                 assistant_text=reply_text,
                 episode_id=f"ep_{reply_to}",
+                co_activated_ids=[n.neuron.neuron_id for n in desktop.lit_neurons],
             )
             b._emit_reply(reply_text, SignalLamp.GREEN, extra={"reply_to": reply_to, **scope})
             return
@@ -491,8 +489,16 @@ class TurnCoordinator:
             )
             context_pack = build_context_pack(desktop, decision, new_neuron, known_tasks, session_id, "")
             _ctx = current_trace()
+            all_inspect_only = bool(decision.plan_steps) and all(
+                step.expected_result == "inspect" and not step.verify_command
+                for step in decision.plan_steps
+            )
+            plan_steps = (
+                [replace(step, read_only=True) for step in decision.plan_steps]
+                if all_inspect_only else decision.plan_steps
+            )
             plan = LimbPlan(
-                plan_id, text, decision.plan_steps, topic_id=desktop.topic_id,
+                plan_id, text, plan_steps, topic_id=desktop.topic_id,
                 verify_command=decision.verify_command, context_pack=context_pack,
                 trace_id=_ctx.trace_id if _ctx else "", parent_span_id=_ctx.span_id if _ctx else "", **scope,
             )
@@ -501,6 +507,7 @@ class TurnCoordinator:
                 user_request=text, used_edge_ids=list(used_edges), topic_id=desktop.topic_id, limb_plan=plan,
                 session_id=session_id, request_id=reply_to, context_pack=context_pack, verify_command=plan.verify_command,
                 goal_step=goal_step,
+                read_only=all_inspect_only,
                 expected_result="file" if plan.document_plan else (
                     "code_change" if any(step.expected_result == "code_change" for step in plan.steps) else "inspect"
                 ),
@@ -512,9 +519,8 @@ class TurnCoordinator:
                 user_text="" if goal_step else text,
                 assistant_text=reply_text,
                 episode_id=f"ep_{reply_to}",
+                co_activated_ids=[n.neuron.neuron_id for n in desktop.lit_neurons],
             )
-            if b._session_state.context_epoch_mode == "on" and not goal_step:
-                context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
             b._dispatch_or_hold(b._organ_state.plan_organ, ticket, reply_text, saved_habit_summary, reply_to)
             return
 
@@ -613,22 +619,20 @@ class TurnCoordinator:
                 user_text="" if goal_step else text,
                 assistant_text=reply_text,
                 episode_id=f"ep_{reply_to}",
+                co_activated_ids=[n.neuron.neuron_id for n in desktop.lit_neurons],
             )
-            if b._session_state.context_epoch_mode == "on" and not goal_step:
-                context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
             if b.delivery and not locked and not goal_step and ticket.expected_result == "file":
                 ticket.routing["allow_document_preference"] = True
             b._dispatch_or_hold(organ, ticket, reply_text, saved_habit_summary, reply_to)
         else:
             context.desktop.append_turn("assistant", reply_text, topic_id=desktop.topic_id, request_id=reply_to)
-            if b._session_state.context_epoch_mode == "on" and not goal_step:
-                context.epoch.append_exchange(desktop.topic_id, text, reply_text, request_id=reply_to)
             b._schedule_memory_ingest(
                 session_id=session_id,
                 topic_id=desktop.topic_id,
                 user_text="" if goal_step else text,
                 assistant_text=reply_text,
                 episode_id=f"ep_{reply_to}",
+                co_activated_ids=[n.neuron.neuron_id for n in desktop.lit_neurons],
             )
             b._emit_reply(reply_text, SignalLamp.YELLOW, extra={
                 "reply_to": reply_to, **scope,

@@ -27,7 +27,7 @@ CREATE INDEX IF NOT EXISTS idx_shadow_obs_recorded ON shadow_delivery_observatio
 
 
 class SQLiteShadowStore:
-    """Stores shadow delivery metadata separately so brain.db and memory.db schemas remain untouched."""
+    """Stores shadow delivery metadata separately so brain.db unified graph schemas remain untouched."""
 
     def __init__(self, db_path: str | Path = ":memory:") -> None:
         self._lock = threading.RLock()

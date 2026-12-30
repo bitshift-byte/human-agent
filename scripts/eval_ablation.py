@@ -32,7 +32,7 @@ def default_cases() -> list[AblationTaskCase]:
                 artifact="manifest.json",
                 rules=(
                     AssertionRule(key="json_keys", kind="json_keys", expected=["service", "version", "endpoints"]),
-                    AssertionRule(key="no_todo", kind="regex_forbid", pattern=r"\bTODO\b"),
+                    AssertionRule(key="no_todo", kind="text_forbid", expected="TODO"),
                 ),
             ),
             bare_first_draft='{"service": "brain", "version": "1.0"}',
@@ -130,9 +130,9 @@ def default_cases() -> list[AblationTaskCase]:
                 version=1,
                 artifact="flow.md",
                 rules=(
-                    AssertionRule(key="title_20", kind="regex_match", pattern=r"^# .*20 条消息"),
-                    AssertionRule(key="body_20", kind="regex_match", pattern=r"共 20 条消息"),
-                    AssertionRule(key="no_18", kind="regex_forbid", pattern=r"18 条消息"),
+                    AssertionRule(key="title_20", kind="first_line_contains", expected="20 条消息"),
+                    AssertionRule(key="body_20", kind="text_contains", expected="共 20 条消息"),
+                    AssertionRule(key="no_18", kind="text_forbid", expected="18 条消息"),
                 ),
             ),
             bare_first_draft="# 流程图（18 条消息）\n\n流程共 18 条消息。\n",

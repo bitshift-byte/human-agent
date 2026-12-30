@@ -13,7 +13,7 @@ from human_agent.contracts import (
     VerificationContract,
     estimate_text_tokens,
 )
-from human_agent.core.acceptance import (
+from .packs import (
     apply_targeted_patch,
     evaluate_contract,
     verify_non_regression_patch,

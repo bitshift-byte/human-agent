@@ -134,8 +134,45 @@ class SynapticPlasticity:
         items = ticket.context_pack.applied_habits if ticket.context_pack else []
         return any(_assess_item(ticket, item, readback).verdict == "violated" for item in items if item.habit_id)
 
+    @staticmethod
+    def reviewed_habits(acceptance_audit: dict | None) -> dict[str, str]:
+        """Only individually grounded criteria may affect preference or skill history."""
+        semantic_habits: dict[str, str] = {}
+        if isinstance(acceptance_audit, dict):
+            for chk in acceptance_audit.get("checks") or ():
+                if (isinstance(chk, dict) and chk.get("layer") == "semantic"
+                        and isinstance(chk.get("key"), str) and chk["key"].startswith("habit:")
+                        and str(chk.get("evidence") or "").strip()):
+                    st = str(chk.get("status") or "").lower()
+                    if st == "passed":
+                        semantic_habits[chk["key"].removeprefix("habit:")] = "met"
+                    elif st == "failed":
+                        semantic_habits[chk["key"].removeprefix("habit:")] = "violated"
+        return semantic_habits
+
+    @staticmethod
+    def template_outcome(ticket: OrganTicket, result: OrganResult, file: VerifiedFile) -> str:
+        """With a current receipt, an unknown preference stays unknown."""
+        if result.reviewed_habits is not None:
+            if result.acceptance_outcome != "passed" or not ticket.context_pack:
+                return "unknown"
+            ids = {item.habit_id for item in ticket.context_pack.applied_habits if item.habit_id}
+            findings = {result.reviewed_habits.get(key) for key in ids}
+            if "violated" in findings:
+                return "failed"
+            return "passed" if findings == {"met"} else "unknown"
+        if SynapticPlasticity.matches_template(ticket, file):
+            return "passed"
+        return "failed" if SynapticPlasticity.template_violated(ticket, file) else "unknown"
+
     def assess_delivery(
-        self, store: GraphStore, ticket: OrganTicket, result: OrganResult, *, project_key: str = "default",
+        self,
+        store: GraphStore,
+        ticket: OrganTicket,
+        result: OrganResult,
+        *,
+        project_key: str = "default",
+        acceptance_audit: dict | None = None,
     ) -> list[Synapse]:
         """Keep task verification separate from the compliance of each adopted rule."""
         if (not ticket.context_pack or not ticket.used_edge_ids or not project_key.strip()
@@ -161,10 +198,22 @@ class SynapticPlasticity:
             candidate = result.file_readback()
             if candidate and candidate.digest and candidate.path == targets[0] and candidate.path in result.artifact_paths:
                 file = candidate
+        semantic_habits = self.reviewed_habits(acceptance_audit)
         updated = []
         for item in ticket.context_pack.applied_habits:
             if item.habit_id:
-                evidence = _assess_item(ticket, item, file, self._verifiers)
+                if item.habit_id in semantic_habits:
+                    evidence = HabitFeedback(
+                        ticket.root_task_id or ticket.task_id, ticket.task_id, item.habit_id,
+                        semantic_habits[item.habit_id], "semantic:v1",
+                        file.digest if file else "", utc_now_iso(),
+                    )
+                elif acceptance_audit is not None:
+                    # Missing or inapplicable preference evidence cannot earn credit
+                    # via a literal match after a semantic review.
+                    continue
+                else:
+                    evidence = _assess_item(ticket, item, file, self._verifiers)
                 evidence = replace(evidence, project_key=project_key,
                                    verification="unknown" if evidence.verdict == "not_applicable" else verification)
                 updated.extend(store.settle_habit_feedback(evidence, item.summary, edge_ids, self._apply_evidence))

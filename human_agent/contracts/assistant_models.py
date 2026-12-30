@@ -87,7 +87,7 @@ class MemoryMarkdownDocument:
 
 @dataclass(slots=True)
 class MemorySyncResult:
-    """Result returned after bidirectional Markdown <-> HCME v2 sync."""
+    """Result returned after bidirectional Markdown <-> Unified Memory Graph sync."""
 
     kind: MemoryFileKind
     path: str

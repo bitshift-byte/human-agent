@@ -6,7 +6,6 @@ from decimal import Decimal
 import json
 import os
 from pathlib import Path
-import re
 import tempfile
 from unittest.mock import patch
 
@@ -44,10 +43,18 @@ def _precision(text):
     return _number(text, lambda n: n + "0")
 
 
+def _wrong_total(text):
+    prefix, marker, rest = text.partition("共 ")
+    number, sep, suffix = rest.partition(" ")
+    if not marker or not number.isdecimal():
+        raise ValueError("Expected a message total in the fixture")
+    return f"{prefix}{marker}{int(number)+1}{sep}{suffix}"
+
+
 VARIANTS = {
     "messages": {
         "events_arrow": lambda s: s.replace("-->>", "->>", 1),
-        "total": lambda s: re.sub(r"共 (\d+)", lambda m: f"共 {int(m[1])+1}", s, count=1),
+        "total": _wrong_total,
         "ranges_label": lambda s: s.replace("|open|", "|close|", 1),
         "ranges_gap": _without_first_phase,
     },

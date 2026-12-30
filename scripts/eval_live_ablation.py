@@ -29,7 +29,7 @@ from human_agent.contracts import (
     VerificationContract,
     estimate_text_tokens,
 )
-from human_agent.core.acceptance import evaluate_contract, verify_non_regression_patch
+from human_agent.core.evaluation import evaluate_contract, verify_non_regression_patch
 
 
 @dataclass(frozen=True, slots=True)
@@ -69,7 +69,7 @@ def build_cases() -> list[LiveTaskCase]:
                         kind="json_keys",
                         expected=["service", "version", "endpoints", "owner"],
                     ),
-                    AssertionRule(key="no_todo", kind="regex_forbid", pattern=r"\bTODO\b"),
+                    AssertionRule(key="no_todo", kind="text_forbid", expected="TODO"),
                 ),
             ),
             intuition_habit=HabitContextItem(
@@ -155,9 +155,10 @@ def build_cases() -> list[LiveTaskCase]:
                 artifact="data/artifacts/release.md",
                 rules=(
                     AssertionRule(key="nonempty", kind="file_nonempty"),
-                    AssertionRule(key="heading", kind="regex_match", pattern=r"^#\s+Release v3\.2\.1\b"),
-                    AssertionRule(key="version_line", kind="regex_match", pattern=r"v3\.2\.1"),
-                    AssertionRule(key="no_tbd", kind="regex_forbid", pattern=r"\bTBD\b|待定"),
+                    AssertionRule(key="heading", kind="first_line_contains", expected="# Release v3.2.1"),
+                    AssertionRule(key="version_line", kind="text_contains", expected="v3.2.1"),
+                    AssertionRule(key="no_tbd", kind="text_forbid", expected="TBD"),
+                    AssertionRule(key="no_pending", kind="text_forbid", expected="待定"),
                 ),
             ),
             intuition_habit=HabitContextItem(
@@ -183,9 +184,9 @@ def build_cases() -> list[LiveTaskCase]:
                 version=1,
                 artifact="data/artifacts/flow.md",
                 rules=(
-                    AssertionRule(key="fence_open", kind="regex_match", pattern=r"```mermaid"),
-                    AssertionRule(key="seq_decl", kind="regex_match", pattern=r"sequenceDiagram"),
-                    AssertionRule(key="msg_total", kind="regex_match", pattern=r"共\s*3\s*条消息"),
+                    AssertionRule(key="fence_open", kind="text_contains", expected="```mermaid"),
+                    AssertionRule(key="seq_decl", kind="text_contains", expected="sequenceDiagram"),
+                    AssertionRule(key="msg_total", kind="text_contains", expected="共 3 条消息"),
                 ),
             ),
             intuition_habit=HabitContextItem(
@@ -219,10 +220,9 @@ def build_cases() -> list[LiveTaskCase]:
                     ),
                     AssertionRule(
                         key="passed_num",
-                        kind="numeric_tolerance",
-                        pattern=r'"passed"\s*:\s*(\d+)',
+                        kind="json_value",
+                        target="passed",
                         expected=12,
-                        tolerance=0,
                     ),
                 ),
             ),

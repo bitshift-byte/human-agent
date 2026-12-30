@@ -8,7 +8,7 @@ from tempfile import TemporaryDirectory
 from types import SimpleNamespace
 
 from human_agent.adapters.storage.sqlite import SQLiteGraphStore
-from human_agent.contracts import ApprovalMode, ContextWindowPolicy
+from human_agent.contracts import ApprovalMode, ConsciousnessFramePolicy
 from human_agent.core.bus import NerveBus
 from human_agent.core.supervisor import SupervisorBrain
 from human_agent.core.supervisor.state import (
@@ -27,8 +27,7 @@ class SupervisorStateTests(unittest.TestCase):
             bus=NerveBus(),
             store=store,
             llm=SimpleNamespace(provider_name="test"),  # type: ignore[arg-type]
-            context_epoch_mode="shadow",
-            context_window_policy=ContextWindowPolicy(model_window=16000),
+            frame_policy=ConsciousnessFramePolicy(model_window=16000),
         )
 
     def test_state_containers_initialized(self) -> None:
@@ -38,8 +37,8 @@ class SupervisorStateTests(unittest.TestCase):
             self.assertIsInstance(brain._policy_state, ApprovalPolicyState)
             self.assertIsInstance(brain._organ_state, OrganRegistryState)
             self.assertIsInstance(brain._session_state, MemorySessionState)
-            self.assertEqual(brain._session_state.context_epoch_mode, "shadow")
-            self.assertEqual(brain._session_state.window_policy.model_window, 16000)
+            self.assertEqual(brain._session_state.brain_mode, "associative_v3")
+            self.assertEqual(brain._session_state.frame_policy.model_window, 16000)
 
     def test_legacy_aliases_share_state_with_containers(self) -> None:
         with TemporaryDirectory() as tmp:

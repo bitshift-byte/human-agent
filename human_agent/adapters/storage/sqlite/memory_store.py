@@ -1,20 +1,26 @@
-"""SQLite adapter for HCME v2 (single-file WAL + FTS5 + bi-temporal graph)."""
+"""SQLite adapter for the V3.0 Unified Associative Memory Graph (shared brain.db WAL + FTS5 + bi-temporal graph)."""
 
 from __future__ import annotations
 
 import json
 import math
 import sqlite3
-from collections.abc import Collection
+from collections.abc import Collection, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from threading import RLock
 from typing import Any
+from uuid import uuid4
 
 from human_agent.contracts import (
     BiTemporalEdge,
     MemoryEpisode,
     MemoryNode,
+    UnifiedEdgeKind,
+    UnifiedMemoryEdge,
+    UnifiedMemoryNode,
+    UnifiedNodeKind,
     WorkingStateCard,
     cjk_fts_tokens,
     utc_now_iso,
@@ -95,6 +101,60 @@ CREATE TABLE IF NOT EXISTS memory_edges (
     project_key TEXT,
     namespace TEXT NOT NULL DEFAULT 'global'
 );
+
+CREATE TABLE IF NOT EXISTS unified_nodes (
+    node_id TEXT PRIMARY KEY,
+    node_kind TEXT NOT NULL,
+    project_key TEXT NOT NULL DEFAULT 'global',
+    title TEXT NOT NULL,
+    summary TEXT NOT NULL,
+    pointer_uri TEXT NOT NULL DEFAULT '',
+    status TEXT NOT NULL DEFAULT 'active',
+    credit_weight REAL NOT NULL DEFAULT 0.62,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    stability_hours REAL NOT NULL DEFAULT 168.0,
+    access_count INTEGER NOT NULL DEFAULT 0,
+    last_accessed_at TEXT,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT,
+    created_at TEXT NOT NULL,
+    updated_at TEXT NOT NULL,
+    metadata_json TEXT NOT NULL DEFAULT '{}',
+    embedding BLOB,
+    namespace TEXT NOT NULL DEFAULT 'global'
+);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS unified_nodes_fts USING fts5(
+    node_id UNINDEXED,
+    title_tokens,
+    body_tokens,
+    tag_tokens
+);
+
+CREATE TABLE IF NOT EXISTS unified_edges (
+    edge_id TEXT PRIMARY KEY,
+    src_id TEXT NOT NULL,
+    edge_kind TEXT NOT NULL,
+    dst_id TEXT NOT NULL,
+    label TEXT NOT NULL DEFAULT '',
+    weight REAL NOT NULL DEFAULT 0.60,
+    confidence REAL NOT NULL DEFAULT 0.85,
+    status TEXT NOT NULL DEFAULT 'active',
+    source_episode_id TEXT,
+    valid_from TEXT NOT NULL,
+    valid_until TEXT,
+    superseded_by TEXT,
+    recorded_at TEXT NOT NULL,
+    project_key TEXT NOT NULL DEFAULT 'global',
+    namespace TEXT NOT NULL DEFAULT 'global'
+);
+
+CREATE TABLE IF NOT EXISTS unified_migration_log (
+    migration_key TEXT PRIMARY KEY,
+    source_path TEXT NOT NULL,
+    migrated_at TEXT NOT NULL,
+    stats_json TEXT NOT NULL DEFAULT '{}'
+);
 """
 
 _LOWER_HEX = frozenset("0123456789abcdef")
@@ -141,6 +201,13 @@ _NAMESPACE_INDEXES = (
        WHERE valid_until IS NULL""",
     """CREATE INDEX IF NOT EXISTS idx_mem_edges_incoming ON memory_edges(namespace, dst_id, weight DESC, recorded_at DESC)
        WHERE valid_until IS NULL""",
+    "CREATE INDEX IF NOT EXISTS idx_unodes_scope_kind ON unified_nodes(namespace, node_kind, status, updated_at DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_unodes_project ON unified_nodes(namespace, project_key, node_kind)",
+    "CREATE INDEX IF NOT EXISTS idx_uedges_scope_kind ON unified_edges(namespace, edge_kind, status)",
+    """CREATE INDEX IF NOT EXISTS idx_uedges_outgoing ON unified_edges(namespace, src_id, weight DESC, recorded_at DESC)
+       WHERE valid_until IS NULL AND status != 'expired'""",
+    """CREATE INDEX IF NOT EXISTS idx_uedges_incoming ON unified_edges(namespace, dst_id, weight DESC, recorded_at DESC)
+       WHERE valid_until IS NULL AND status != 'expired'""",
 )
 
 # Edges store logical IDs, whereas the joined tables use namespace-prefixed keys.
@@ -255,19 +322,72 @@ def _edge_from_row(row: sqlite3.Row) -> BiTemporalEdge:
     )
 
 
-class SQLiteMemoryStore:
-    """Single-file SQLite WAL store for HCME v2 topics, episodes, FTS5, and bi-temporal graph."""
+def _unified_node_from_row(row: sqlite3.Row) -> UnifiedMemoryNode:
+    return UnifiedMemoryNode(
+        node_id=_logical_id(row["namespace"], row["node_id"]),
+        node_kind=row["node_kind"],
+        project_key=row["project_key"],
+        title=row["title"],
+        summary=row["summary"],
+        pointer_uri=row["pointer_uri"] or "",
+        status=row["status"],
+        credit_weight=float(row["credit_weight"]),
+        pinned=bool(row["pinned"]),
+        stability_hours=float(row["stability_hours"]),
+        access_count=int(row["access_count"]),
+        last_accessed_at=row["last_accessed_at"],
+        valid_from=row["valid_from"],
+        valid_until=row["valid_until"],
+        created_at=row["created_at"],
+        updated_at=row["updated_at"],
+        metadata=dict(json.loads(row["metadata_json"] or "{}")),
+        namespace=row["namespace"],
+    )
 
-    def __init__(self, db_path: str | Path) -> None:
+
+def _unified_edge_from_row(row: sqlite3.Row) -> UnifiedMemoryEdge:
+    return UnifiedMemoryEdge(
+        edge_id=_logical_id(row["namespace"], row["edge_id"]),
+        src_id=row["src_id"],
+        edge_kind=row["edge_kind"],
+        dst_id=row["dst_id"],
+        label=row["label"] or "",
+        weight=float(row["weight"]),
+        confidence=float(row["confidence"]),
+        status=row["status"],
+        source_episode_id=row["source_episode_id"],
+        valid_from=row["valid_from"],
+        valid_until=row["valid_until"],
+        superseded_by=row["superseded_by"],
+        recorded_at=row["recorded_at"],
+        project_key=row["project_key"] or "global",
+        namespace=row["namespace"],
+    )
+
+
+class SQLiteMemoryStore:
+    """Single-file SQLite WAL store for the V3.0 Unified Associative Memory Graph (shared with brain.db)."""
+
+    def __init__(
+        self,
+        db_path: str | Path,
+        *,
+        conn: sqlite3.Connection | None = None,
+        lock: RLock | None = None,
+    ) -> None:
         self._db_path = str(db_path)
-        if self._db_path != ":memory:":
-            Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
-        self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
-        self._conn.row_factory = sqlite3.Row
-        self._conn.create_function("memory_token_hits", 3, _token_hits, deterministic=True)
-        self._lock = RLock()
-        with self._lock, self._conn:
+        self._owns_connection = conn is None
+        if conn is None:
             if self._db_path != ":memory:":
+                Path(self._db_path).parent.mkdir(parents=True, exist_ok=True)
+            self._conn = sqlite3.connect(self._db_path, check_same_thread=False)
+            self._conn.row_factory = sqlite3.Row
+        else:
+            self._conn = conn
+        self._conn.create_function("memory_token_hits", 3, _token_hits, deterministic=True)
+        self._lock = lock or RLock()
+        with self._lock, self._conn:
+            if self._owns_connection and self._db_path != ":memory:":
                 self._conn.execute("PRAGMA journal_mode=WAL")
                 self._conn.execute("PRAGMA synchronous=NORMAL")
             self._conn.executescript(_MEMORY_SCHEMA)
@@ -282,17 +402,38 @@ class SQLiteMemoryStore:
             for statement in _NAMESPACE_INDEXES:
                 self._conn.execute(statement)
             # Connection-local filters keep unlinked legacy chats out of all read paths, including FTS.
-            self._conn.execute("""CREATE TEMP TABLE hidden_memory(
+            self._conn.execute("""CREATE TEMP TABLE IF NOT EXISTS hidden_memory(
                 kind TEXT, id TEXT, PRIMARY KEY (kind, id)
             ) WITHOUT ROWID""")
             for kind, key in _MEMORY_KEYS.items():
-                self._conn.execute(f"""CREATE TEMP VIEW visible_{kind} AS SELECT * FROM memory_{kind}
+                self._conn.execute(f"""CREATE TEMP VIEW IF NOT EXISTS visible_{kind} AS SELECT * FROM memory_{kind}
                     WHERE {key} NOT IN (SELECT id FROM hidden_memory WHERE kind = '{kind}')""")
         self._unlinked: set[str] | None = None
 
+    @contextmanager
+    def _write_tx(self, *, immediate: bool = False) -> Iterator[None]:
+        """Support atomic writes both standalone and nested inside shared brain.db transactions."""
+        with self._lock:
+            if self._conn.in_transaction:
+                sp = f"sp_mem_{uuid4().hex[:12]}"
+                self._conn.execute(f"SAVEPOINT {sp}")
+                try:
+                    yield
+                except BaseException:
+                    self._conn.execute(f"ROLLBACK TO SAVEPOINT {sp}")
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp}")
+                    raise
+                else:
+                    self._conn.execute(f"RELEASE SAVEPOINT {sp}")
+            else:
+                with self._conn:
+                    if immediate:
+                        self._conn.execute("BEGIN IMMEDIATE")
+                    yield
+
     def hide_unlinked_web_chats(self, sessions: set[str]) -> set[str]:
         """Filter pre-fix Web UUID pairs only. A missing history DB is not permission to erase data."""
-        with self._lock, self._conn:
+        with self._write_tx():
             if self._unlinked is not None:
                 return self._unlinked
             rows = self._conn.execute("""
@@ -327,17 +468,17 @@ class SQLiteMemoryStore:
 
     def forget_session(self, session_id: str) -> None:
         """Remove global chat evidence and derived caches. Specialist namespaces are independent."""
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self._write_tx(immediate=True):
             self._conn.execute("DELETE FROM memory_legacy_exclusions WHERE session_id = ?", (session_id,))
             self._conn.execute(
                 """DELETE FROM memory_topics WHERE namespace = 'global'
                    AND instr(topic_id, ? || '::') = 1""", (session_id,),
             )
             removed = self._conn.execute(
-                f"DELETE FROM memory_edges WHERE {_SESSION_EDGES} RETURNING src_id, dst_id", (session_id, session_id),
+                f"DELETE FROM memory_edges WHERE {_SESSION_EDGES} RETURNING edge_id, src_id, dst_id", (session_id, session_id),
             ).fetchall()
             nodes = {node for row in removed for node in (row["src_id"], row["dst_id"])}
+            fact_node_ids = [f"fact:{row['edge_id']}" for row in removed]
             self._conn.execute(
                 """DELETE FROM memory_episodes_fts WHERE episode_id IN (
                      SELECT episode_id FROM memory_episodes WHERE namespace = 'global' AND session_id = ?
@@ -346,8 +487,40 @@ class SQLiteMemoryStore:
             episodes = self._conn.execute(
                 """DELETE FROM memory_episodes WHERE namespace = 'global' AND session_id = ?
                    RETURNING episode_id""", (session_id,),
-            )
-            nodes.update(f"ep:{row['episode_id']}" for row in episodes)
+            ).fetchall()
+            ep_node_ids = [f"ep:{row['episode_id']}" for row in episodes]
+            nodes.update(ep_node_ids)
+            direct_unified_ids = list(dict.fromkeys([*ep_node_ids, *fact_node_ids]))
+            if direct_unified_ids:
+                direct_json = json.dumps(direct_unified_ids)
+                self._conn.execute(
+                    "DELETE FROM unified_nodes_fts WHERE node_id IN (SELECT value FROM json_each(?))",
+                    (direct_json,),
+                )
+                self._conn.execute(
+                    "DELETE FROM unified_nodes WHERE namespace = 'global' AND node_id IN (SELECT value FROM json_each(?))",
+                    (direct_json,),
+                )
+                self._conn.execute(
+                    """DELETE FROM unified_edges WHERE namespace = 'global'
+                       AND (src_id IN (SELECT value FROM json_each(?)) OR dst_id IN (SELECT value FROM json_each(?)))""",
+                    (direct_json, direct_json),
+                )
+            # Also prune orphan entity unified_nodes whose backing edges were all deleted with this session.
+            ent_candidates = [node for node in nodes if node.startswith("ent:")]
+            if ent_candidates:
+                for ent_id in ent_candidates:
+                    still_linked = self._conn.execute(
+                        """SELECT 1 FROM unified_edges WHERE namespace = 'global'
+                           AND (src_id = ? OR dst_id = ?) LIMIT 1""",
+                        (ent_id, ent_id),
+                    ).fetchone()
+                    if still_linked is None:
+                        self._conn.execute("DELETE FROM unified_nodes_fts WHERE node_id = ?", (ent_id,))
+                        self._conn.execute(
+                            "DELETE FROM unified_nodes WHERE namespace = 'global' AND node_id = ?",
+                            (ent_id,),
+                        )
             # Keep shared entities and historical evidence from other sessions.
             self._conn.executemany(
                 """DELETE FROM memory_nodes WHERE namespace = 'global' AND node_id = ?
@@ -359,34 +532,31 @@ class SQLiteMemoryStore:
     def get_topic_state(self, topic_id: str, *, namespace: str = "global") -> WorkingStateCard | None:
         with self._lock:
             row = self._conn.execute(
-                "SELECT working_state_json, last_compacted_seq FROM visible_topics WHERE topic_id = ? AND namespace = ?",
+                "SELECT working_state_json FROM visible_topics WHERE topic_id = ? AND namespace = ?",
                 (_stored_id(namespace, topic_id), namespace),
             ).fetchone()
         if row is None:
             return None
-        card = WorkingStateCard.from_dict(json.loads(row["working_state_json"]))
-        card.last_compacted_seq = max(card.last_compacted_seq, int(row["last_compacted_seq"]))
-        return card
+        return WorkingStateCard.from_dict(json.loads(row["working_state_json"]))
 
     def save_topic_state(self, state: WorkingStateCard, *, namespace: str = "global") -> None:
         now = utc_now_iso()
         state.updated_at = now
         payload = json.dumps(state.to_dict(), ensure_ascii=False)
-        with self._lock, self._conn:
+        with self._write_tx():
             result = self._conn.execute(
                 """INSERT INTO memory_topics (
                        topic_id, project_key, title, status, working_state_json, last_compacted_seq, updated_at, namespace
-                   ) VALUES (?, ?, ?, 'active', ?, ?, ?, ?)
+                   ) VALUES (?, ?, ?, 'active', ?, 0, ?, ?)
                    ON CONFLICT (topic_id) DO UPDATE SET
                      project_key = excluded.project_key,
                      title = excluded.title,
                      working_state_json = excluded.working_state_json,
-                     last_compacted_seq = excluded.last_compacted_seq,
                      updated_at = excluded.updated_at
                    WHERE memory_topics.namespace = excluded.namespace AND memory_topics.project_key = excluded.project_key""",
                 (
                     _stored_id(namespace, state.topic_id), state.project_key, state.title or state.topic_id,
-                    payload, state.last_compacted_seq, now, namespace,
+                    payload, now, namespace,
                 ),
             )
             if result.rowcount == 0:
@@ -407,21 +577,13 @@ class SQLiteMemoryStore:
             ).fetchall()
         return [WorkingStateCard.from_dict(json.loads(r["working_state_json"])) for r in rows]
 
-    def mark_compacted_seq(self, topic_id: str, sequence: int, *, namespace: str = "global") -> None:
-        with self._lock, self._conn:
-            self._conn.execute(
-                """UPDATE memory_topics SET last_compacted_seq = MAX(last_compacted_seq, ?)
-                   WHERE topic_id = ? AND namespace = ?""",
-                (sequence, _stored_id(namespace, topic_id), namespace),
-            )
-
     def save_episode(self, episode: MemoryEpisode, embedding: bytes | None = None) -> None:
         stored_id = _stored_id(episode.namespace, episode.episode_id)
         artifacts_json = json.dumps(episode.artifact_paths, ensure_ascii=False)
         title_tokens = " ".join(cjk_fts_tokens((episode.summary or episode.user_text[:80]).casefold()))
         body_tokens = " ".join(cjk_fts_tokens(f"{episode.user_text}\n{episode.assistant_text}".casefold()))
         artifact_tokens = " ".join(cjk_fts_tokens(" ".join(episode.artifact_paths).casefold()))
-        with self._lock, self._conn:
+        with self._write_tx():
             result = self._conn.execute(
                 """INSERT INTO memory_episodes (
                        episode_id, session_id, topic_id, project_key, sequence,
@@ -452,6 +614,39 @@ class SQLiteMemoryStore:
             self._conn.execute(
                 "INSERT INTO memory_episodes_fts (episode_id, title_tokens, body_tokens, artifact_tokens) VALUES (?, ?, ?, ?)",
                 (stored_id, title_tokens, body_tokens, artifact_tokens),
+            )
+            # Project into Unified Memory Graph (Episode node, zero physical session wall)
+            ep_summary = " ".join((episode.summary or f"{episode.user_text[:36]} -> {episode.assistant_text[:40]}").split())[:80]
+            ep_title = " ".join(episode.user_text.split())[:40] or "历史经历"
+            self._upsert_unified_node_locked(
+                UnifiedMemoryNode(
+                    node_id=f"ep:{episode.episode_id}",
+                    node_kind="episode",
+                    project_key=episode.project_key,
+                    title=ep_title,
+                    summary=ep_summary,
+                    pointer_uri=f"mem://ep/{episode.episode_id}",
+                    status="active",
+                    credit_weight=round(max(0.45, min(1.0, float(episode.importance))), 4),
+                    pinned=False,
+                    stability_hours=episode.stability_hours,
+                    access_count=episode.access_count,
+                    last_accessed_at=episode.last_accessed_at,
+                    valid_from=episode.created_at,
+                    created_at=episode.created_at,
+                    updated_at=episode.created_at,
+                    metadata={
+                        "session_id": episode.session_id,
+                        "topic_id": episode.topic_id,
+                        "sequence": episode.sequence,
+                        "artifact_paths": list(episode.artifact_paths),
+                        "importance": episode.importance,
+                    },
+                    namespace=episode.namespace,
+                ),
+                embedding=embedding,
+                extra_fts_body=f"{episode.user_text[:300]} {episode.assistant_text[:300]}",
+                extra_fts_tags=" ".join(episode.artifact_paths),
             )
 
     def get_episode(self, episode_id: str, *, namespace: str = "global") -> MemoryEpisode | None:
@@ -595,7 +790,7 @@ class SQLiteMemoryStore:
         if not clean:
             return
         now = utc_now_iso()
-        with self._lock, self._conn:
+        with self._write_tx():
             for eid in clean:
                 if boost_stability:
                     self._conn.execute(
@@ -614,7 +809,7 @@ class SQLiteMemoryStore:
                     )
 
     def upsert_node(self, node: MemoryNode, embedding: bytes | None = None) -> None:
-        with self._lock, self._conn:
+        with self._write_tx():
             self._upsert_node(node, embedding)
 
     def _upsert_node(self, node: MemoryNode, embedding: bytes | None) -> None:
@@ -679,7 +874,7 @@ class SQLiteMemoryStore:
         if not node_ids:
             return
         now = utc_now_iso()
-        with self._lock, self._conn:
+        with self._write_tx():
             for nid in node_ids:
                 if boost_stability:
                     self._conn.execute(
@@ -698,7 +893,7 @@ class SQLiteMemoryStore:
                     )
 
     def insert_edge(self, edge: BiTemporalEdge) -> None:
-        with self._lock, self._conn:
+        with self._write_tx():
             self._insert_edge(edge)
 
     def _insert_edge(self, edge: BiTemporalEdge, project_key: str | None = None) -> None:
@@ -732,8 +927,7 @@ class SQLiteMemoryStore:
         if project_key is not None:
             scope = f" AND ({_EDGE_PROJECT})"
             slot += _project_params(edge.namespace, project_key)
-        with self._lock, self._conn:
-            self._conn.execute("BEGIN IMMEDIATE")
+        with self._write_tx(immediate=True):
             same = self._conn.execute(
                 f"""SELECT * FROM visible_edges AS e
                    WHERE namespace = ? AND src_id = ? AND relation = ? {scope} AND dst_id = ? AND valid_until IS NULL
@@ -748,23 +942,104 @@ class SQLiteMemoryStore:
                 if self.get_node(node.node_id, namespace=edge.namespace) is None:
                     self._upsert_node(node, embedding)
             self._insert_edge(edge, project_key)
-            self._conn.execute(
+            superseded_rows = self._conn.execute(
                 f"""UPDATE memory_edges AS e SET valid_until = ?, superseded_by = ?
-                   WHERE namespace = ? AND src_id = ? AND relation = ? {scope} AND valid_until IS NULL AND edge_id != ?""",
+                    WHERE namespace = ? AND src_id = ? AND relation = ? {scope} AND valid_until IS NULL AND edge_id != ?
+                    RETURNING edge_id""",
                 (
                     edge.valid_from, edge.edge_id, *slot, _stored_id(edge.namespace, edge.edge_id),
                 ),
+            ).fetchall()
+            # Project Fact node and SUPERSEDES directed synapse edges into Unified Memory Graph
+            proj = project_key or "global"
+            fact_node_id = f"fact:{edge.edge_id}"
+            fact_emb = next((emb for _, emb in nodes if emb is not None), None)
+            self._upsert_unified_node_locked(
+                UnifiedMemoryNode(
+                    node_id=fact_node_id,
+                    node_kind="fact",
+                    project_key=proj,
+                    title=" ".join(f"{edge.src_id.split(':', 1)[-1]} {edge.relation}".split())[:40],
+                    summary=" ".join(edge.fact_text.split())[:80],
+                    pointer_uri=f"mem://ep/{edge.source_episode_id}" if edge.source_episode_id else "",
+                    status="active",
+                    credit_weight=round(max(0.55, float(edge.weight)), 4),
+                    pinned=True,
+                    stability_hours=720.0,
+                    valid_from=edge.valid_from,
+                    valid_until=edge.valid_until,
+                    created_at=edge.recorded_at,
+                    updated_at=edge.recorded_at,
+                    metadata={
+                        "src_id": edge.src_id,
+                        "relation": edge.relation,
+                        "dst_id": edge.dst_id,
+                        "source_episode_id": edge.source_episode_id,
+                    },
+                    namespace=edge.namespace,
+                ),
+                embedding=fact_emb,
+                extra_fts_body=edge.fact_text,
+                extra_fts_tags=f"{edge.src_id} {edge.relation} {edge.dst_id}",
             )
+            if edge.source_episode_id:
+                self._upsert_unified_edge_locked(
+                    UnifiedMemoryEdge(
+                        edge_id=f"fep:{edge.edge_id}",
+                        src_id=f"ep:{edge.source_episode_id}",
+                        edge_kind="RELATES_TO",
+                        dst_id=fact_node_id,
+                        label=edge.relation,
+                        weight=edge.weight,
+                        confidence=edge.confidence,
+                        status="active",
+                        source_episode_id=edge.source_episode_id,
+                        valid_from=edge.valid_from,
+                        recorded_at=edge.recorded_at,
+                        project_key=proj,
+                        namespace=edge.namespace,
+                    )
+                )
+            for old_row in superseded_rows:
+                old_logical = _logical_id(edge.namespace, old_row["edge_id"])
+                old_fact_id = f"fact:{old_logical}"
+                self._conn.execute(
+                    """UPDATE unified_nodes SET status = 'expired', valid_until = ?, updated_at = ?
+                       WHERE node_id = ? AND namespace = ?""",
+                    (edge.valid_from, edge.valid_from, _stored_id(edge.namespace, old_fact_id), edge.namespace),
+                )
+                self._upsert_unified_edge_locked(
+                    UnifiedMemoryEdge(
+                        edge_id=f"sup:{edge.edge_id}:{old_logical}",
+                        src_id=fact_node_id,
+                        edge_kind="SUPERSEDES",
+                        dst_id=old_fact_id,
+                        label="supersedes",
+                        weight=0.95,
+                        confidence=0.95,
+                        status="active",
+                        source_episode_id=edge.source_episode_id,
+                        valid_from=edge.valid_from,
+                        recorded_at=edge.recorded_at,
+                        project_key=proj,
+                        namespace=edge.namespace,
+                    )
+                )
         return edge
 
     def invalidate_edge(
         self, edge_id: str, *, valid_until: str, superseded_by: str, namespace: str = "global",
     ) -> None:
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.execute(
                 """UPDATE memory_edges SET valid_until = ?, superseded_by = ?
                    WHERE edge_id = ? AND namespace = ? AND valid_until IS NULL""",
                 (valid_until, superseded_by, _stored_id(namespace, edge_id), namespace),
+            )
+            self._conn.execute(
+                """UPDATE unified_nodes SET status = 'expired', valid_until = ?, updated_at = ?
+                   WHERE node_id = ? AND namespace = ? AND valid_until IS NULL""",
+                (valid_until, valid_until, _stored_id(namespace, f"fact:{edge_id}"), namespace),
             )
 
     def invalidate_removed_facts(
@@ -775,7 +1050,7 @@ class SQLiteMemoryStore:
         if remaining:
             placeholders = ",".join("?" for _ in remaining)
             clauses.append(f"fact_text NOT IN ({placeholders})")
-        with self._lock, self._conn:
+        with self._write_tx():
             self._conn.execute(
                 f"UPDATE memory_edges SET valid_until = ? WHERE {' AND '.join(clauses)}",
                 (valid_until, namespace, relation, *remaining),
@@ -886,6 +1161,424 @@ class SQLiteMemoryStore:
             ).fetchall()
         return [(_edge_from_row(row), bytes(row["embedding"])) for row in rows if row["embedding"]]
 
+    # --- V3.0 Unified Associative Memory Graph (4 Node Kinds x 4 Directed Synapse Kinds) ---
+
+    def _upsert_unified_node_locked(
+        self,
+        node: UnifiedMemoryNode,
+        embedding: bytes | None = None,
+        *,
+        extra_fts_body: str = "",
+        extra_fts_tags: str = "",
+    ) -> None:
+        stored_id = _stored_id(node.namespace, node.node_id)
+        now = utc_now_iso()
+        meta_json = json.dumps(node.metadata, ensure_ascii=False)
+        self._conn.execute(
+            """INSERT INTO unified_nodes (
+                   node_id, node_kind, project_key, title, summary, pointer_uri,
+                   status, credit_weight, pinned, stability_hours, access_count,
+                   last_accessed_at, valid_from, valid_until, created_at, updated_at,
+                   metadata_json, embedding, namespace
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (node_id) DO UPDATE SET
+                   node_kind = excluded.node_kind,
+                   title = excluded.title,
+                   summary = excluded.summary,
+                   pointer_uri = CASE WHEN excluded.pointer_uri != '' THEN excluded.pointer_uri ELSE unified_nodes.pointer_uri END,
+                   status = excluded.status,
+                   credit_weight = excluded.credit_weight,
+                   pinned = MAX(unified_nodes.pinned, excluded.pinned),
+                   stability_hours = MAX(unified_nodes.stability_hours, excluded.stability_hours),
+                   valid_until = excluded.valid_until,
+                   updated_at = excluded.updated_at,
+                   metadata_json = excluded.metadata_json,
+                   embedding = COALESCE(excluded.embedding, unified_nodes.embedding)
+               WHERE unified_nodes.namespace = excluded.namespace""",
+            (
+                stored_id, node.node_kind, node.project_key, node.title, node.summary[:80], node.pointer_uri,
+                node.status, float(node.credit_weight), int(node.pinned), float(node.stability_hours),
+                int(node.access_count), node.last_accessed_at, node.valid_from, node.valid_until,
+                node.created_at, now, meta_json, embedding, node.namespace,
+            ),
+        )
+        cues = node.metadata.get("trigger_cues") or []
+        caps = node.metadata.get("capabilities") or []
+        shared_files = node.metadata.get("shared_files") or []
+        tag_str = " ".join(str(x) for x in (*cues, *caps, *shared_files, extra_fts_tags) if x)
+        body_str = f"{node.summary} {extra_fts_body}".strip()
+        self._conn.execute("DELETE FROM unified_nodes_fts WHERE node_id = ?", (stored_id,))
+        self._conn.execute(
+            "INSERT INTO unified_nodes_fts (node_id, title_tokens, body_tokens, tag_tokens) VALUES (?, ?, ?, ?)",
+            (
+                stored_id,
+                " ".join(cjk_fts_tokens(node.title.casefold())),
+                " ".join(cjk_fts_tokens(body_str.casefold())),
+                " ".join(cjk_fts_tokens(tag_str.casefold())),
+            ),
+        )
+
+    def upsert_unified_node(self, node: UnifiedMemoryNode, embedding: bytes | None = None) -> None:
+        with self._write_tx():
+            self._upsert_unified_node_locked(node, embedding=embedding)
+
+    def get_unified_node(self, node_id: str, *, namespace: str = "global") -> UnifiedMemoryNode | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM unified_nodes WHERE node_id = ? AND namespace = ?",
+                (_stored_id(namespace, node_id), namespace),
+            ).fetchone()
+        return _unified_node_from_row(row) if row else None
+
+    def list_unified_nodes(
+        self,
+        *,
+        project_key: str | None = None,
+        node_kinds: Collection[UnifiedNodeKind] | None = None,
+        include_expired: bool = False,
+        limit: int = 200,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryNode]:
+        clauses = ["namespace = ?"]
+        params: list[Any] = [namespace]
+        if project_key is not None:
+            clauses.append("project_key IN (?, 'global')")
+            params.append(project_key)
+        if not include_expired:
+            clauses.append("status != 'expired' AND valid_until IS NULL")
+        if node_kinds:
+            kinds = tuple(node_kinds)
+            placeholders = ",".join("?" for _ in kinds)
+            clauses.append(f"node_kind IN ({placeholders})")
+            params.extend(kinds)
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT * FROM unified_nodes
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY pinned DESC, credit_weight DESC, updated_at DESC LIMIT ?""",
+                params,
+            ).fetchall()
+        return [_unified_node_from_row(r) for r in rows]
+
+    def search_unified_nodes_fts(
+        self,
+        query: str,
+        *,
+        project_key: str | None = None,
+        node_kinds: Collection[UnifiedNodeKind] | None = None,
+        limit: int = 24,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryNode]:
+        tokens = _query_tokens(query)
+        if not tokens:
+            return []
+        match_expr = " OR ".join(f'"{tok}"' for tok in tokens)
+        clauses = ["unified_nodes_fts MATCH ?", "n.namespace = ?", "n.status != 'expired'", "n.valid_until IS NULL"]
+        params: list[Any] = [match_expr, namespace]
+        if project_key is not None:
+            clauses.append("n.project_key IN (?, 'global')")
+            params.append(project_key)
+        if node_kinds:
+            kinds = tuple(node_kinds)
+            placeholders = ",".join("?" for _ in kinds)
+            clauses.append(f"n.node_kind IN ({placeholders})")
+            params.extend(kinds)
+        with self._lock:
+            try:
+                rows = self._conn.execute(
+                    f"""SELECT n.*, (f.title_tokens || ' ' || f.body_tokens || ' ' || f.tag_tokens) AS fts_tokens
+                        FROM unified_nodes_fts AS f
+                        JOIN unified_nodes AS n ON n.node_id = f.node_id
+                        WHERE {' AND '.join(clauses)}
+                        ORDER BY memory_token_hits(f.title_tokens || ' ' || f.body_tokens || ' ' || f.tag_tokens, ?, 1) DESC,
+                                 n.credit_weight DESC, n.updated_at DESC
+                        LIMIT ?""",
+                    (*params, " ".join(tokens), max(1, limit)),
+                ).fetchall()
+            except sqlite3.OperationalError:
+                return []
+        return [_unified_node_from_row(r) for r in rows]
+
+    def list_unified_node_embeddings(
+        self,
+        *,
+        project_key: str | None = None,
+        limit: int = 500,
+        namespace: str = "global",
+    ) -> dict[str, bytes]:
+        clauses = ["namespace = ?", "embedding IS NOT NULL", "status != 'expired'", "valid_until IS NULL"]
+        params: list[Any] = [namespace]
+        if project_key is not None:
+            clauses.append("project_key IN (?, 'global')")
+            params.append(project_key)
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"SELECT node_id, embedding FROM unified_nodes WHERE {' AND '.join(clauses)} ORDER BY updated_at DESC LIMIT ?",
+                params,
+            ).fetchall()
+        return {_logical_id(namespace, row["node_id"]): bytes(row["embedding"]) for row in rows if row["embedding"]}
+
+    def touch_unified_nodes(
+        self, node_ids: Collection[str], *, boost_stability: bool = False, namespace: str = "global",
+    ) -> None:
+        clean = [nid.strip() for nid in node_ids if nid.strip()]
+        if not clean:
+            return
+        now = utc_now_iso()
+        with self._write_tx():
+            for nid in clean:
+                if boost_stability:
+                    self._conn.execute(
+                        """UPDATE unified_nodes
+                           SET access_count = access_count + 1,
+                               last_accessed_at = ?,
+                               stability_hours = MIN(2160.0, stability_hours * 1.4)
+                           WHERE node_id = ? AND namespace = ?""",
+                        (now, _stored_id(namespace, nid), namespace),
+                    )
+                else:
+                    self._conn.execute(
+                        """UPDATE unified_nodes SET access_count = access_count + 1, last_accessed_at = ?
+                           WHERE node_id = ? AND namespace = ?""",
+                        (now, _stored_id(namespace, nid), namespace),
+                    )
+
+    def _upsert_unified_edge_locked(self, edge: UnifiedMemoryEdge) -> None:
+        self._conn.execute(
+            """INSERT INTO unified_edges (
+                   edge_id, src_id, edge_kind, dst_id, label, weight, confidence, status,
+                   source_episode_id, valid_from, valid_until, superseded_by, recorded_at,
+                   project_key, namespace
+               ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+               ON CONFLICT (edge_id) DO UPDATE SET
+                   label = CASE WHEN excluded.label != '' THEN excluded.label ELSE unified_edges.label END,
+                   weight = excluded.weight,
+                   confidence = excluded.confidence,
+                   status = excluded.status,
+                   valid_until = excluded.valid_until,
+                   superseded_by = COALESCE(excluded.superseded_by, unified_edges.superseded_by)
+               WHERE unified_edges.namespace = excluded.namespace""",
+            (
+                _stored_id(edge.namespace, edge.edge_id), edge.src_id, edge.edge_kind, edge.dst_id, edge.label,
+                float(edge.weight), float(edge.confidence), edge.status, edge.source_episode_id,
+                edge.valid_from, edge.valid_until, edge.superseded_by, edge.recorded_at,
+                edge.project_key, edge.namespace,
+            ),
+        )
+
+    def upsert_unified_edge(self, edge: UnifiedMemoryEdge) -> None:
+        with self._write_tx():
+            self._upsert_unified_edge_locked(edge)
+
+    def list_unified_edges(
+        self,
+        *,
+        project_key: str | None = None,
+        edge_kinds: Collection[UnifiedEdgeKind] | None = None,
+        include_expired: bool = False,
+        limit: int = 400,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryEdge]:
+        clauses = ["namespace = ?"]
+        params: list[Any] = [namespace]
+        if project_key is not None:
+            clauses.append("project_key IN (?, 'global')")
+            params.append(project_key)
+        if not include_expired:
+            clauses.append("status != 'expired' AND valid_until IS NULL")
+        if edge_kinds:
+            kinds = tuple(edge_kinds)
+            placeholders = ",".join("?" for _ in kinds)
+            clauses.append(f"edge_kind IN ({placeholders})")
+            params.extend(kinds)
+        params.append(limit)
+        with self._lock:
+            rows = self._conn.execute(
+                f"""SELECT * FROM unified_edges
+                    WHERE {' AND '.join(clauses)}
+                    ORDER BY weight DESC, recorded_at DESC LIMIT ?""",
+                params,
+            ).fetchall()
+        return [_unified_edge_from_row(r) for r in rows]
+
+    def list_adjacent_unified_edges(
+        self,
+        node_ids: Collection[str],
+        *,
+        project_key: str | None = None,
+        per_direction: int = 10,
+        namespace: str = "global",
+    ) -> list[UnifiedMemoryEdge]:
+        edges: dict[str, UnifiedMemoryEdge] = {}
+        with self._lock:
+            for nid in dict.fromkeys(node_ids):
+                for col in ("src_id", "dst_id"):
+                    clauses = ["namespace = ?", f"{col} = ?", "status != 'expired'", "valid_until IS NULL"]
+                    params: list[Any] = [namespace, nid]
+                    if project_key is not None:
+                        clauses.append("project_key IN (?, 'global')")
+                        params.append(project_key)
+                    params.append(per_direction)
+                    rows = self._conn.execute(
+                        f"""SELECT * FROM unified_edges
+                            WHERE {' AND '.join(clauses)}
+                            ORDER BY weight DESC, recorded_at DESC LIMIT ?""",
+                        params,
+                    ).fetchall()
+                    for r in rows:
+                        edges[r["edge_id"]] = _unified_edge_from_row(r)
+        return list(edges.values())
+
+    def reinforce_co_activation(
+        self,
+        node_ids: Collection[str],
+        *,
+        project_key: str,
+        delta: float = 0.08,
+        namespace: str = "global",
+    ) -> int:
+        ordered = sorted(dict.fromkeys(nid.strip() for nid in node_ids if nid.strip()))[:8]
+        if len(ordered) < 2:
+            return 0
+        now = utc_now_iso()
+        updated = 0
+        with self._write_tx():
+            for i in range(len(ordered)):
+                for j in range(i + 1, len(ordered)):
+                    a, b = ordered[i], ordered[j]
+                    eid = f"coact:{a}__{b}"
+                    stored_eid = _stored_id(namespace, eid)
+                    row = self._conn.execute(
+                        "SELECT weight FROM unified_edges WHERE edge_id = ? AND namespace = ?",
+                        (stored_eid, namespace),
+                    ).fetchone()
+                    new_w = round(min(1.0, (float(row["weight"]) if row else 0.45) + delta), 4)
+                    self._upsert_unified_edge_locked(
+                        UnifiedMemoryEdge(
+                            edge_id=eid,
+                            src_id=a,
+                            edge_kind="CO_ACTIVATED",
+                            dst_id=b,
+                            label="co_activated",
+                            weight=new_w,
+                            confidence=0.85,
+                            status="active" if new_w >= 0.65 else "trial",
+                            valid_from=now,
+                            recorded_at=now,
+                            project_key=project_key,
+                            namespace=namespace,
+                        )
+                    )
+                    updated += 1
+        return updated
+
+    def update_unified_credit(
+        self,
+        node_id: str,
+        *,
+        delta: float,
+        promote_threshold: float = 0.72,
+        demote_threshold: float = 0.28,
+        namespace: str = "global",
+    ) -> UnifiedMemoryNode | None:
+        now = utc_now_iso()
+        with self._write_tx():
+            node = self.get_unified_node(node_id, namespace=namespace)
+            if node is None:
+                return None
+            new_weight = round(max(0.1, min(1.0, node.credit_weight + delta)), 4)
+            new_status = node.status
+            valid_until = node.valid_until
+            if node.status == "trial" and new_weight >= promote_threshold:
+                new_status = "active"
+            elif new_weight <= demote_threshold and not node.pinned:
+                new_status = "expired"
+                valid_until = now
+            self._conn.execute(
+                """UPDATE unified_nodes
+                   SET credit_weight = ?, status = ?, valid_until = ?, updated_at = ?
+                   WHERE node_id = ? AND namespace = ?""",
+                (new_weight, new_status, valid_until, now, _stored_id(namespace, node_id), namespace),
+            )
+            return self.get_unified_node(node_id, namespace=namespace)
+
+    def decay_and_prune_unified_edges(
+        self,
+        *,
+        decay_factor: float = 0.90,
+        prune_cutoff: float = 0.25,
+        idle_hours: float = 168.0,
+        now_iso: str | None = None,
+        namespace: str = "global",
+    ) -> tuple[int, int]:
+        now_dt = datetime.fromisoformat((now_iso or utc_now_iso()).replace("Z", "+00:00"))
+        if now_dt.tzinfo is None:
+            now_dt = now_dt.replace(tzinfo=timezone.utc)
+        cutoff_iso = (now_dt - timedelta(hours=idle_hours)).isoformat()
+        now_str = now_dt.isoformat()
+        decayed = 0
+        pruned = 0
+        with self._write_tx():
+            rows = self._conn.execute(
+                """SELECT edge_id, weight, status, recorded_at, edge_kind
+                   FROM unified_edges
+                   WHERE namespace = ? AND valid_until IS NULL AND status != 'expired'
+                     AND edge_kind IN ('CO_ACTIVATED', 'RELATES_TO', 'SOLVED_BY')""",
+                (namespace,),
+            ).fetchall()
+            for r in rows:
+                is_trial = r["status"] == "trial"
+                is_idle = (r["recorded_at"] or "") <= cutoff_iso
+                if not is_trial and not is_idle:
+                    continue
+                new_w = round(float(r["weight"]) * decay_factor, 4)
+                decayed += 1
+                if new_w < prune_cutoff:
+                    self._conn.execute(
+                        """UPDATE unified_edges SET weight = ?, status = 'expired', valid_until = ?
+                           WHERE edge_id = ? AND namespace = ?""",
+                        (new_w, now_str, r["edge_id"], namespace),
+                    )
+                    pruned += 1
+                else:
+                    self._conn.execute(
+                        "UPDATE unified_edges SET weight = ? WHERE edge_id = ? AND namespace = ?",
+                        (new_w, r["edge_id"], namespace),
+                    )
+        return decayed, pruned
+
+    def unified_graph_stats(self, *, project_key: str | None = None, namespace: str = "global") -> dict[str, Any]:
+        node_clauses = ["namespace = ?", "status != 'expired'", "valid_until IS NULL"]
+        edge_clauses = ["namespace = ?", "status != 'expired'", "valid_until IS NULL"]
+        params: list[Any] = [namespace]
+        if project_key is not None:
+            node_clauses.append("project_key IN (?, 'global')")
+            edge_clauses.append("project_key IN (?, 'global')")
+            params.append(project_key)
+        with self._lock:
+            node_rows = self._conn.execute(
+                f"SELECT node_kind, COUNT(*) AS cnt FROM unified_nodes WHERE {' AND '.join(node_clauses)} GROUP BY node_kind",
+                params,
+            ).fetchall()
+            edge_rows = self._conn.execute(
+                f"SELECT edge_kind, COUNT(*) AS cnt FROM unified_edges WHERE {' AND '.join(edge_clauses)} GROUP BY edge_kind",
+                params,
+            ).fetchall()
+            mig_rows = self._conn.execute("SELECT migration_key, migrated_at FROM unified_migration_log").fetchall()
+        nodes_by_kind = {str(r["node_kind"]): int(r["cnt"]) for r in node_rows}
+        edges_by_kind = {str(r["edge_kind"]): int(r["cnt"]) for r in edge_rows}
+        return {
+            "total_nodes": sum(nodes_by_kind.values()),
+            "total_edges": sum(edges_by_kind.values()),
+            "nodes_by_kind": nodes_by_kind,
+            "edges_by_kind": edges_by_kind,
+            "migrations": [{"key": r["migration_key"], "migrated_at": r["migrated_at"]} for r in mig_rows],
+        }
+
     def close(self) -> None:
+        if not self._owns_connection:
+            return
         with self._lock:
             self._conn.close()

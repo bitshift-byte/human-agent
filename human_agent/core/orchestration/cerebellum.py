@@ -528,6 +528,12 @@ class CerebellumOrchestrator:
         ticket = None
         try:
             instruction = step.instruction
+            if (not plan.document_plan and step.expected_result == "inspect"
+                    and len(plan.steps) >= 2 and step.step_id not in run.handoff_steps):
+                instruction += (
+                    "\n你是多路并行只读审查的一步，请用紧凑条目（建议 800–1300 字内）先完整覆盖全部核心缺陷、"
+                    "精确行号与修复建议，避免冗长铺垫导致汇总截断。"
+                )
             if (self._verifier and plan.document_plan and step.expected_result == "file"
                     and any(p.endswith(".md") for p in step.scope_paths)):
                 instruction += ("\n如用 Mermaid，代码块首行直接写图类型。标题放在代码块外，"

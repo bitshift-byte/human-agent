@@ -296,13 +296,21 @@ interface ParsedMergeInfo {
   extraLines: string[];
 }
 
+function isMergeHeader(text: string): boolean {
+  return text.startsWith("统一合并编排改动") || (text.startsWith("合并 ") && text.split("\n", 1)[0].includes(" 的改动"));
+}
+
+function isBaselineHeader(text: string): boolean {
+  return text.startsWith("初始化 Git 仓库并建立初始基线提交") || text.startsWith("建立 Git 初始基线提交");
+}
+
 function parseMergeInstruction(raw: string): ParsedMergeInfo | null {
   const lines = raw
-    .split(/\r?\n/)
+    .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
   if (!lines.length) return null;
-  if (!/^(?:统一合并编排改动|合并\s+\S+\s+的改动)/.test(lines[0])) {
+  if (!isMergeHeader(lines[0])) {
     return null;
   }
   let branch = "";
@@ -323,7 +331,7 @@ function parseMergeInstruction(raw: string): ParsedMergeInfo | null {
         .map((s) => s.trim())
         .filter(Boolean);
     } else if (line.startsWith("验收 ") || line.includes("验收退出码") || line === "步骤验收已通过" || line === "未指定验收命令") {
-      verification = line.replace(/^验收\s+/, "");
+      verification = line.startsWith("验收 ") ? line.slice(2).trimStart() : line;
     } else {
       extraLines.push(line);
     }
@@ -340,11 +348,11 @@ interface ParsedBaselineInfo {
 
 function parseBaselineInstruction(raw: string): ParsedBaselineInfo | null {
   const lines = raw
-    .split(/\r?\n/)
+    .split("\n")
     .map((l) => l.trim())
     .filter(Boolean);
   if (!lines.length) return null;
-  if (!/^(?:初始化 Git 仓库并建立初始基线提交|建立 Git 初始基线提交)/.test(lines[0])) {
+  if (!isBaselineHeader(lines[0])) {
     return null;
   }
   let branch = "";
@@ -380,7 +388,7 @@ function isMergeApproval(approval: HeldApproval): boolean {
     approval.approval_kind === "merge" ||
     approval.matched_rule === "merge_worktree_changes" ||
     (approval.reason || "").includes("合并到工单的目标分支") ||
-    /^(?:统一合并编排改动|合并\s+\S+\s+的改动)/.test(approval.instruction || "")
+    isMergeHeader(approval.instruction || "")
   );
 }
 
@@ -389,7 +397,7 @@ function isBaselineApproval(approval: HeldApproval): boolean {
     approval.approval_kind === "git_baseline" ||
     approval.matched_rule === "init_git_baseline" ||
     (approval.reason || "").includes("建立初始基线提交") ||
-    /^(?:初始化 Git 仓库并建立初始基线提交|建立 Git 初始基线提交)/.test(approval.instruction || "")
+    isBaselineHeader(approval.instruction || "")
   );
 }
 

@@ -459,7 +459,7 @@ class SupervisorRecallTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(same.topic_id, pinned_topic)
         self.assertIn("CB-719", same.recalled_notes[0].summary)
         prompt = "\n".join(item["content"] for item in build_messages(same))
-        self.assertLess(prompt.index("【已回查挂载的背景上下文】"), prompt.index('"recent_turns"'))
+        self.assertLess(prompt.index("【已回查挂载的背景上下文】"), prompt.index("【本轮用户输入】"))
         self.assertNotEqual(new.topic_id, pinned_topic)
         self.assertEqual(new.recalled_notes, [])
         self.assertEqual((other.recalled_notes, other.other_topics), ([], []))

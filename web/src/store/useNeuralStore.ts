@@ -1,3 +1,4 @@
+import { isSessionId } from "@/lib/identifiers";
 import { create } from "zustand";
 import { fetchApi, readDesktopApprovalLink } from "@/lib/desktop";
 import { openEventStream, type AppEventStream } from "@/lib/eventStream";
@@ -6,7 +7,8 @@ import type {
   ActiveTaskItem,
   ApprovalMode,
   BoardUpdateEvent,
-  ContextWindowSummary,
+  FramePolicySummary,
+  UnifiedGraphStats,
   ConversationTurn,
   DesktopSnapshot,
   EnvironmentSummary,
@@ -63,7 +65,6 @@ type TaskDrafts = Record<string, Record<string, string>>;
 const toastTimers = new Map<string, number>();
 let toastSeq = 0;
 
-const VALID_SESSION_ID = /^[a-zA-Z0-9_-]{1,64}$/;
 const SEEN_EVENT_IDS = new Set<string>();
 const NOTIFIED_FAILED_TASK_IDS = new Set<string>();
 
@@ -98,7 +99,7 @@ function readInitialRoute(): {
   }
   return {
     sessionId:
-      rawSession && VALID_SESSION_ID.test(rawSession) ? rawSession : null,
+      rawSession && isSessionId(rawSession) ? rawSession : null,
     page,
     node: query.get("node"),
     settingsTab,
@@ -157,7 +158,7 @@ function resolveMainSessionId(sessions: WorkspaceSession[], preferred: string | 
 function readMainSessionId(): string | null {
   if (typeof window === "undefined") return null;
   const saved = window.localStorage.getItem(MAIN_SESSION_KEY);
-  return saved && VALID_SESSION_ID.test(saved) ? saved : null;
+  return saved && isSessionId(saved) ? saved : null;
 }
 
 function persistMainSessionId(sessionId: string | null) {
@@ -399,8 +400,9 @@ interface NeuralStoreState {
   precompiler: PrecompilerStatus | null;
   semanticRetrievalEnabled: boolean;
   trustTiers: TrustTierDescriptor[];
-  contextEpochMode: string;
-  contextWindow: ContextWindowSummary | null;
+  brainMode: string;
+  framePolicy: FramePolicySummary | null;
+  unifiedGraphStats: UnifiedGraphStats | null;
   latestMemoryFunnel: Record<string, number>;
   focusDndMode: boolean;
   approvalMode: ApprovalMode;
@@ -499,7 +501,7 @@ interface NeuralStoreState {
   searchSessions: (query: string) => Promise<SessionSearchResult[]>;
   loadOlderHistory: () => Promise<void>;
 
-  // HCME v2 Memory Controls
+  // V3.0 Unified Memory Graph Controls
   fetchMemoryContext: (sessionId?: string | null) => Promise<void>;
   updateWorkingState: (
     topicId: string,
@@ -958,8 +960,9 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
     precompiler: null,
     semanticRetrievalEnabled: false,
     trustTiers: [],
-    contextEpochMode: "on",
-    contextWindow: null,
+    brainMode: "associative_v3",
+    framePolicy: null,
+    unifiedGraphStats: null,
     latestMemoryFunnel: {},
     focusDndMode: false,
     approvalMode: "on-request",
@@ -1046,8 +1049,9 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           precompiler: snap.status.precompiler ?? prev.precompiler,
           semanticRetrievalEnabled: snap.status.semantic_retrieval_enabled ?? prev.semanticRetrievalEnabled,
           trustTiers: snap.status.trust_tiers ?? prev.trustTiers,
-          contextEpochMode: snap.status.context_epoch_mode ?? prev.contextEpochMode,
-          contextWindow: snap.status.context_window ?? prev.contextWindow,
+          brainMode: snap.status.brain_mode ?? prev.brainMode,
+          framePolicy: snap.status.frame_policy ?? prev.framePolicy,
+          unifiedGraphStats: snap.status.unified_graph ?? prev.unifiedGraphStats,
           latestMemoryFunnel: snap.status.latest_memory_funnel ?? prev.latestMemoryFunnel,
           focusDndMode: snap.status.focus_dnd_mode,
           approvalMode: snap.status.approval_mode ?? prev.approvalMode,
@@ -1203,8 +1207,9 @@ export const useNeuralStore = create<NeuralStoreState>((set, get) => {
           precompiler: snap.status.precompiler ?? prev.precompiler,
           semanticRetrievalEnabled: snap.status.semantic_retrieval_enabled ?? prev.semanticRetrievalEnabled,
           trustTiers: snap.status.trust_tiers ?? prev.trustTiers,
-          contextEpochMode: snap.status.context_epoch_mode ?? prev.contextEpochMode,
-          contextWindow: snap.status.context_window ?? prev.contextWindow,
+          brainMode: snap.status.brain_mode ?? prev.brainMode,
+          framePolicy: snap.status.frame_policy ?? prev.framePolicy,
+          unifiedGraphStats: snap.status.unified_graph ?? prev.unifiedGraphStats,
           latestMemoryFunnel: snap.status.latest_memory_funnel ?? prev.latestMemoryFunnel,
           focusDndMode: snap.status.focus_dnd_mode,
           approvalMode: snap.status.approval_mode ?? prev.approvalMode,

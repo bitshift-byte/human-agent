@@ -9,8 +9,7 @@ import hashlib
 import logging
 import time
 
-from human_agent.contracts import LongTermGoal, OrganResult, OrganTicket, TaskContextPack, VerificationContract
-from human_agent.core.acceptance import verify_non_regression_patch
+from human_agent.contracts import LongTermGoal, OrganResult, OrganTicket, TaskContextPack
 from human_agent.core.dynamic_organs import assignment_type
 from human_agent.ports import AcceptancePort, ConversationStore, PublicationPort
 
@@ -159,6 +158,11 @@ class DeliveryReview:
         self.verifier, self.publisher = verifier, publisher
         self.repairs_enabled = repairs_enabled
 
+    def has_pinned_material(self, request: str) -> bool:
+        """An approved reusable template still needs an actual material in this workspace."""
+        paths = list(dict.fromkeys(_extract_source_paths(request)))
+        return len(paths) == 2 and bool(self.verifier.digest(paths[0]))
+
     def freeze(self, step, approved: str, producers=()) -> dict:
         allowed = set(_extract_source_paths(approved)) | set(producers)
         sources: list[dict[str, str]] = []
@@ -170,13 +174,13 @@ class DeliveryReview:
                 sources.append({"path": path, "digest": digest})
         kind = "document" if step.artifact else "inspect"
         spec: dict = {
-            "version": 1,
+            "version": 2,
             "kind": kind,
             "artifact": step.artifact or "",
             "contains": step.contains or "",
             "sources": sources,
-            "required": ["path"] if step.artifact else ["execution"],
-            "repairable": False,
+            "required": ["path" if step.artifact else "execution", "semantic"],
+            "repairable": bool(sources and step.artifact and step.artifact.lower().endswith((".md", ".txt", ".csv"))),
         }
         if repairable(spec):
             self.publisher.pin(spec)
@@ -255,9 +259,6 @@ class DeliveryReview:
             raise ValueError("仅比较同一报告中单个金额的等值单位修改，请检查数值或其他改动。")
         return dict(unit=new["unit"], edited=digest)
 
-    def _current_spec(self, ticket: OrganTicket) -> dict:
-        return ticket.requirements
-
     @staticmethod
     def can_deliver(result: OrganResult) -> bool:
         return (
@@ -272,7 +273,10 @@ class DeliveryReview:
             and result.verification_exit_code in (None, 0)
         )
 
-    def assess(self, ticket: OrganTicket, result: OrganResult, goal: LongTermGoal | None) -> dict:
+    def assess(self, ticket: OrganTicket, result: OrganResult, goal: LongTermGoal | None,
+               *, semantic: dict | None = None) -> dict:
+        if not self.can_deliver(result):
+            raise ValueError("本次执行未成功、审批被拒或需要补充材料，不能发布。")
         spec = ticket.requirements
         root = ticket.root_task_id or ticket.task_id
         report: dict = dict(
@@ -305,22 +309,42 @@ class DeliveryReview:
                 digest = src.get("digest", "")
                 if path and digest and not self.verifier.matches(path, digest):
                     checks.append(dict(key="source", status="failed", detail=f"输入材料 {path} 已变化。"))
-            if target:
+            if ticket.stage_file and goal and semantic:
+                semantic = dict(semantic)
+                candidate = semantic.pop("candidate", None)
+                first = semantic.pop("first", None)
+                if first:
+                    report.update(first_checks=[first], first_failed=True, correction_eligible=True, repair_count=1)
+                if file:
+                    report["staged_digest"] = file.digest
+                if (not checks and candidate and goal.allow_repair and goal.semantic_review
+                        and file and file.path == target and semantic.get("status") == "passed"
+                        and semantic.get("digest") == hashlib.sha256(candidate.encode()).hexdigest()
+                        and all(s.get("digest") for s in spec.get("sources", ()))):
+                    if not first and not self.history.reserve_publication(
+                        goal, ticket.acceptance_generation, root, 0, "",
+                    ):
+                        raise ValueError("交付任务已改变或重复，未发布。")
+                    if not self.history.confirm_publication(goal, ticket.acceptance_generation, root, semantic["digest"]):
+                        raise ValueError("计划已改变，未发布临时副本。")
+                    result.file_readback = self.publisher.publish(result.file_readback, candidate)
+                    report["published"] = True
+                    file = result.file_readback()
+                    if not file or file.digest != semantic["digest"] or result.file_readback() != file:
+                        raise ValueError("交付版本已变化。")
+                    report["corrected"] = bool(first)
+                    checks.append(dict(key="publication", status="passed", detail="已发布经复核的版本。"))
+                else:
+                    checks.append(dict(key="publication", status="unknown", detail="临时副本未通过复核或已停止，未发布。"))
+            if ticket.stage_file and not report.get("published"):
+                checks.append(dict(key="path", status="unknown", detail="临时稿未发布。"))
+            elif target:
                 if not file or not file.digest or file.path != target or result.artifact_paths != [target]:
                     checks.append(dict(key="path", status="failed", detail="未取得本次指定产物的有效回执。"))
                 elif not self.verifier.matches(target, file.digest):
-                    checks.append(dict(key="path", status="unknown", detail="无法回读同一版本的产物，请核对文件。"))
+                    checks.append(dict(key="path", status="failed", detail="无法回读同一版本的产物，请核对文件。"))
                 else:
                     checks.append(dict(key="path", status="passed", detail="指定产物与写入回执一致。"))
-                    contains = spec.get("contains", "")
-                    if contains:
-                        text = _read_utf8(self.verifier, target) or ""
-                        ok = contains in text
-                        checks.append(dict(
-                            key="contains",
-                            status="passed" if ok else "failed",
-                            detail=f"产物包含「{contains}」。" if ok else f"产物缺少指定短语「{contains}」。",
-                        ))
             else:
                 ok = self.can_deliver(result)
                 checks.append(dict(
@@ -328,16 +352,15 @@ class DeliveryReview:
                     status="passed" if ok else "failed",
                     detail="步骤已执行完成。" if ok else (result.one_line_summary[:200] or "执行未通过。"),
                 ))
-            if spec.get("contract"):
-                contract_raw = spec["contract"]
-                vc = contract_raw if isinstance(contract_raw, VerificationContract) else VerificationContract.from_dict(contract_raw)
-                text = _read_utf8(self.verifier, target) if target else None
-                ok_c, detail_c, _ = verify_non_regression_patch(vc, text or "", text or "")
-                checks.append(dict(key="contract", status="passed" if ok_c else "failed", detail=detail_c or "显式契约校验完成。"))
-            report["checks"] = checks + advisory(ticket, file.digest if file else "")
+            digest = file.digest if target and file else hashlib.sha256((result.deliverable_text or "").encode()).hexdigest()
+            if ticket.stage_file and not report.get("published") and semantic and semantic.get("status") == "failed":
+                checks.insert(0, semantic)
+            else:
+                checks.append(advisory(semantic, digest))
+            report["checks"] = checks
             report["outcome"] = verdict(report["checks"])
-            report["first_failed"] = report["outcome"] == "failed"
-            if report["outcome"] == "passed" and file and target:
+            report["first_failed"] = report["first_failed"] or report["outcome"] == "failed"
+            if report["outcome"] != "failed" and file and target and any(c["key"] == "path" and c["status"] == "passed" for c in checks):
                 report["artifact_digest"] = file.digest
             if not self.history.settle_acceptance(self.project, ticket.acceptance_generation, ticket, _group(ticket), report):
                 raise ValueError("已有验收记录或会话已失效，停止重复结算。")
@@ -357,4 +380,4 @@ class DeliveryReview:
             return "superseded"
         if not result.success or result.needs_input or result.spinal_violation or result.approval_denied:
             return "failed"
-        return "verified"
+        return "review"

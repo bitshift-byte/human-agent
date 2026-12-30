@@ -22,6 +22,7 @@ from human_agent.contracts import (
     BrainDecision,
     BrainReviewAction,
     BrainReviewDecision,
+    CriterionVerdict,
     DesktopSnapshot,
     EventKind,
     NeuralEvent,
@@ -32,6 +33,7 @@ from human_agent.contracts import (
     TopicRouteDecision,
     VerifiedFile,
 )
+from human_agent.core.acceptance import AcceptancePipeline
 from human_agent.core.bus import NerveBus
 from human_agent.core.cognition import GlobalDelivery
 from human_agent.core.memory import HippocampalMemoryEngine
@@ -103,6 +105,34 @@ class TestGlobalDeliveryInstructionAndDirectoryTargets(unittest.TestCase):
         (self.root / "data/artifacts/req1").mkdir(parents=True)
         (self.root / "docs").mkdir(parents=True)
 
+    @staticmethod
+    def _reviewed(result):
+        return {"outcome": "passed", "artifact_digest": result.file_readback().digest,
+                "checks": [{"key": "semantic", "layer": "semantic", "detail": "已独立核对",
+                            "evidence": "草稿第 1 行", "status": "passed"}]}
+
+    def test_optional_habit_cannot_override_content_or_approve_it_alone(self):
+        optional = {"key": "habit:style", "status": "unknown", "evidence": "",
+                    "detail": "临时覆盖", "severity": "soft", "layer": "semantic"}
+        for reviewed, expected in ((True, "passed"), (False, "unknown")):
+            task_id = "style_" + str(reviewed)
+            target = f"data/artifacts/req1/{task_id}.md"
+            ticket = OrganTicket(task_id, "organ_search_eyes", "生成报告", expected_result="file",
+                                 scope_paths=[target], session_id="s1")
+            prepared = self.gate.prepare(ticket)
+            result = self._file_result(task_id, target, b"report")
+            prior = self._reviewed(result) if reviewed else {"checks": []}
+            prior["checks"].append(optional)
+            audit = self.gate.finish(prepared, result, prior)
+            self.assertEqual(audit["outcome"], expected)
+
+    def test_no_semantic_review_does_not_verify_a_file(self):
+        ticket = OrganTicket("unreviewed", "organ_search_eyes", "写报告", expected_result="file",
+                             scope_paths=["data/artifacts/req1/out.md"], session_id="s1")
+        prepared = self.gate.prepare(ticket)
+        file = self._file_result(ticket.task_id, ticket.scope_paths[0], b"no content review")
+        self.assertEqual(self.gate.finish(prepared, file, {})["outcome"], "unknown")
+
     def _file_result(self, task_id: str, rel_path: str, data: bytes) -> OrganResult:
         target = self.root / rel_path
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -133,7 +163,7 @@ class TestGlobalDeliveryInstructionAndDirectoryTargets(unittest.TestCase):
         res = self._file_result(
             "task_turn6", "data/artifacts/92eeb28d-072/weekly_report.md", b"# Weekly Report\n",
         )
-        audit = self.gate.finish(prepared, res, {})
+        audit = self.gate.finish(prepared, res, self._reviewed(res))
         self.assertEqual(audit["outcome"], "passed")
         self.assertEqual(audit["manifest"][0]["path"], "data/artifacts/92eeb28d-072/weekly_report.md")
         self.assertEqual(
@@ -158,7 +188,7 @@ class TestGlobalDeliveryInstructionAndDirectoryTargets(unittest.TestCase):
 
         # Valid verified write inside allowed dir passes.
         ok = self._file_result("task_dir_ok", "data/artifacts/req1/weekly_report.md", b"# Report\n")
-        self.assertEqual(self.gate.finish(prepared, ok, {})["outcome"], "passed")
+        self.assertEqual(self.gate.finish(prepared, ok, self._reviewed(ok))["outcome"], "passed")
 
         # Write outside allowed dir is rejected.
         t_outside = self.gate.prepare(replace(ticket, task_id="task_dir_out"))
@@ -173,7 +203,7 @@ class TestGlobalDeliveryInstructionAndDirectoryTargets(unittest.TestCase):
         )
         audit_noread = self.gate.finish(t_noread, noread, {})
         self.assertNotEqual(audit_noread["outcome"], "passed")
-        self.assertIn("写入回执", audit_noread["checks"][-1]["detail"])
+        self.assertTrue(any("写入回执" in c["detail"] for c in audit_noread["checks"]))
 
         # Mutated file on disk fails integrity verification.
         t_mut = self.gate.prepare(replace(ticket, task_id="task_dir_mut"))
@@ -198,7 +228,7 @@ class TestGlobalDeliveryInstructionAndDirectoryTargets(unittest.TestCase):
             self.store.put_decision("delivery_pending", legacy_id, legacy_row)
         t_legacy = replace(ticket, task_id=legacy_id, routing={"delivery": legacy_row})
         ok_legacy = self._file_result(legacy_id, "data/artifacts/req1/legacy_report.md", b"# Legacy\n")
-        self.assertEqual(self.gate.finish(t_legacy, ok_legacy, {})["outcome"], "passed")
+        self.assertEqual(self.gate.finish(t_legacy, ok_legacy, self._reviewed(ok_legacy))["outcome"], "passed")
 
 
 class TestContextEpochAsyncDeliveryAndGoalAnchor(unittest.IsolatedAsyncioTestCase):
@@ -219,7 +249,6 @@ class TestContextEpochAsyncDeliveryAndGoalAnchor(unittest.IsolatedAsyncioTestCas
                 llm=llm,
                 memory_engine=engine,
                 project_key="proj",
-                context_epoch_mode="on",
             )
             dir_summary = "1. `docs/` — 核心设计文档与计划\n2. `data/logs/` — 任务执行记录"
             brain._organs["organ_search_eyes"] = _StubOrgan(
@@ -274,15 +303,12 @@ class TestContextEpochAsyncDeliveryAndGoalAnchor(unittest.IsolatedAsyncioTestCas
             )
             await brain.wait_for_memory_writes(sid)
 
-            # Turn 1's epoch turn should contain the real assistant question, not "交给检索专员处理。"
-            epoch_turns = ctx.epoch.active_turns(topic1)
-            self.assertTrue(any("请告诉我本周文档目录" in t["content"] for t in epoch_turns if t["role"] == "assistant"))
-            self.assertFalse(any(t["content"] == "交给检索专员处理。" for t in epoch_turns))
-            # Memory episode should also update to the question WITHOUT storing unaccepted artifact paths
+            # Turn 1's echoic memory should contain the real assistant question, not "交给检索专员处理。"
             rows = mem_store._conn.execute(
                 "SELECT assistant_text, artifact_paths_json FROM memory_episodes WHERE session_id=?", (sid,)
             ).fetchall()
             self.assertTrue(any("请告诉我本周文档目录" in r[0] and r[1] == "[]" for r in rows))
+            self.assertFalse(any(r[0] == "交给检索专员处理。" for r in rows))
 
             # Turn 2: directory scan while preserving Turn 1's goal
             await brain._process_user_message(NeuralEvent(
@@ -340,8 +366,15 @@ class TestRetrievalRecovery(unittest.IsolatedAsyncioTestCase):
         self.llm = _ScriptedBrainLLM()
         self.llm.review_enabled = True
         self.llm.review_organ_result = AsyncMock()
-        self.brain = SupervisorBrain(self.bus, self.db, self.llm, context_epoch_mode="on")
+        self.brain = SupervisorBrain(self.bus, self.db, self.llm)
         self.brain.delivery = GlobalDelivery(store, "p", AcceptanceVerifier(self.root))
+        self.judge = AsyncMock()
+        self.judge.evaluate_criteria.return_value = ((CriterionVerdict(
+            "meets_request", "semantic", "passed", "hard", "符合要求", evidence="周报第 1 行"
+        ),), 10, 1)
+        self.brain.acceptance_pipeline = AcceptancePipeline(
+            read_bytes=AcceptanceVerifier(self.root).read_bytes, judge=self.judge,
+        )
         self.runtime = LangGraphSubAgentRuntime(self.root, api_key="test")
         self.organ = SearchEyesOrgan(self.root, self.runtime)
         self.brain.register_organ(self.organ)
@@ -398,6 +431,7 @@ class TestRetrievalRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(retry["scope_paths"], [self.target])
         self.assertFalse(retry.get("force_read_only"))
         self.assertNotEqual(retry["instruction"], self.calls[0]["instruction"])
+        self.judge.evaluate_criteria.assert_awaited_once()
         self.assertEqual(task["acceptance"]["outcome"], "passed")
         self.assertEqual(task["artifact_paths"], [self.target])
         self.assertEqual(self.replies, ["已生成周报。"])
@@ -413,7 +447,7 @@ class TestRetrievalRecovery(unittest.IsolatedAsyncioTestCase):
         self.assertIn("rg_search", task["followup_timeline"][0]["summary"])
         self.assertEqual(task["final_text"], self.replies[0])
         ctx = self.brain._context("weekly")
-        visible = str([self.replies, task["one_line_status"], ctx.epoch.active_turns("report"), ctx.desktop.export_state()])
+        visible = str([self.replies, task["one_line_status"], ctx.desktop.export_state()])
         for internal in ("rg_search", "请缩小", "重复调用", "未完成验收", "连续两轮"):
             self.assertNotIn(internal, visible)
 

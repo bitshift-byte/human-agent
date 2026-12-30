@@ -69,17 +69,14 @@ export function getLegacyTimeline(task: ActiveTaskItem, step?: TaskStep): Timeli
   });
 }
 
-const SAFETY_BLOCKED_REASON_RE = /安全规则/;
-const SAFETY_BLOCKED_TEXT_RE =
-  /安全规则已拦截|任务已被安全规则拦截|不允许直接修改自身源码|当前工作区包含正在运行的 Human Agent/;
-
 export function isSafetyBlockedTask(task: ActiveTaskItem): boolean {
   if (task.status !== "failed") return false;
-  if (task.followup_timeline?.some((attempt) => SAFETY_BLOCKED_REASON_RE.test(attempt.reason ?? ""))) {
+  if (task.followup_timeline?.some((attempt) => attempt.reason?.includes("安全规则"))) {
     return true;
   }
   const text = `${task.final_text ?? ""}\n${task.one_line_status ?? ""}`;
-  return SAFETY_BLOCKED_TEXT_RE.test(text);
+  return ["安全规则已拦截", "任务已被安全规则拦截", "不允许直接修改自身源码", "当前工作区包含正在运行的 Human Agent"]
+    .some((message) => text.includes(message));
 }
 
 export function getTaskFailureDetail(task: ActiveTaskItem, turn: ConversationTurn): string {

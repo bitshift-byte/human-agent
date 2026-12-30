@@ -203,11 +203,22 @@ class Replay(unittest.TestCase):
             choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=draft))],
             usage=SimpleNamespace(model_dump=lambda:dict(prompt_tokens=6, completion_tokens=4, total_tokens=10,
                                                        prompt_tokens_details=dict(cached_tokens=3))))
-        with patch("openai.AsyncOpenAI") as constructor, chdir(self.folder):
+        from human_agent.contracts import SemanticReview
+        reviewer = AsyncMock()
+        references = [{"document": "draft", "line": 1}, {"document": "sales.txt", "line": 1}]
+        reviewer.scrutinize.side_effect = [
+            SemanticReview(status="failed", references=references, detail="金额错误",
+                           correction={"line":1,"replacement":"华东本月销售额 120 万元 [sales.txt:L1]"}),
+            SemanticReview(status="passed", references=references, detail="与原文一致"),
+        ]
+        with patch("openai.AsyncOpenAI") as constructor, chdir(self.folder), patch(
+            "human_agent.adapters.llm.build_llm_client", return_value=reviewer,
+        ):
             client = constructor.return_value.__aenter__.return_value
             client.chat.completions.create = AsyncMock(return_value=response)
             result = asyncio.run(execute(graph, material, controls))
             self.assertEqual(client.chat.completions.create.await_count, 1)
+            self.assertEqual(reviewer.scrutinize.await_count, 2)
         self.assertEqual(result["outcome"], "passed")
         charge = collect(self.folder / "brain.db", workspace, result["session"], result["root"], rates,
                          source=fingerprint("source"), material=fingerprint(material))

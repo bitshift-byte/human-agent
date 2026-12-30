@@ -114,7 +114,10 @@ class PeerDispatchTests(unittest.IsolatedAsyncioTestCase):
                 ticket = org.execute.await_args.args[0]
                 self.assertEqual((ticket.instruction, ticket.source_needed), ("查看共享指南。", "共享指南.md"))
                 self.assertEqual(ticket.task_id, hold["task_id"])
-                self.assertEqual(system.brain.get_status_snapshot()["recent_tasks"][0]["status"], "completed")
+                recent = system.brain.get_status_snapshot()["recent_tasks"][0]
+                self.assertEqual(recent["status"], "completed")
+                self.assertEqual(recent["acceptance"]["outcome"], "unknown")
+                self.assertTrue(recent["acceptance"]["manual_review"])
             finally:
                 await system.bus.stop()
                 await system.brain.stop()

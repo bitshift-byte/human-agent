@@ -12,8 +12,8 @@ from human_agent.bootstrap import RuntimeConfig, assemble_system
 class TestRuntimeConfig(unittest.TestCase):
     def test_defaults_separate_mainline_and_frozen_switches(self) -> None:
         cfg = RuntimeConfig.from_env({}, is_desktop=False)
-        self.assertEqual(cfg.context_epoch_mode, "on")
-        self.assertEqual(cfg.window_policy.model_window, 32000)
+        self.assertEqual(cfg.frame_policy.model_window, 32000)
+        self.assertEqual(cfg.frame_policy.target_frame_tokens, 2000)
         self.assertTrue(cfg.fast_review_skip)
         self.assertTrue(cfg.auto_repair)
         self.assertEqual(cfg.max_parallel_steps, 3)
@@ -41,7 +41,7 @@ class TestRuntimeConfig(unittest.TestCase):
         )
         self.assertFalse(cfg.enable_cli_organs)
         self.assertEqual(cfg.worktree_backend, "snapshot")
-        self.assertEqual(cfg.window_policy.model_window, 4000)
+        self.assertEqual(cfg.frame_policy.model_window, 4000)
         self.assertEqual(cfg.proactive_interval_sec, 5)
         self.assertFalse(cfg.frozen.im_gateway_enabled)
         self.assertFalse(cfg.frozen.cognition_decisions_enabled)
@@ -73,7 +73,7 @@ class TestRuntimeConfig(unittest.TestCase):
             try:
                 self.assertIsNotNone(system.config)
                 assert system.config is not None
-                self.assertEqual(system.config.context_epoch_mode, "on")
+                self.assertEqual(system.config.frame_policy.target_frame_tokens, 2000)
             finally:
                 system.telemetry.close()
                 if system.shadow_store is not None:

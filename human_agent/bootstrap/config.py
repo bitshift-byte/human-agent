@@ -7,7 +7,7 @@ import os
 from collections.abc import Mapping
 from dataclasses import dataclass
 
-from human_agent.contracts import ContextWindowPolicy
+from human_agent.contracts import ConsciousnessFramePolicy
 
 _TRUTHY = frozenset({"1", "true", "yes", "on"})
 _FALSY = frozenset({"0", "false", "no", "off"})
@@ -36,9 +36,8 @@ class FrozenSubsystemSwitches:
 class RuntimeConfig:
     """Single source of truth for bootstrap environment configuration."""
 
-    # Mainline context & model settings
-    context_epoch_mode: str
-    window_policy: ContextWindowPolicy
+    # Mainline V3.0 consciousness frame & model settings
+    frame_policy: ConsciousnessFramePolicy
     local_encoder_path: str
     fast_review_skip: bool
     disable_user_skills: bool
@@ -77,15 +76,12 @@ class RuntimeConfig:
     ) -> RuntimeConfig:
         source = os.environ if env is None else env
 
-        raw_epoch = source.get("HUMAN_AGENT_CONTEXT_EPOCH_MODE", "on").strip().lower()
-        context_epoch_mode = raw_epoch if raw_epoch in {"on", "shadow", "off"} else "on"
-
         raw_win = source.get("HUMAN_AGENT_MODEL_CONTEXT_WINDOW", "").strip()
         try:
             model_window = max(4000, int(raw_win)) if raw_win else 32000
         except ValueError:
             model_window = 32000
-        window_policy = ContextWindowPolicy(model_window=model_window)
+        frame_policy = ConsciousnessFramePolicy(model_window=model_window)
 
         rates = json.loads(source.get("HUMAN_AGENT_MODEL_RATES") or "{}")
         if not isinstance(rates, dict):
@@ -123,8 +119,7 @@ class RuntimeConfig:
         )
 
         return cls(
-            context_epoch_mode=context_epoch_mode,
-            window_policy=window_policy,
+            frame_policy=frame_policy,
             local_encoder_path=source.get("HUMAN_AGENT_LOCAL_ENCODER", "").strip(),
             fast_review_skip=source.get("HUMAN_AGENT_FAST_REVIEW", "1").strip().lower() in _TRUTHY,
             disable_user_skills=source.get("HUMAN_AGENT_DISABLE_USER_SKILLS", "0") == "1",

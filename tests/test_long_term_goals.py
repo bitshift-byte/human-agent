@@ -12,7 +12,7 @@ import httpx
 from human_agent.adapters.storage.sqlite import SQLiteGraphStore
 from human_agent.bootstrap import assemble_system
 from human_agent.contracts import (
-    ActionType, BrainDecision, ChatTurn, GoalPlan, OrganResult, VerifiedFile,
+    ActionType, BrainDecision, ChatTurn, GoalPlan, OrganResult, VerifiedFile, SemanticReview,
 )
 from human_agent.core.goals import GoalManager, GoalConflict
 
@@ -174,10 +174,16 @@ class GoalHttpTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_verified_file_advances_once_then_waits_for_user_review(self):
         async def write(ticket):
+            path = Path(self.tmp.name) / "a.md"
+            path.write_text("蓝杉材料")
+            digest = self.b.brain.goals.review.verifier.digest("a.md")
             return OrganResult(ticket.task_id, ticket.organ_id, True, "文件已生成", artifact_paths=["a.md"],
-                               file_readback=lambda: VerifiedFile("a.md", "abc", ("蓝杉材料",)))
+                               file_readback=lambda: VerifiedFile("a.md", digest, ("蓝杉材料",)))
+        self.b.brain._llm.scrutinize = AsyncMock(return_value=SemanticReview(
+            status="passed", detail="原文要求已满足", references=[{"document":"draft","line":1}]))
         with patch.object(self.b.brain._organs["organ_code_hands"], "execute", side_effect=write):
-            goal = await self.post("create")
+            response = await self.client.post(self.url, json={"action":"create","title":"蓝杉调研","semantic_review":True})
+            goal = response.json()["goals"][0]
             self.assertEqual(goal["status"], "active")
             await self.post("run_all", goal)
             state = await self.wait_state("blocked")

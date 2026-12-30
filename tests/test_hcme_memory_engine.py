@@ -35,7 +35,6 @@ class HCMEv2BenchmarkTest(unittest.TestCase):
                 store=store,
                 embedder=HybridEmbeddingProvider(),
                 project_key="human-agent",
-                zone_e_budget=600,
             )
 
             # Turn 1 establishes critical constraints, decision, and exact file path
@@ -67,8 +66,11 @@ class HCMEv2BenchmarkTest(unittest.TestCase):
             self.assertTrue(any("必须保持单机 SQLite 存储" in c for c in ws.constraints))
             self.assertTrue(any("human_agent/core/memory/engine.py" in a for a in ws.key_artifacts))
             self.assertTrue(any(d.get("episode_id") == ep1.episode_id for d in ws.decisions))
-            self.assertGreater(len(ws.compacted_milestones), 0)
-            self.assertTrue(any(ep1.episode_id in m.get("episode_ids", []) for m in ws.compacted_milestones))
+            # V3.0 replaces lossy milestone compaction with constant-budget Consciousness Frame
+            self.assertIsNotNone(bundle.consciousness_frame)
+            assert bundle.consciousness_frame is not None
+            self.assertLessEqual(len(bundle.hot_turns), 4)
+            self.assertLessEqual(bundle.consciousness_frame.budget.used_total, 2500)
 
             # Lossless pointer fetch restores exact turn-1 text
             fetched = engine.fetch_episode(f"mem://ep/{ep1.episode_id}")
@@ -76,7 +78,7 @@ class HCMEv2BenchmarkTest(unittest.TestCase):
             assert fetched is not None
             self.assertIn("human_agent/core/memory/engine.py", fetched.user_text)
 
-            # Zone E stays bounded well within budget
+            # Echoic buffer stays strictly bounded well within budget
             self.assertLessEqual(bundle.budget.zone_e_tokens, 600)
             store.close()
 
@@ -336,7 +338,7 @@ class MemoryFetchIntegrationTest(unittest.IsolatedAsyncioTestCase):
             graph = SQLiteGraphStore(root / "brain.db")
             mem_store = SQLiteMemoryStore(root / "memory.db")
             engine = HippocampalMemoryEngine(
-                store=mem_store, embedder=HybridEmbeddingProvider(), project_key="human-agent", zone_e_budget=400,
+                store=mem_store, embedder=HybridEmbeddingProvider(), project_key="human-agent",
             )
             bus = NerveBus()
             replies: list[str] = []

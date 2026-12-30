@@ -1,3 +1,4 @@
+import { isNamedId, isPositiveBudget } from "@/lib/identifiers";
 import type { ExecutionPolicyConfig, ModelOverrideConfig, OrganCapabilityProfile, OrganRuntimeConfig, OrganRuntimeConfigPatch } from "@/types/neural";
 
 export const ORGAN_EDITOR_INPUT =
@@ -69,8 +70,8 @@ export function readOrganBudget(value: string): number | undefined {
 }
 
 export function sharedMemoryGroups(value: string): string[] | undefined {
-  const groups = [...new Set(value.split(/[、，,\r\n]+/).map((group) => group.trim()).filter(Boolean))];
-  return groups.every((group) => /^(?:shared:)?[a-zA-Z0-9][a-zA-Z0-9_.-]{0,95}$/.test(group)) ? groups : undefined;
+  const groups = [...new Set(value.replaceAll("、", ",").replaceAll("，", ",").replaceAll("\r", ",").replaceAll("\n", ",").split(",").map((group) => group.trim()).filter(Boolean))];
+  return groups.every((group) => isNamedId(group.startsWith("shared:") ? group.slice(7) : group, 96, "_.-")) ? groups : undefined;
 }
 
 export interface RuntimeEditorDraft {
@@ -122,12 +123,12 @@ function optionalNumber(value: string, min: number, max: number, integer = false
 }
 
 function workspacePaths(value: string, scope = false): string[] | undefined {
-  const paths = [...new Set(value.split(/\r?\n/).map((line) => line.trim()).filter(Boolean))];
+  const paths = [...new Set(value.split("\n").map((line) => line.trim()).filter(Boolean))];
   if (paths.length > 128) return undefined;
   for (const path of paths) {
     const candidate = scope && path.endsWith("/**") ? path.slice(0, -3) : path;
     const parts = candidate.split("/");
-    if (!candidate || candidate.startsWith("/") || parts.includes("..") || /[\\:*?\x00-\x1f\[\]]/.test(candidate)
+    if (!candidate || candidate.startsWith("/") || parts.includes("..") || [...candidate].some((ch) => ch.charCodeAt(0) < 32 || "\\:*?[]".includes(ch))
       || (!scope && parts.every((part) => !part || part === ".")) || Array.from(path).length > 512) return undefined;
   }
   return paths;
@@ -156,9 +157,9 @@ export function resolveRuntimeDraft(
   if (!references) return { field: "references", message: "固定参考文件须为工作区相对文件路径。" };
   const model = config.model.model?.trim() || null;
   const cliModel = cli ? config.execution.cli_model?.trim() || null : initial.execution.cli_model;
-  const modelId = /^[a-zA-Z0-9][a-zA-Z0-9_.:/@-]{0,191}$/;
-  if (model && !modelId.test(model)) return { field: "model-id", message: "具体模型标识无效。" };
-  if (cli && cliModel && !modelId.test(cliModel)) return { field: "cli-model", message: "CLI 模型标识无效。" };
+  const modelId = (id: string) => isNamedId(id, 192, "_.:/@-");
+  if (model && !modelId(model)) return { field: "model-id", message: "具体模型标识无效。" };
+  if (cli && cliModel && !modelId(cliModel)) return { field: "cli-model", message: "CLI 模型标识无效。" };
 
   let cliArgs = initial.execution.cli_extra_args;
   const originalArgs = runtimeEditorDraft(initial);
@@ -167,7 +168,7 @@ export function resolveRuntimeDraft(
   }
   if (cli && backend === "claude_code" && draft.cliBudget !== originalArgs.cliBudget) {
     const budget = draft.cliBudget.trim();
-    if (budget && (!/^[0-9]{1,8}(?:\.[0-9]{1,8})?$/.test(budget) || Number(budget) <= 0)) {
+    if (budget && !isPositiveBudget(budget)) {
       return { field: "cli-budget", message: "CLI 费用上限须为正数，整数和小数部分最多各 8 位。" };
     }
     cliArgs = budget ? ["--max-budget-usd", budget] : [];

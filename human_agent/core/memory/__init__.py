@@ -1,5 +1,6 @@
-"""Public entrypoint for HCME v2 core memory engine."""
+"""Public entrypoint for V3.0 Unified Associative Memory Engine."""
 
+from .async_encoder import AsyncMemoryEncoder
 from .engine import HippocampalMemoryEngine, mask_large_payload, stated_choices
 from .fact_slots import (
     DEFAULT_FACT_SLOTS,
@@ -19,6 +20,7 @@ from .markdown_codec import (
 )
 
 __all__ = [
+    "AsyncMemoryEncoder",
     "DEFAULT_FACT_SLOTS",
     "FactSlotRegistry",
     "FactSlotSpec",

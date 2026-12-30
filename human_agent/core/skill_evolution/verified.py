@@ -75,10 +75,7 @@ def skill_outcome(ticket: OrganTicket, result: OrganResult, file: VerifiedFile |
     if ticket.expected_result == "file" and not ticket.verify_command:
         if not file or not ticket.context_pack or not ticket.context_pack.applied_habits:
             return "unknown"
-        if SynapticPlasticity.matches_template(ticket, file):
-            return "passed"
-        # One-off exceptions and unsupported rules do not constitute regression evidence.
-        return "failed" if SynapticPlasticity.template_violated(ticket, file) else "unknown"
+        return SynapticPlasticity.template_outcome(ticket, result, file)
     if (result.verification_passed is True and result.verification_exit_code == 0
             or ticket.expected_result in {"command", "tests"} and result.learning_outcome is True
             and (result.command_digest or ticket.verify_command)):

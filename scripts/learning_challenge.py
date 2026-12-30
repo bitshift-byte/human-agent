@@ -8,10 +8,9 @@ from decimal import Decimal, ROUND_HALF_UP
 from io import StringIO
 from itertools import groupby
 import random
-import re
 
 from human_agent.contracts import TaskContextPack
-from scripts.learning_cases import Case
+from scripts.learning_cases import Case, fixed_decimal, message_total
 
 _TRACE = (
     "日志按时间排列，每行是阶段、类型、内容。只保留类型为 TX 的消息，跳过 LOG 和 RETRY 记录。"
@@ -70,6 +69,23 @@ def _trace(source):
     return messages, ranges
 
 
+def _divider(value):
+    body = value.removeprefix(":").removesuffix(":")
+    return len(body) >= 3 and set(body) == {"-"}
+
+
+def _span(value, flexible=False):
+    if flexible:
+        value = value.translate(str.maketrans({c: "-" for c in "~—–至"}))
+    start, sep, end = value.partition("-")
+    start, end = start.strip(), end.strip()
+    if not sep:
+        end = start
+    if not (start.isascii() and start.isdecimal() and end.isascii() and end.isdecimal()):
+        return None
+    return (int(start), int(end)) if flexible else (start, end, bool(sep))
+
+
 def _trace_issues(source, text):
     expected, spans = _trace(source)
     lines = [s.strip() for s in text.splitlines() if s.strip()]
@@ -79,20 +95,18 @@ def _trace_issues(source, text):
     end = lines.index("```")
     actual, footer = lines[3:end], lines[end + 1:]
     issues = [] if actual == expected else ["events"]
-    total = re.fullmatch(r"共\s*([0-9]+)\s*条消息[。.]?", footer[0]) if footer else None
-    if not total or total[1] != str(len(expected)) or len(actual) != len(expected):
+    total = message_total(footer[0]) if footer else ""
+    if total != str(len(expected)) or len(actual) != len(expected):
         issues.append("total")
     table = [[item.strip() for item in row.removeprefix("|").removesuffix("|").split("|")]
              for row in footer[1:]]
     if (len(table) < 2 or table[0] != ["步骤", "阶段"] or len(table[1]) != 2
-            or not all(re.fullmatch(r":?-{3,}:?", x) for x in table[1])):
+            or not all(_divider(x) for x in table[1])):
         return issues + ["format"]
     if len(table[2:]) != len(spans):
         return issues + ["ranges"]
     for cells, (start, stop, label) in zip(table[2:], spans):
-        match = re.fullmatch(r"([0-9]+)(?:\s*-\s*([0-9]+))?", cells[0])
-        if (len(cells) != 2 or cells[1] != label or not match or (start == stop and match[2])
-                or (match[1], match[2] or match[1]) != (str(start), str(stop))):
+        if len(cells) != 2 or cells[1] != label or _span(cells[0]) != (str(start), str(stop), start != stop):
             issues.append("ranges")
             break
     return issues
@@ -116,7 +130,7 @@ def _order_issues(source, text):
     elif actual != ids:
         issues.append("sequence")
     for order, amount in rows:
-        if not re.fullmatch(r"-?[0-9]{1,18}\.[0-9]{2}", amount):
+        if not fixed_decimal(amount, 2, 18):
             issues.append("precision")
         elif order in cents and Decimal(amount) * 100 != cents[order]:
             issues.append("amount")
@@ -190,14 +204,16 @@ class Monthly(Challenge):
 
     def records(self):
         for line in self.source.splitlines():
+            region, values = line.removesuffix("。").split("本月销售额 ", 1)
+            now, prior, *annual = values.split("，")
             if self.domain == "yoy":
-                region, now, unit, prior, previous_unit = re.fullmatch(
-                    r"(.+)本月销售额 ([\d.]+) (万元|元)，上月 [\d.]+ (?:万元|元)，上年同月 ([\d.]+) (万元|元)。",
-                    line).groups()
-                yield region, int(Decimal(now) * (10000 if unit == "万元" else 1)), int(
-                    Decimal(prior) * (10000 if previous_unit == "万元" else 1))
+                def yuan(value):
+                    amount, unit = value.split()
+                    return int(Decimal(amount) * {"万元": 10000, "元": 1}[unit])
+                yield region, yuan(now), yuan(annual[0].removeprefix("上年同月 "))
                 continue
-            region, now, prior = re.fullmatch(r"(.+)本月销售额 (\d+) 万元，上月 (\d+) 万元。", line).groups()
+            now = now.removesuffix(" 万元")
+            prior = prior.removeprefix("上月 ").removesuffix(" 万元")
             yield region, int(now), int(prior)
 
     def example(self, *, corrupt=False):
@@ -225,7 +241,7 @@ class Monthly(Challenge):
             now, prior = amounts.pop(region)
             if number != str(now):
                 errors.add("number")
-            if not re.fullmatch(r"[+-]?[0-9]{1,12}\.[0-9]", rate):
+            if not fixed_decimal(rate, 1, 12, plus=True):
                 errors.add("precision")
                 continue
             # Independent integer arithmetic. Compare in tenths of a percentage point.
@@ -290,23 +306,26 @@ def rounding_suite():
     return tuple(cases[:4]), tuple(cases[4:])
 
 
-_STRESS_MESSAGE = re.compile(r"^[\w.]+\s*(?:--?>>?|--?x|--?\)|<<--?>>)[+-]?\s*[\w.]+\s*:")
-_STRESS_SPAN = re.compile(r"([0-9]+)(?:\s*[-~—–至]\s*([0-9]+))?")
+def _message_line(text):
+    head, sep, _ = text.partition(":")
+    return bool(sep and any(arrow in head for arrow in ("->", "-x", "-)")))
 
 
 def _stress_trace_issues(source, text):
     """Independent trace grader tolerant of optional Markdown headings/blank lines."""
     expected, spans = _trace(source)
-    blocks = list(re.finditer(r"```mermaid[ \t]*\n([\s\S]*?)```", text))
-    if len(blocks) != 1 or text.count("```mermaid") != 1:
+    _, marker, body = text.partition("```mermaid")
+    lead, newline, rest = body.partition("\n")
+    diagram, closing, footer = rest.partition("```")
+    if not marker or not newline or not closing or lead.strip() or text.count(marker) != 1:
         return ["format"]
-    inner = [s.strip() for s in blocks[0][1].splitlines() if s.strip()]
+    inner = [s.strip() for s in diagram.splitlines() if s.strip()]
     if inner[:2] != ["sequenceDiagram", "autonumber"]:
         return ["format"]
-    actual = [line for line in inner[2:] if _STRESS_MESSAGE.match(line)]
+    actual = [line for line in inner[2:] if _message_line(line)]
     issues = [] if actual == expected else ["events"]
-    footer = text[blocks[0].end():]
-    totals = re.findall(r"共\s*([0-9]+)\s*条消息", footer)
+    totals = [part.partition("条消息")[0].strip() for part in footer.split("共")[1:]
+              if "条消息" in part and part.partition("条消息")[0].strip().isdecimal()]
     if len(totals) != 1 or totals[0] != str(len(expected)) or len(actual) != len(expected):
         issues.append("total")
     lines = [s.strip() for s in footer.splitlines()]
@@ -317,7 +336,7 @@ def _stress_trace_issues(source, text):
             header = [c.strip() for c in lines[i].removeprefix("|").removesuffix("|").split("|")]
             if header == ["步骤", "阶段"] and i + 1 < len(lines) and lines[i + 1].startswith("|"):
                 divider = [c.strip() for c in lines[i + 1].removeprefix("|").removesuffix("|").split("|")]
-                if len(divider) == 2 and all(re.fullmatch(r":?-{3,}:?", c) for c in divider):
+                if len(divider) == 2 and all(_divider(c) for c in divider):
                     rows = []
                     j = i + 2
                     while j < len(lines) and lines[j].startswith("|"):
@@ -335,9 +354,7 @@ def _stress_trace_issues(source, text):
     for cells, (start, stop, label) in zip(rows, spans):
         if len(cells) != 2:
             return issues + ["ranges"]
-        match = _STRESS_SPAN.fullmatch(cells[0].strip(" *`"))
-        if (not match or cells[1] != label
-                or (int(match[1]), int(match[2] or match[1])) != (start, stop)):
+        if cells[1] != label or _span(cells[0].strip(" *`"), flexible=True) != (start, stop):
             issues.append("ranges")
             break
     return issues

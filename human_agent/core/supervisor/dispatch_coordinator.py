@@ -857,8 +857,6 @@ class DispatchCoordinator:
                     context.desktop.append_turn(
                         "assistant", message, topic_id=ticket.topic_id, request_id=ticket.request_id,
                     )
-                    if b._session_state.context_epoch_mode == "on" and ticket.topic_id:
-                        context.epoch.append_exchange(ticket.topic_id, "", message, request_id=ticket.request_id)
                     b._save_context(ticket.session_id)
                     b._emit_reply(message, SignalLamp.YELLOW, extra={"task_id": task_id, **scope})
                 return
@@ -932,7 +930,5 @@ class DispatchCoordinator:
                         context.desktop.append_turn(
                             "user", f"拒绝审批意见：{feedback}", topic_id=ticket.topic_id, request_id=ticket.request_id,
                         )
-                    if b._session_state.context_epoch_mode == "on" and ticket.topic_id:
-                        context.epoch.append_exchange(ticket.topic_id, "", reply_msg, request_id=ticket.request_id)
                     b._save_context(ticket.session_id)
                 b._emit_reply(reply_msg, SignalLamp.YELLOW, extra={"task_id": task_id, **scope})

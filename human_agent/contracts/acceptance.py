@@ -7,6 +7,38 @@ from hashlib import sha256
 import json
 from typing import Any, Literal
 
+from pydantic import BaseModel, ConfigDict, Field
+
+
+class ReviewReference(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    document: str = Field(min_length=1, max_length=512)
+    line: int = Field(ge=1)
+
+
+class ProposedLineEdit(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+    line: int = Field(ge=1)
+    replacement: str = Field(min_length=1, max_length=1024)
+
+
+class SemanticReview(BaseModel):
+    """A proposal. Only the caller can bind these references to captured file versions."""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+    status: Literal["passed", "failed", "unknown"]
+    detail: str = Field(min_length=1, max_length=600)
+    references: list[ReviewReference] = Field(max_length=16)
+    correction: ProposedLineEdit | None = None
+
+    def has_evidence_for(self, documents: dict[str, str]) -> bool:
+        if {ref.document for ref in self.references} != set(documents):
+            return False
+        lines = {name: text.splitlines() for name, text in documents.items()}
+        return all(1 <= ref.line <= len(lines[ref.document])
+                   and bool(lines[ref.document][ref.line - 1].strip()) for ref in self.references)
+
+
 VerificationMode = Literal["invariant", "executable", "schema", "judge"]
 CriterionSeverity = Literal["hard", "soft"]
 VerdictStatus = Literal["passed", "failed", "unknown"]

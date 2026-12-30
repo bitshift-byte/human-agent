@@ -27,7 +27,7 @@ from human_agent.contracts import (
     BrainState,
     BrainReviewAction,
     BrainReviewDecision,
-    ContextWindowPolicy,
+    ConsciousnessFramePolicy,
     DynamicOrganSpec,
     OrganCapabilityProfile,
     OrganOrigin,
@@ -78,7 +78,7 @@ from human_agent.core.dynamic_organs import (
     has_specialist_gap, objective_memory_lesson,
 )
 from human_agent.core.goals import GoalManager, BudgetStop
-from human_agent.core.memory import HippocampalMemoryEngine, StructuredFactProposal, strip_synced_section
+from human_agent.core.memory import AsyncMemoryEncoder, HippocampalMemoryEngine, StructuredFactProposal, strip_synced_section
 from human_agent.core.cognition import (
     GlobalDelivery,
     PreDispatchIntuitionCompiler,
@@ -104,7 +104,6 @@ from .approval_helpers import (
 )
 from .context_coordinator import ContextCoordinator
 from .cognitive_loop import CognitiveLoop
-from .context_epoch import ContextEpochManager
 from .desktop_builder import DesktopBuilder
 from .dispatch_coordinator import DispatchCoordinator
 from .reflection_state import ReflectionState
@@ -134,7 +133,6 @@ logger = logging.getLogger(__name__)
 @dataclass(slots=True)
 class _ConversationContext:
     desktop: DesktopBuilder = field(default_factory=DesktopBuilder)
-    epoch: ContextEpochManager = field(default_factory=ContextEpochManager)
     memory_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     superseded_tasks: set[str] = field(default_factory=set)
     reflections: ReflectionState = field(default_factory=ReflectionState)
@@ -170,8 +168,8 @@ class SupervisorBrain(SupervisorStateMixin):
         learning_scope: str | None = None,
         fast_review_skip: bool = False,
         shadow_store: ShadowObservationStore | None = None,
-        context_epoch_mode: str | None = None,
-        context_window_policy: ContextWindowPolicy | None = None,
+        frame_policy: ConsciousnessFramePolicy | None = None,
+        memory_encoder: AsyncMemoryEncoder | None = None,
     ) -> None:
         self._bus = bus
         self._store = store
@@ -199,6 +197,7 @@ class SupervisorBrain(SupervisorStateMixin):
         self._conversations = conversations
         self._organ_records = organ_records
         self._memory_engine = memory_engine
+        self._memory_encoder = memory_encoder
         self._project_key = project_key or "default"
         self._learning_scope = learning_scope or self._project_key
         self._proactive = proactive_store
@@ -215,25 +214,16 @@ class SupervisorBrain(SupervisorStateMixin):
         self._stopping = False
         self._user_schedules: UserSchedulePort | None = None
         self._memory_markdown: MemoryMarkdownPort | None = None
-        raw_epoch_mode = (
-            context_epoch_mode
-            if context_epoch_mode is not None
-            else os.getenv("HUMAN_AGENT_CONTEXT_EPOCH_MODE", "on")
-        ).strip().lower()
-        resolved_epoch_mode = raw_epoch_mode if raw_epoch_mode in {"on", "shadow", "off"} else "on"
-        if context_window_policy is not None:
-            window_policy = context_window_policy
+        if frame_policy is not None:
+            resolved_frame_policy = frame_policy
         else:
             raw_win = os.getenv("HUMAN_AGENT_MODEL_CONTEXT_WINDOW", "").strip()
             try:
                 model_window = max(4000, int(raw_win)) if raw_win else 32000
             except ValueError:
                 model_window = 32000
-            window_policy = ContextWindowPolicy(model_window=model_window)
-        default_context = _ConversationContext(
-            desktop_builder or DesktopBuilder(),
-            ContextEpochManager(window_policy),
-        )
+            resolved_frame_policy = ConsciousnessFramePolicy(model_window=model_window)
+        default_context = _ConversationContext(desktop_builder or DesktopBuilder())
 
         self._task_state = TaskRuntimeState()
         self._policy_state = ApprovalPolicyState(
@@ -244,8 +234,7 @@ class SupervisorBrain(SupervisorStateMixin):
         self._organ_state = OrganRegistryState()
         self._session_state = MemorySessionState(
             default_context=default_context,
-            window_policy=window_policy,
-            context_epoch_mode=resolved_epoch_mode,
+            frame_policy=resolved_frame_policy,
         )
         self.dynamic_organs: DynamicOrganManager | None = None
         self._peers: PeerCollaboration | None = None
@@ -298,6 +287,10 @@ class SupervisorBrain(SupervisorStateMixin):
         assistant_text: str,
         artifact_paths: list[str] | None = None,
         episode_id: str | None = None,
+        source_kind: str = "chat",
+        actor_id: str | None = None,
+        objective_success: bool | None = None,
+        co_activated_ids: list[str] | None = None,
     ) -> None:
         self._context_coord.schedule_memory_ingest(
             session_id=session_id,
@@ -306,6 +299,10 @@ class SupervisorBrain(SupervisorStateMixin):
             assistant_text=assistant_text,
             artifact_paths=artifact_paths,
             episode_id=episode_id,
+            source_kind=source_kind,
+            actor_id=actor_id,
+            objective_success=objective_success,
+            co_activated_ids=co_activated_ids,
         )
 
     async def wait_for_memory_writes(self, session_id: str | None = None) -> None:
@@ -506,12 +503,23 @@ class SupervisorBrain(SupervisorStateMixin):
         }
 
     def sync_organ_profiles(self) -> None:
-        if self._organ_records is None:
-            return
-        for organ_id in CLI_ORGAN_LABELS.keys() & self._organ_state.organs.keys():
-            path = self._organ_state.organs[organ_id].skill_doc_path
-            if path:
-                self._organ_records.sync_skill(organ_id, path)
+        if self._organ_records is not None:
+            for organ_id in CLI_ORGAN_LABELS.keys() & self._organ_state.organs.keys():
+                path = self._organ_state.organs[organ_id].skill_doc_path
+                if path:
+                    self._organ_records.sync_skill(organ_id, path)
+        if self._memory_engine is not None:
+            for organ in self._organ_state.organs.values():
+                self._memory_engine.register_actor_node(
+                    actor_id=organ.organ_id,
+                    actor_role="organ",
+                    title=organ.display_name,
+                    summary=self._organ_summary(organ),
+                    capabilities=[organ.organ_id],
+                    trigger_cues=list(getattr(organ, "trigger_cues", ())),
+                    credit_weight=0.85,
+                    pointer_uri=str(organ.skill_doc_path or ""),
+                )
 
     def _organ_summary(self, organ: OrganPlugin) -> str:
         if organ.organ_id in CLI_ORGAN_LABELS:
@@ -602,12 +610,12 @@ class SupervisorBrain(SupervisorStateMixin):
             "shadow_observer_enabled": self._shadow_observer.enabled,
             "shadow_observation_count": len(self._shadow_observer.records),
             "latest_memory_funnel": self.get_latest_funnel(session_id),
-            "context_epoch_mode": self._session_state.context_epoch_mode,
-            "context_window": {
-                "model_window": self._session_state.window_policy.model_window,
-                "base_budget": self._session_state.window_policy.base_budget,
-                "high_water": self._session_state.window_policy.high_water,
-            },
+            "brain_mode": self._session_state.brain_mode,
+            "frame_policy": self._session_state.frame_policy.to_dict(),
+            "unified_graph": (
+                self._memory_engine.unified_graph_stats()
+                if self._memory_engine else None
+            ),
             "semantic_retrieval_enabled": bool(self._memory_engine and self._memory_engine.has_semantic_embedder),
             "precompiler": (
                 self._memory_engine.get_workspace_brief_summary(self._project_key)
@@ -632,6 +640,8 @@ class SupervisorBrain(SupervisorStateMixin):
         return {
             "embedding_backend": embedder_info.get("backend", "unknown"),
             "embedding_model": embedder_info.get("model", ""),
+            "embedding_degraded": bool(embedder_info.get("degraded", True)),
+            "embedding_degraded_reason": str(embedder_info.get("degraded_reason", "")),
             "embedding_fallback_count": int(embedder_info.get("fallback_count", 0) or 0),
             "memory_degraded_errors": int(mem_health.get("degraded_errors", 0) or 0),
             "frozen_subsystems_enabled": {
@@ -964,8 +974,10 @@ class SupervisorBrain(SupervisorStateMixin):
             self.goals.revoke(root_task_id)
         return saved
 
-    def _learn_organ_result(self, ticket: OrganTicket, result: OrganResult) -> None:
-        self._review_coord.learn_organ_result(ticket, result)
+    def _learn_organ_result(
+        self, ticket: OrganTicket, result: OrganResult, *, acceptance_audit: dict | None = None,
+    ) -> None:
+        self._review_coord.learn_organ_result(ticket, result, acceptance_audit=acceptance_audit)
 
     def _finish_review(
         self, ticket: OrganTicket, result: OrganResult, task: ActiveTaskItem, decision: BrainReviewDecision,

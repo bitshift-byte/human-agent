@@ -65,6 +65,8 @@ def _inputs(path, task, plan):
     if hashlib.sha256(data).hexdigest() != task.material:
         raise ValueError("material.changed")
     material = ReplayMaterial.model_validate(json.loads(data, object_pairs_hook=_unique))
+    if material.simulated_reviews and (plan.scope != "simulated" or plan.channel != "offline"):
+        raise ValueError("Replay verdicts are allowed for simulated offline controls only")
     if (material.draft is None) != (plan.channel != "offline"):
         raise ValueError("material.channel")
     return material
@@ -317,6 +319,18 @@ def demo(output, checkouts):
                         sources={"sales.txt": "华东本月销售额 120 万元，上月 100 万元，上年同月 80 万元。\n华南本月销售额 100 万元。"},
                         draft="# 月报\n华东本月销售额 100 万元，环比增长 20.0%，同比增长 50.0% [sales.txt:L1]\n",
                         merge=merge)
+        # Freeze both mock reviews alongside the synthetic input. No live reviewer
+        # sees these fixture labels or can opt into the simulated path.
+        draft = material["draft"]
+        revised = draft.replace("100 万元", "120 万元")
+        refs = [{"document": "draft", "line": 2}, {"document": "sales.txt", "line": 1}]
+        material["simulated_reviews"] = {
+            hashlib.sha256(draft.encode()).hexdigest(): dict(
+                status="failed", detail="原文金额为 120 万元。", references=refs,
+                correction=dict(line=2, replacement=revised.splitlines()[1])),
+            hashlib.sha256(revised.encode()).hexdigest(): dict(
+                status="passed", detail="已核对金额及对比基期。", references=refs),
+        }
         path = materials / "input.json"
         _write(path, material)
         digest = _hash(path)

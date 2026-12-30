@@ -605,13 +605,21 @@ class GlobalDelivery:
                     else "缺少有效的执行验证，请提供验收命令和测试结果。",
                 )
             )
+        if contract["kind"] == "file" and not contract.get("review"):
+            if not any(c.get("layer") == "semantic" and c.get("severity") != "soft" and c.get("evidence") for c in checks):
+                checks.append(check("semantic", "unknown", "缺少内容复核证据，请人工验收。"))
+            reviewed = {f["path"]: f["digest"] for f in prior.get("manifest", ())}
+            if reviewed and reviewed != {f["path"]: f["digest"] for f in manifest}:
+                checks.append(check("version", "unknown", "复核过的产物与交付版本不同，请重新验收。"))
         if ticket.requirements and prior.get("outcome") != "passed":
             checks.append(check("review", "unknown", "原验收尚未通过。"))
+        # Optional preferences must not overturn a verified user request.
+        required = [c for c in checks if c.get("severity") != "soft"]
         status = (
             "failed"
-            if any(c["status"] == "failed" for c in checks)
+            if any(c["status"] == "failed" for c in required)
             else "passed"
-            if checks and all(c["status"] == "passed" for c in checks)
+            if required and all(c["status"] == "passed" for c in required)
             else "unknown"
         )
         count = result.repair_count or prior.get("repair_count", 0)

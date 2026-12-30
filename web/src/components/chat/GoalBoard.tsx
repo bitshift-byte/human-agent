@@ -22,7 +22,7 @@ const field = "w-full resize-y rounded-lg border border-[var(--border-subtle)] b
 
 function BudgetFields({goal, disabled}: {goal?:Goal; disabled:boolean}) {
   return <details className="space-y-2">
-    <summary className="cursor-pointer text-[var(--fg-primary)]">模型预算与额外复核</summary>
+    <summary className="cursor-pointer text-[var(--fg-primary)]">模型预算与内容验收</summary>
     <p>留空不限，填 0 禁止调用。Token 和费用上限需要模型服务保证单次用量上界。限制费用还需配置价格。</p>
     <div className="grid grid-cols-2 gap-2 sm:grid-cols-4">
       {(["calls","seconds","tokens","cents"] as const).map((key,i) => <label key={key}>
@@ -32,7 +32,7 @@ function BudgetFields({goal, disabled}: {goal?:Goal; disabled:boolean}) {
       </label>)}
     </div>
     <label className="block"><input name="semantic" type="checkbox" defaultChecked={goal?.semantic_review}
-      disabled={disabled} /> 让当前模型在独立上下文中额外复核原文与草稿</label>
+      disabled={disabled} /> 将本步原文和草稿交给当前模型独立复核。未勾选或证据不足时，等待人工验收。</label>
     {goal && <Button type="submit" size="xs" disabled={disabled}>保存预算与复核设置</Button>}
   </details>;
 }
@@ -56,7 +56,7 @@ function GoalCard({ goal, change, busy, repairAvailable }: {
   const complete = goal.steps.filter(s => s.status === "done").length;
   const status = goal.status;
   const closed = status === "cancelled" || status === "completed";
-  const canRepair = repairAvailable && goal.steps.some(s => s.status !== "done" && (s.requirements?.kind === "card" || s.requirements?.repairable));
+  const canRepair = !!goal.semantic_review && repairAvailable && goal.steps.some(s => s.status !== "done" && (s.requirements?.kind === "card" || s.requirements?.repairable));
   const run = (action: string) => {
     setConfirm("");
     const start = action === "run" || action === "run_all";
@@ -87,7 +87,7 @@ function GoalCard({ goal, change, busy, repairAvailable }: {
               <p>验收要求 · {step.acceptance}</p>
               {step.requirements?.kind ? <CheckPlan spec={step.requirements} path={step.artifact} /> :
                 step.artifact && <p>{step.contains
-                ? <>自动核对 {step.artifact} 的首两行是否包含「{step.contains}」</>
+                ? <>请人工核对 {step.artifact} 的首两行是否包含「{step.contains}」</>
                 : <>生成文件 {step.artifact}，请手动验收</>}</p>}
               <AcceptanceReceipt audit={step.audit} />
               {step.evidence && <p className="font-medium text-[var(--fg-primary)]">{step.evidence}</p>}
@@ -124,7 +124,7 @@ function GoalCard({ goal, change, busy, repairAvailable }: {
               <input type="checkbox" checked={allowRepair} disabled={busy} onChange={e => setAllowRepair(e.target.checked)} />
               允许在临时副本中自动纠错
             </label>
-            <p>只修正有唯一依据的卡片字段、报告数字或 CSV 单元格，通过复核后交付。每步最多两次，整个目标最多三次。</p>
+            <p>每次只修订有原文依据的一行，再由独立上下文复核。通过后发布，每步最多两次，整个目标最多三次。</p>
           </div>}
           <div className="flex flex-wrap gap-2">
             {status === "paused" ? <Button size="xs" disabled={busy} onClick={() => run("resume")}>恢复目标</Button> : <>
@@ -248,7 +248,7 @@ function ScopedBoard({ sessionId }: { sessionId: string }) {
         </details>
         <div className="flex flex-wrap items-center justify-between gap-2">
           <BudgetFields disabled={busy || !!running}/>
-          <span>生成计划后，等你确认再执行。</span>
+          <span>确认计划后执行。默认由你验收内容。</span>
           <Button type="submit" size="sm" variant="primary" disabled={!goals || busy || running || !title.trim()}>
             {busy ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Plus className="h-3.5 w-3.5" />}
             {manual.trim() ? "保存计划" : "生成计划"}

@@ -292,7 +292,11 @@ class SpecialistRuntimeStreamTest(unittest.IsolatedAsyncioTestCase):
     async def test_chat_openai_preserves_reasoning_content_and_reasoning_in_stream_chunks(self):
         from human_agent.adapters.subagent_runtime.langgraph_runner.runner import ChatOpenAI
 
-        llm = ChatOpenAI(model="test-model", api_key="test-key")
+        # This tests local stream decoding. Never discover host proxy settings.
+        import httpx
+        with httpx.Client(trust_env=False) as sync:
+            async with httpx.AsyncClient(trust_env=False) as http:
+                llm = ChatOpenAI(model="test-model", api_key="test-key", http_client=sync, http_async_client=http)
         with tempfile.TemporaryDirectory() as directory:
             stream = []
             progress = _TaskProgress(Path(directory), lambda _: None, None, "", stream.append)

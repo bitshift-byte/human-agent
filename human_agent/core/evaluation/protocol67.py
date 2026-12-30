@@ -5,6 +5,8 @@ from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey, Ed25519PublicKey
 from pydantic import AfterValidator, Field, PositiveInt, model_validator
 
+from human_agent.contracts import SemanticReview
+
 from .advanced_review import _independent, _verify
 from .paired import Digest, Identifier, Record, Signature, Tag, fingerprint
 
@@ -64,6 +66,7 @@ class ReplayMaterial(Record):
     sources: dict[Filename, Text] = Field(min_length=1, max_length=16)
     draft: Text | None
     merge: Literal["approve", "reject"]
+    simulated_reviews: dict[Digest, SemanticReview] = Field(default_factory=dict, max_length=2)
 
     @model_validator(mode="after")
     def unique_paths(self):

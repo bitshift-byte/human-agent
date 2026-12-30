@@ -18,9 +18,12 @@ from human_agent.contracts import (
     PeerObservation,
     Synapse,
     SynapseStatus,
+    UnifiedMemoryEdge,
+    UnifiedMemoryNode,
     cjk_fts_tokens,
     is_short_ascii_cue,
     short_ascii_cues,
+    utc_now_iso,
 )
 from human_agent.ports import EmbeddingProvider
 
@@ -31,6 +34,7 @@ from .memory_store import SQLiteMemoryStore
 from .organ_records import SQLiteOrganRecordStore
 from .proactive import SQLiteProactiveStore
 from .proprioception import SQLiteProprioceptionStore
+from .unified_migration import migrate_into_unified_graph
 
 
 class SQLiteGraphStore:
@@ -145,12 +149,27 @@ class SQLiteGraphStore:
 
     @property
     def memory_db_path(self) -> str | Path:
-        return ":memory:" if self._db_path == ":memory:" else Path(self._db_path).with_name("memory.db")
+        """Unified V3.0 single-database path (memory lives inside brain.db)."""
+        return self._db_path if self._db_path == ":memory:" else Path(self._db_path)
+
+    @property
+    def legacy_memory_db_path(self) -> Path | None:
+        if self._db_path == ":memory:":
+            return None
+        return Path(self._db_path).with_name("memory.db")
 
     def open_memory(self) -> SQLiteMemoryStore:
         with self._lock:
             if self._memory is None:
-                self._memory = SQLiteMemoryStore(self.memory_db_path)
+                self._memory = SQLiteMemoryStore(
+                    self._db_path, conn=self._conn, lock=self._lock,
+                )
+                migrate_into_unified_graph(
+                    self._conn,
+                    self._lock,
+                    legacy_memory_db=self.legacy_memory_db_path,
+                    embedder=self._embedder,
+                )
             return self._memory
 
     def open_proactive(self, *, project_key: str | None = None) -> SQLiteProactiveStore:
@@ -265,6 +284,53 @@ class SQLiteGraphStore:
                 self._index_neuron(neuron, doc_text)
             else:
                 self._retire_connections([neuron.neuron_id], neuron.retired_at)
+            self._mirror_neuron_to_unified(neuron, emb_blob)
+
+    def _mirror_neuron_to_unified(self, neuron: Neuron, emb_blob: bytes | None) -> None:
+        if self._memory is None:
+            return
+        if neuron.neuron_type == NeuronType.HABIT:
+            kind = "habit"
+            status = "expired" if neuron.retired_at else ("active" if neuron.habit_origin == "explicit" else "trial")
+            credit = 0.88 if neuron.habit_origin == "explicit" else 0.62
+        elif neuron.neuron_type in (NeuronType.ORGAN, NeuronType.PEER):
+            kind = "actor"
+            status = "expired" if neuron.retired_at else "active"
+            credit = 0.85 if neuron.neuron_type == NeuronType.ORGAN else 0.65
+        else:
+            kind = "fact"
+            status = "expired" if neuron.retired_at else "active"
+            credit = 0.75
+        now = utc_now_iso()
+        self._memory._upsert_unified_node_locked(
+            UnifiedMemoryNode(
+                node_id=neuron.neuron_id,
+                node_kind=kind,
+                project_key="global",
+                title=neuron.title,
+                summary=" ".join(neuron.core_summary.split())[:80],
+                pointer_uri=neuron.doc_path or "",
+                status=status,
+                credit_weight=credit,
+                pinned=(kind == "habit" and neuron.habit_origin == "explicit"),
+                stability_hours=720.0 if kind in ("habit", "actor") else 360.0,
+                access_count=neuron.activation_count,
+                last_accessed_at=neuron.last_activated_at,
+                valid_from=now,
+                valid_until=neuron.retired_at,
+                created_at=now,
+                updated_at=now,
+                metadata={
+                    "legacy_neuron_type": neuron.neuron_type.value,
+                    "topic_key": neuron.topic_key or "",
+                    "trigger_cues": list(neuron.trigger_cues),
+                    "habit_origin": neuron.habit_origin,
+                    **({"actor_role": neuron.neuron_type.value} if kind == "actor" else {}),
+                },
+                namespace="global",
+            ),
+            embedding=emb_blob,
+        )
 
     def _fts_candidates(self, terms: dict[str, list[str]], limit: int) -> list[str]:
         match_expr = " OR ".join(f'{column}:"{token}"' for column, tokens in terms.items() for token in tokens)
@@ -453,6 +519,30 @@ class SQLiteGraphStore:
                 synapse.from_id, synapse.to_id,
             ),
         )
+        if result.rowcount > 0 and self._memory is not None and synapse.from_id != synapse.to_id:
+            edge_kind = (
+                "SOLVED_BY"
+                if (synapse.to_id.startswith(("organ_", "peer_", "dyn_")) or synapse.edge_id.startswith(("syn_peer_", "cli_")))
+                else "RELATES_TO"
+            )
+            u_status = "expired" if (synapse.status == SynapseStatus.EXPIRED or synapse.valid_until is not None) else synapse.status.value
+            self._memory._upsert_unified_edge_locked(
+                UnifiedMemoryEdge(
+                    edge_id=f"syn:{synapse.edge_id}",
+                    src_id=synapse.from_id,
+                    edge_kind=edge_kind,
+                    dst_id=synapse.to_id,
+                    label=edge_kind.lower(),
+                    weight=synapse.weight,
+                    confidence=0.85,
+                    status=u_status,
+                    valid_from=synapse.valid_from,
+                    valid_until=synapse.valid_until,
+                    recorded_at=synapse.last_fired_at or synapse.valid_from,
+                    project_key="global",
+                    namespace="global",
+                )
+            )
         return result.rowcount > 0
 
     def _retire_disconnected_habits(self, synapse: Synapse, expired_at: str) -> None:
@@ -473,7 +563,14 @@ class SQLiteGraphStore:
             (expired_at, synapse.from_id, synapse.to_id),
         ).fetchall()
         if rows:
-            self._remove_search_rows(json.dumps([row["neuron_id"] for row in rows]))
+            retired_ids = [row["neuron_id"] for row in rows]
+            self._remove_search_rows(json.dumps(retired_ids))
+            if self._memory is not None:
+                self._conn.execute(
+                    """UPDATE unified_nodes SET status = 'expired', valid_until = ?, updated_at = ?
+                       WHERE namespace = 'global' AND node_id IN (SELECT value FROM json_each(?))""",
+                    (expired_at, expired_at, json.dumps(retired_ids)),
+                )
 
     def list_synapses(self, include_expired: bool = False) -> list[Synapse]:
         with self._lock:
@@ -799,6 +896,18 @@ class SQLiteGraphStore:
             """,
             {"expired_at": expired_at, "ids": ids_json},
         ).fetchall()
+        if self._memory is not None:
+            self._conn.execute(
+                """UPDATE unified_nodes SET status = 'expired', valid_until = :expired_at, updated_at = :expired_at
+                   WHERE namespace = 'global' AND node_id IN (SELECT value FROM json_each(:ids))""",
+                {"expired_at": expired_at, "ids": ids_json},
+            )
+            self._conn.execute(
+                """UPDATE unified_edges SET status = 'expired', valid_until = :expired_at
+                   WHERE namespace = 'global' AND status != 'expired' AND valid_until IS NULL
+                     AND (src_id IN (SELECT value FROM json_each(:ids)) OR dst_id IN (SELECT value FROM json_each(:ids)))""",
+                {"expired_at": expired_at, "ids": ids_json},
+            )
         return sorted((self._row_to_synapse(row) for row in rows), key=lambda synapse: synapse.edge_id)
 
     def record_activation(self, neuron_ids: list[str], activated_at: str) -> None:

@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any
 from human_agent.contracts import (
     ActiveTaskItem,
     ApprovalMode,
-    ContextWindowPolicy,
+    ConsciousnessFramePolicy,
     DynamicOrganSpec,
     ExecutionScope,
     OrganResult,
@@ -79,15 +79,15 @@ class OrganRegistryState:
 
 @dataclass(slots=True)
 class MemorySessionState:
-    """Per-session conversation contexts, memory metadata, and epoch policy."""
+    """Per-session conversation contexts, memory metadata, and V3.0 consciousness frame policy."""
 
     default_context: _ConversationContext
-    window_policy: ContextWindowPolicy
+    frame_policy: ConsciousnessFramePolicy
     contexts: dict[str, _ConversationContext] = field(default_factory=dict)
     latest_memory_meta: dict[str, tuple[str, str]] = field(default_factory=dict)
     latest_funnel: dict[str, dict[str, int]] = field(default_factory=dict)
     memory_writes: dict[asyncio.Task[None], str] = field(default_factory=dict)
-    context_epoch_mode: str = "on"
+    brain_mode: str = "associative_v3"
 
 
 def _state_alias(container_attr: str, field_name: str) -> property:
@@ -150,5 +150,5 @@ class SupervisorStateMixin:
     _latest_memory_meta = _state_alias("_session_state", "latest_memory_meta")
     _latest_funnel = _state_alias("_session_state", "latest_funnel")
     _memory_writes = _state_alias("_session_state", "memory_writes")
-    _context_epoch_mode = _state_alias("_session_state", "context_epoch_mode")
-    _window_policy = _state_alias("_session_state", "window_policy")
+    _frame_policy = _state_alias("_session_state", "frame_policy")
+    _brain_mode = _state_alias("_session_state", "brain_mode")

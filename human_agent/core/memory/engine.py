@@ -1,11 +1,11 @@
-"""HCME v2 Core Engine: Hybrid System 1+2 retrieval, HippoRAG 2 PPR, bi-temporal invalidation, and pointer-preserving compaction."""
+"""V3.0 Unified Associative Memory Engine: 4-Node/4-Edge Graph, 「1+1+1」 Consciousness Frame, Bi-Temporal Facts, and Sleep Consolidation."""
 
 from __future__ import annotations
 
 import hashlib
 import logging
 import math
-import time
+from collections import defaultdict
 from collections.abc import Collection
 from datetime import datetime, timezone
 from typing import Any
@@ -13,13 +13,12 @@ from uuid import uuid4
 
 from human_agent.contracts import (
     BiTemporalEdge,
-    ContextTokenBudget,
-    ContextWindowPolicy,
+    ConsciousnessFramePolicy,
     MemoryContextBundle,
     MemoryEpisode,
     MemoryNode,
-    OmittedIndexItem,
-    RecalledEpisode,
+    UnifiedMemoryEdge,
+    UnifiedMemoryNode,
     WorkingStateCard,
     WorkspaceBrief,
     cjk_fts_tokens,
@@ -28,6 +27,7 @@ from human_agent.contracts import (
 )
 from human_agent.ports import EmbeddingProvider, MemoryEngineStore
 
+from .consciousness_frame import assemble_consciousness_frame as _assemble_consciousness_frame
 from .fact_slots import (
     FactSlotRegistry,
     FactSlotSpec,
@@ -38,20 +38,16 @@ from .fact_slots import (
 )
 from .recall_pipeline import (
     age_hours as _age_hours,
-    collect_recall_candidates,
     compute_idf as _compute_idf,
     extract_constraints as _extract_constraints,
     extract_decisions as _extract_decisions,
     extract_entities as _extract_entities,
     extract_rejections as _extract_rejections,
     jaccard_tokens as _jaccard_tokens,
-    load_or_init_working_state,
     one_line as _one_line,
     parse_iso as _parse_iso,
     query_focused_summary as _query_focused_summary,
     run_ppr,
-    score_candidate_episodes,
-    select_facts_and_prune_state,
     visible_facts,
     weighted_overlap as _weighted_overlap,
 )
@@ -112,7 +108,7 @@ def mask_large_payload(
 
 
 class HippocampalMemoryEngine:
-    """Four-tier HCME v2 engine (L0 Working Desk, L1 Episodes, L2 Bi-Temporal Graph, L3 Consolidation)."""
+    """V3.0 Unified Associative Memory Graph engine (「1+1+1」 Consciousness Frame + bi-temporal graph + sleep consolidation)."""
 
     def __init__(
         self,
@@ -120,7 +116,6 @@ class HippocampalMemoryEngine:
         embedder: EmbeddingProvider | None = None,
         *,
         project_key: str = "default",
-        zone_e_budget: int = 6000,
         semantic_embedder: EmbeddingProvider | None = None,
         fact_slots: FactSlotRegistry | None = None,
     ) -> None:
@@ -129,10 +124,16 @@ class HippocampalMemoryEngine:
         self._semantic = semantic_embedder
         self._semantic_cache: dict[bytes, bytes] = {}
         self._project_key = project_key or "default"
-        self._zone_e_budget = max(400, zone_e_budget)
         self._fact_slots = fact_slots.copy() if fact_slots is not None else _DEFAULT_SLOTS.copy()
         self._degraded_errors: int = 0
         self._last_degraded_error: str = ""
+
+    @property
+    def store(self) -> MemoryEngineStore:
+        return self._store
+
+    def embed_text(self, text: str) -> bytes | None:
+        return self._embed(text)
 
     def health_status(self) -> dict[str, Any]:
         """Read-only runtime health summary for embeddings and degraded memory fallbacks."""
@@ -142,12 +143,151 @@ class HippocampalMemoryEngine:
             raw = status_fn()
             if isinstance(raw, dict):
                 embedder_status = dict(raw)
+        is_semantic = bool(
+            embedder_status.get("is_semantic")
+            or self._semantic is not None
+        )
         return {
             "degraded_errors": self._degraded_errors,
             "last_degraded_error": self._last_degraded_error,
             "embedder": embedder_status,
-            "local_semantic_enabled": self._semantic is not None,
+            "local_semantic_enabled": is_semantic,
+            "unified_graph": self.unified_graph_stats(),
         }
+
+    def unified_graph_stats(self, *, namespace: str = "global") -> dict[str, Any]:
+        return self._store.unified_graph_stats(project_key=self._project_key, namespace=namespace)
+
+    def register_actor_node(
+        self,
+        *,
+        actor_id: str,
+        actor_role: str,
+        title: str,
+        summary: str,
+        capabilities: list[str] | None = None,
+        shared_files: list[str] | None = None,
+        trigger_cues: list[str] | None = None,
+        credit_weight: float = 0.72,
+        verified_count: int = 0,
+        pointer_uri: str = "",
+        peer_id: str = "",
+        project_key: str | None = None,
+        namespace: str = "global",
+    ) -> UnifiedMemoryNode:
+        """Upsert a local specialist or federated A2A peer as an Actor node in the Unified Memory Graph."""
+        now = utc_now_iso()
+        caps = list(dict.fromkeys(c.strip() for c in (capabilities or []) if c and c.strip()))
+        files = list(dict.fromkeys(f.strip() for f in (shared_files or []) if f and f.strip()))
+        cues = list(dict.fromkeys(c.strip() for c in (trigger_cues or []) if c and c.strip()))
+        existing = self._store.get_unified_node(actor_id, namespace=namespace)
+        node = UnifiedMemoryNode(
+            node_id=actor_id,
+            node_kind="actor",
+            project_key=project_key or "global",
+            title=_one_line(title, 48),
+            summary=_one_line(summary, 80),
+            pointer_uri=pointer_uri,
+            status="active",
+            credit_weight=round(max(0.15, min(1.0, float(credit_weight))), 4),
+            pinned=False,
+            stability_hours=1440.0,
+            access_count=existing.access_count if existing else 0,
+            last_accessed_at=existing.last_accessed_at if existing else None,
+            valid_from=existing.valid_from if existing else now,
+            created_at=existing.created_at if existing else now,
+            updated_at=now,
+            metadata={
+                "actor_role": actor_role,
+                "peer_id": peer_id,
+                "capabilities": caps,
+                "shared_files": files,
+                "trigger_cues": cues,
+                "verified_count": int(verified_count),
+            },
+            namespace=namespace,
+        )
+        embed_input = " ".join(part for part in (title, summary, *caps, *files, *cues) if part)
+        self._store.upsert_unified_node(node, embedding=self._embed(embed_input))
+        # Link capability concepts to this Actor via RELATES_TO so associative diffusion surfaces peers on gaps
+        for cap in caps[:8]:
+            cap_id = f"cap:{cap.casefold()}"
+            if self._store.get_unified_node(cap_id, namespace=namespace) is None:
+                self._store.upsert_unified_node(
+                    UnifiedMemoryNode(
+                        node_id=cap_id,
+                        node_kind="fact",
+                        project_key="global",
+                        title=cap,
+                        summary=f"能力标签：{cap}",
+                        status="active",
+                        credit_weight=0.75,
+                        stability_hours=1440.0,
+                        created_at=now,
+                        updated_at=now,
+                        metadata={"capability_tag": cap, "trigger_cues": [cap, *cues[:4]]},
+                        namespace=namespace,
+                    ),
+                    embedding=self._embed(f"{cap} {' '.join(cues[:4])}"),
+                )
+            cap_hash = hashlib.sha256(f"{cap_id}:{actor_id}".encode("utf-8")).hexdigest()[:12]
+            self._store.upsert_unified_edge(
+                UnifiedMemoryEdge(
+                    edge_id=f"actcap:{cap_hash}",
+                    src_id=cap_id,
+                    edge_kind="SOLVED_BY",
+                    dst_id=actor_id,
+                    label=f"capability:{cap}",
+                    weight=node.credit_weight,
+                    confidence=0.90,
+                    status="active",
+                    valid_from=now,
+                    recorded_at=now,
+                    project_key="global",
+                    namespace=namespace,
+                )
+            )
+        return node
+
+    def record_objective_outcome(
+        self,
+        *,
+        actor_node_id: str,
+        episode_id: str | None = None,
+        success: bool,
+        label: str = "verified_delivery",
+        applied_habit_ids: Collection[str] = (),
+        project_key: str | None = None,
+        namespace: str = "global",
+    ) -> None:
+        """Memory Immunity Iron Law: adjust credit weights and SOLVED_BY edges strictly from objective outcomes."""
+        proj = project_key or self._project_key
+        now = utc_now_iso()
+        delta = 0.08 if success else -0.14
+        self._store.update_unified_credit(actor_node_id, delta=delta, namespace=namespace)
+        for hid in applied_habit_ids:
+            self._store.update_unified_credit(hid, delta=(0.10 if success else -0.16), namespace=namespace)
+        if episode_id:
+            ep_node_id = f"ep:{episode_id}"
+            edge_hash = hashlib.sha256(f"{ep_node_id}:{actor_node_id}".encode("utf-8")).hexdigest()[:12]
+            self._store.upsert_unified_edge(
+                UnifiedMemoryEdge(
+                    edge_id=f"solved:{edge_hash}",
+                    src_id=ep_node_id,
+                    edge_kind="SOLVED_BY",
+                    dst_id=actor_node_id,
+                    label=_one_line(label, 48),
+                    weight=0.88 if success else 0.25,
+                    confidence=0.95,
+                    status="active" if success else "expired",
+                    source_episode_id=episode_id,
+                    valid_from=now,
+                    valid_until=None if success else now,
+                    recorded_at=now,
+                    project_key=proj,
+                    namespace=namespace,
+                )
+            )
 
     def register_fact_slot(self, spec: FactSlotSpec) -> None:
         """Register an additional bi-temporal fact slot on this engine instance."""
@@ -310,8 +450,6 @@ class HippocampalMemoryEngine:
         state.goal = _one_line(goal, 240)
         if episodes:
             state.goal_after_seq = episodes[-1].sequence
-        state.last_compacted_seq = max(state.last_compacted_seq, state.goal_after_seq)
-        state.compacted_milestones.clear()
         state.decisions = [item for item in state.decisions if not item.get("episode_id")]
         self._store.save_topic_state(state, namespace=namespace)
         self.invalidate_workspace_summaries(project_key=project_key, reason="goal_revised", namespace=namespace)
@@ -324,6 +462,47 @@ class HippocampalMemoryEngine:
             self._store, self._fact_slots, edges, project_key=project, namespace=namespace, excluded=excluded,
         )
 
+    def assemble_consciousness_frame(
+        self,
+        *,
+        session_id: str,
+        topic_id: str,
+        project_key: str | None = None,
+        query: str,
+        policy: ConsciousnessFramePolicy | None = None,
+        recent_turns_fallback: list[dict[str, str]] | None = None,
+        now_iso: str | None = None,
+        namespace: str = "global",
+        persist_new_topic: bool = False,
+    ) -> MemoryContextBundle:
+        """Assemble the V3.0 「1+1+1」 Consciousness Frame (~1.5K-2.5K constant tokens, zero session wall)."""
+        del session_id
+        proj = project_key or self._project_key
+        cfg = policy or ConsciousnessFramePolicy()
+        embed_status: dict[str, Any] = {}
+        status_fn = getattr(self._embedder, "status", None)
+        if callable(status_fn):
+            raw_status = status_fn()
+            if isinstance(raw_status, dict):
+                embed_status = dict(raw_status)
+        return _assemble_consciousness_frame(
+            self._store,
+            self._fact_slots,
+            topic_id=topic_id,
+            project_key=proj,
+            query=query,
+            policy=cfg,
+            recent_turns_fallback=recent_turns_fallback,
+            now_iso=now_iso,
+            namespace=namespace,
+            persist_new_topic=persist_new_topic,
+            similarity_fn=self._similarity_map,
+            semantic_hits_fn=self._semantic_hits,
+            graph_recall_fn=self._graph_recall,
+            collect_signals_fn=self.collect_project_signals,
+            embedding_status=embed_status,
+        )
+
     def assemble_context(
         self,
         *,
@@ -332,431 +511,23 @@ class HippocampalMemoryEngine:
         project_key: str | None = None,
         query: str,
         recent_turns_fallback: list[dict[str, str]] | None = None,
-        token_limit: int = 16000,
+        token_limit: int = 2000,
         now_iso: str | None = None,
         namespace: str = "global",
         persist_new_topic: bool = True,
     ) -> MemoryContextBundle:
-        """Fast-path deterministic context assembler (Zones A-E) targeting < 80ms."""
-        started = time.perf_counter()
-        del session_id
-        proj = project_key or self._project_key
-        now = _parse_iso(now_iso) or datetime.now(timezone.utc)
-        working_state = load_or_init_working_state(
-            self._store,
+        """Unified single-path entry delegating directly to the 「1+1+1」 Consciousness Frame."""
+        policy = ConsciousnessFramePolicy(model_window=max(4000, token_limit * 4))
+        return self.assemble_consciousness_frame(
+            session_id=session_id,
             topic_id=topic_id,
-            project_key=proj,
+            project_key=project_key,
             query=query,
+            policy=policy,
+            recent_turns_fallback=recent_turns_fallback,
+            now_iso=now_iso,
             namespace=namespace,
             persist_new_topic=persist_new_topic,
-        )
-
-        # Zone E: Token-budgeted hot turns (replaces fixed 4-turn hard cap)
-        zone_e_cap = min(self._zone_e_budget, max(600, int(token_limit * 0.4)))
-        topic_episodes = self._store.list_topic_episodes(
-            topic_id, after_seq=working_state.goal_after_seq, limit=30, namespace=namespace,
-        )
-        used_e_tokens = 0
-        displayed_ep_ids: set[str] = set()
-
-        candidate_turns: list[tuple[str | None, dict[str, str]]] = []
-        for ep in topic_episodes:
-            if ep.project_key != proj or ep.episode_id in working_state.excluded_episode_ids:
-                continue
-            if ep.user_text.strip():
-                candidate_turns.append((ep.episode_id, {"role": "user", "content": ep.user_text}))
-            if ep.assistant_text.strip():
-                candidate_turns.append((ep.episode_id, {"role": "assistant", "content": ep.assistant_text}))
-        if (
-            not topic_episodes
-            and not working_state.goal_after_seq
-            and not working_state.excluded_episode_ids
-            and recent_turns_fallback
-        ):
-            for turn in recent_turns_fallback:
-                content = str(turn.get("content", "")).strip()
-                if content:
-                    candidate_turns.append((None, {"role": str(turn.get("role", "user")), "content": content}))
-
-        selected_rev: list[dict[str, str]] = []
-        for ep_id, turn in reversed(candidate_turns):
-            tok = estimate_text_tokens(turn["content"]) + 12
-            if selected_rev and used_e_tokens + tok > zone_e_cap:
-                break
-            selected_rev.append(turn)
-            used_e_tokens += tok
-            if ep_id:
-                displayed_ep_ids.add(ep_id)
-        hot_turns = list(reversed(selected_rev))
-
-        excluded = set(working_state.excluded_episode_ids) | displayed_ep_ids
-        candidates = collect_recall_candidates(
-            self._store,
-            query=query,
-            project_key=proj,
-            namespace=namespace,
-            excluded_ids=excluded,
-            similarity_fn=self._similarity_map,
-            semantic_hits_fn=self._semantic_hits,
-            graph_recall_fn=self._graph_recall,
-        )
-        zone_d_cap = max(300, int(token_limit * 0.07))
-        facts = select_facts_and_prune_state(
-            self._store,
-            self._fact_slots,
-            working_state=working_state,
-            candidates=candidates,
-            query=query,
-            project_key=proj,
-            namespace=namespace,
-            zone_d_cap=zone_d_cap,
-            collect_signals_fn=self.collect_project_signals,
-        )
-        scored_episodes, _ = score_candidate_episodes(
-            self._fact_slots,
-            candidates=candidates,
-            facts=facts,
-            topic_id=topic_id,
-            project_key=proj,
-            now=now,
-            use_idf=False,
-            same_topic_reason="同话题历史背景",
-            allow_same_topic_bypass=False,
-        )
-
-        # Lightweight MMR deduplication & Zone C budget packing
-        zone_c_cap = max(400, int(token_limit * 0.1))
-        recent_episodes: list[RecalledEpisode] = []
-        used_c_tokens = 0
-        seen_token_sets: list[set[str]] = []
-        for score, age_h, reason, ep in scored_episodes:
-            if len(recent_episodes) >= 4:
-                break
-            summary = _query_focused_summary(ep, candidates.query_terms, max_chars=420)
-            toks = _jaccard_tokens(summary)
-            if any(len(toks & prev) / max(1, len(toks | prev)) > 0.78 for prev in seen_token_sets):
-                continue
-            need_tok = estimate_text_tokens(summary) + 24
-            if recent_episodes and used_c_tokens + need_tok > zone_c_cap:
-                continue
-            seen_token_sets.append(toks)
-            used_c_tokens += need_tok
-            recent_episodes.append(RecalledEpisode(
-                episode_id=ep.episode_id,
-                session_id=ep.session_id,
-                topic_id=ep.topic_id,
-                title=_one_line(ep.user_text, 36) or "历史记录",
-                summary=summary,
-                artifact_paths=list(ep.artifact_paths),
-                created_at=ep.created_at,
-                score=round(score, 4),
-                age_hours=round(age_h, 2),
-                reason=reason,
-            ))
-
-        if recent_episodes:
-            self._store.touch_episodes([item.episode_id for item in recent_episodes], namespace=namespace)
-
-        zone_b_tokens = estimate_text_tokens(str(working_state.to_dict()))
-        zone_a_tokens = 950
-        budget = ContextTokenBudget(
-            total_limit=token_limit,
-            zone_a_tokens=zone_a_tokens,
-            zone_b_tokens=zone_b_tokens,
-            zone_c_tokens=used_c_tokens,
-            zone_d_tokens=facts.used_d_tokens,
-            zone_e_tokens=used_e_tokens,
-            used_total=zone_a_tokens + zone_b_tokens + used_c_tokens + facts.used_d_tokens + used_e_tokens,
-        )
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        funnel = {
-            "fts_hits": len(candidates.fts_rank),
-            "recent_hits": len(candidates.recent_hits),
-            "semantic_hits": len(candidates.semantic_hits),
-            "graph_added": len(candidates.graph_added_ids),
-            "candidate_pool": len(candidates.all_candidates),
-            "scored_pass": len(scored_episodes),
-            "selected_episodes": len(recent_episodes),
-            "active_facts_selected": len(facts.active_facts),
-            "hub_edges_dampened": candidates.ppr_stats.get("hub_edges_dampened", 0),
-        }
-        return MemoryContextBundle(
-            topic_id=topic_id,
-            project_key=proj,
-            working_state=working_state,
-            recent_episodes=recent_episodes,
-            active_facts=facts.active_facts,
-            historical_facts=facts.historical_facts,
-            hot_turns=hot_turns,
-            budget=budget,
-            assembly_ms=elapsed_ms,
-            funnel=funnel,
-        )
-
-    def _render_episode_turns(
-        self,
-        ep: MemoryEpisode,
-        *,
-        fold: bool,
-        threshold_tokens: int,
-    ) -> tuple[list[dict[str, str]], bool]:
-        turns: list[dict[str, str]] = []
-        did_fold = False
-        if ep.user_text.strip():
-            text = ep.user_text
-            if fold:
-                text, folded = mask_large_payload(
-                    text, ep.episode_id, ep.artifact_paths, threshold_tokens=threshold_tokens,
-                )
-                did_fold = did_fold or folded
-            turns.append({"role": "user", "content": text})
-        if ep.assistant_text.strip():
-            text = ep.assistant_text
-            if fold:
-                text, folded = mask_large_payload(
-                    text, ep.episode_id, ep.artifact_paths, threshold_tokens=threshold_tokens,
-                )
-                did_fold = did_fold or folded
-            turns.append({"role": "assistant", "content": text})
-        return turns, did_fold
-
-    def select_epoch_context(
-        self,
-        *,
-        session_id: str,
-        topic_id: str,
-        project_key: str | None = None,
-        query: str,
-        policy: ContextWindowPolicy | None = None,
-        recent_turns_fallback: list[dict[str, str]] | None = None,
-        now_iso: str | None = None,
-        namespace: str = "global",
-        persist_new_topic: bool = False,
-    ) -> MemoryContextBundle:
-        """Sawtooth Epoch assembler: 3-slot quotas (pinned / paired tail / weighted relevance) + omitted index."""
-        started = time.perf_counter()
-        del session_id
-        cfg = policy or ContextWindowPolicy()
-        proj = project_key or self._project_key
-        now = _parse_iso(now_iso) or datetime.now(timezone.utc)
-        working_state = load_or_init_working_state(
-            self._store,
-            topic_id=topic_id,
-            project_key=proj,
-            query=query,
-            namespace=namespace,
-            persist_new_topic=persist_new_topic,
-        )
-
-        excluded_state = set(working_state.excluded_episode_ids)
-        raw_topic_eps = self._store.list_topic_episodes(
-            topic_id, after_seq=working_state.goal_after_seq, limit=60, namespace=namespace,
-        )
-        topic_episodes = [
-            ep for ep in raw_topic_eps
-            if ep.project_key == proj and ep.episode_id not in excluded_state
-        ]
-
-        # Slot 2: Continuous paired tail (at least `exempt_recent_turns` verbatim)
-        tail_selected: list[tuple[MemoryEpisode, list[dict[str, str]]]] = []
-        tail_ep_ids: set[str] = set()
-        folded_ids: list[str] = []
-        used_tail_tokens = 0
-        exempt = max(1, cfg.exempt_recent_turns)
-
-        for idx_from_end, ep in enumerate(reversed(topic_episodes)):
-            should_fold = idx_from_end >= exempt
-            turns, did_fold = self._render_episode_turns(
-                ep, fold=should_fold, threshold_tokens=cfg.payload_fold_tokens,
-            )
-            if not turns:
-                continue
-            cost = sum(estimate_text_tokens(t["content"]) + 10 for t in turns)
-            if idx_from_end >= exempt and used_tail_tokens + cost > cfg.tail_quota:
-                break
-            tail_selected.append((ep, turns))
-            tail_ep_ids.add(ep.episode_id)
-            used_tail_tokens += cost
-            if did_fold:
-                folded_ids.append(ep.episode_id)
-
-        excluded_for_rank = excluded_state | tail_ep_ids
-        older_topic_ids = {ep.episode_id for ep in topic_episodes if ep.episode_id not in excluded_for_rank}
-        candidates = collect_recall_candidates(
-            self._store,
-            query=query,
-            project_key=proj,
-            namespace=namespace,
-            excluded_ids=excluded_for_rank,
-            similarity_fn=self._similarity_map,
-            semantic_hits_fn=self._semantic_hits,
-            graph_recall_fn=self._graph_recall,
-            extra_candidate_ids=older_topic_ids,
-        )
-
-        # Slot 1: Pinned hard constraints & active bi-temporal facts
-        zone_d_cap = max(200, cfg.pinned_quota // 2)
-        facts = select_facts_and_prune_state(
-            self._store,
-            self._fact_slots,
-            working_state=working_state,
-            candidates=candidates,
-            query=query,
-            project_key=proj,
-            namespace=namespace,
-            zone_d_cap=zone_d_cap,
-            collect_signals_fn=self.collect_project_signals,
-        )
-
-        # Slot 3: Weighted × Time × Relevance paired turns (borrows unused tail budget)
-        ranked_budget = cfg.ranked_quota + max(0, cfg.tail_quota - used_tail_tokens)
-        scored_episodes, cand_idf = score_candidate_episodes(
-            self._fact_slots,
-            candidates=candidates,
-            facts=facts,
-            topic_id=topic_id,
-            project_key=proj,
-            now=now,
-            use_idf=True,
-            same_topic_reason="同话题历史",
-            allow_same_topic_bypass=True,
-        )
-        ranked_selected: list[tuple[MemoryEpisode, list[dict[str, str]]]] = []
-        recent_episodes: list[RecalledEpisode] = []
-        used_ranked_tokens = 0
-        seen_token_sets: list[set[str]] = []
-        for score, age_h, reason, ep in scored_episodes:
-            summary = _query_focused_summary(ep, candidates.query_terms, max_chars=420, idf=cand_idf)
-            toks = _jaccard_tokens(summary)
-            if toks and any(len(toks & prev) / max(1, len(toks | prev)) > 0.78 for prev in seen_token_sets):
-                continue
-            same_topic = ep.topic_id == topic_id
-            added_to_hot = False
-            if same_topic:
-                # Only same-topic episodes may enter native user/assistant hot_turns.
-                turns, did_fold = self._render_episode_turns(
-                    ep, fold=True, threshold_tokens=cfg.payload_fold_tokens,
-                )
-                if turns:
-                    cost = sum(estimate_text_tokens(t["content"]) + 10 for t in turns)
-                    if used_ranked_tokens + cost <= ranked_budget:
-                        ranked_selected.append((ep, turns))
-                        used_ranked_tokens += cost
-                        added_to_hot = True
-                        if did_fold:
-                            folded_ids.append(ep.episode_id)
-            if added_to_hot or len(recent_episodes) < 4:
-                seen_token_sets.append(toks)
-            if len(recent_episodes) < 4:
-                recent_episodes.append(RecalledEpisode(
-                    episode_id=ep.episode_id,
-                    session_id=ep.session_id,
-                    topic_id=ep.topic_id,
-                    title=_one_line(ep.user_text, 36) or "历史记录",
-                    summary=summary,
-                    artifact_paths=list(ep.artifact_paths),
-                    created_at=ep.created_at,
-                    score=round(score, 4),
-                    age_hours=round(age_h, 2),
-                    reason=reason,
-                ))
-
-        recent_ep_ids = {item.episode_id for item in recent_episodes}
-        selected_ep_ids = tail_ep_ids | {ep.episode_id for ep, _ in ranked_selected}
-        omitted_exclude_ids = selected_ep_ids | recent_ep_ids
-        if recent_episodes:
-            self._store.touch_episodes([item.episode_id for item in recent_episodes], namespace=namespace)
-
-        # Chronological merge of Slot 3 + Slot 2 to preserve causal order
-        merged = sorted(
-            [*ranked_selected, *tail_selected],
-            key=lambda pair: (pair[0].created_at, pair[0].sequence, pair[0].episode_id),
-        )
-        hot_turns: list[dict[str, str]] = [turn for _, turns in merged for turn in turns]
-        if not topic_episodes and not working_state.goal_after_seq and not excluded_state and recent_turns_fallback:
-            hot_turns = [
-                {"role": str(t.get("role", "user")), "content": str(t.get("content", "")).strip()}
-                for t in recent_turns_fallback if str(t.get("content", "")).strip()
-            ]
-
-        # Compact omitted-history directory stub (<= max_items, <= max_tokens)
-        omitted_pool: dict[str, MemoryEpisode] = {}
-        for ep in [*topic_episodes, *candidates.recent_hits]:
-            if ep.project_key != proj or ep.episode_id in omitted_exclude_ids or ep.episode_id in excluded_state:
-                continue
-            omitted_pool.setdefault(ep.episode_id, ep)
-        omitted_ranked: list[tuple[float, float, str, MemoryEpisode]] = []
-        for ep in omitted_pool.values():
-            age_h = _age_hours(ep.created_at, now)
-            recency = max(0.15, math.exp(-age_h / max(24.0, float(ep.stability_hours))))
-            affinity = 1.35 if ep.topic_id == topic_id else 1.0
-            score = affinity * max(0.5, float(ep.importance)) * recency
-            reason = "同话题未载入" if ep.topic_id == topic_id else "同项目未载入"
-            omitted_ranked.append((score, age_h, reason, ep))
-        omitted_ranked.sort(key=lambda item: item[0], reverse=True)
-
-        omitted_index: list[OmittedIndexItem] = []
-        used_omitted_tokens = 0
-        for _, age_h, reason, ep in omitted_ranked:
-            if len(omitted_index) >= cfg.omitted_index_max_items:
-                break
-            label = _one_line(ep.user_text or ep.summary, 24) or "历史对话"
-            arts = list(dict.fromkeys(p for p in ep.artifact_paths if p))[:3]
-            stub = f"- mem://ep/{ep.episode_id} | {age_h:.0f}h | {label}" + (f" | {'、'.join(arts)}" if arts else "")
-            cost = estimate_text_tokens(stub) + 4
-            if omitted_index and used_omitted_tokens + cost > cfg.omitted_index_max_tokens:
-                break
-            if not omitted_index and cost > cfg.omitted_index_max_tokens:
-                break
-            used_omitted_tokens += cost
-            omitted_index.append(OmittedIndexItem(
-                episode_id=ep.episode_id,
-                age_hours=round(age_h, 2),
-                label=label,
-                artifact_paths=arts,
-                reason=reason,
-            ))
-
-        zone_b_tokens = estimate_text_tokens(str(working_state.to_dict()))
-        zone_a_tokens = 950
-        budget = ContextTokenBudget(
-            total_limit=cfg.base_budget,
-            zone_a_tokens=zone_a_tokens,
-            zone_b_tokens=zone_b_tokens,
-            zone_c_tokens=used_ranked_tokens,
-            zone_d_tokens=facts.used_d_tokens,
-            zone_e_tokens=used_tail_tokens,
-            used_total=zone_a_tokens + zone_b_tokens + used_ranked_tokens + facts.used_d_tokens + used_tail_tokens,
-        )
-        elapsed_ms = (time.perf_counter() - started) * 1000.0
-        funnel = {
-            "fts_hits": len(candidates.fts_rank),
-            "recent_hits": len(candidates.recent_hits),
-            "semantic_hits": len(candidates.semantic_hits),
-            "graph_added": len(candidates.graph_added_ids),
-            "candidate_pool": len(candidates.all_candidates),
-            "scored_pass": len(scored_episodes),
-            "selected_episodes": len(recent_episodes),
-            "active_facts_selected": len(facts.active_facts),
-            "hub_edges_dampened": candidates.ppr_stats.get("hub_edges_dampened", 0),
-            "tail_turns": len(tail_selected),
-            "ranked_turns": len(ranked_selected),
-            "folded_count": len(dict.fromkeys(folded_ids)),
-            "omitted_index_count": len(omitted_index),
-        }
-        return MemoryContextBundle(
-            topic_id=topic_id,
-            project_key=proj,
-            working_state=working_state,
-            recent_episodes=recent_episodes,
-            active_facts=facts.active_facts,
-            historical_facts=facts.historical_facts,
-            hot_turns=hot_turns,
-            budget=budget,
-            assembly_ms=elapsed_ms,
-            funnel=funnel,
-            omitted_index=omitted_index,
-            folded_episode_ids=list(dict.fromkeys(folded_ids)),
         )
 
     def ingest_episode(
@@ -772,9 +543,8 @@ class HippocampalMemoryEngine:
         created_at: str | None = None,
         episode_id: str | None = None,
         namespace: str = "global",
-        skip_milestone_compaction: bool = False,
     ) -> MemoryEpisode:
-        """Async slow path: persist immutable episode, extract bi-temporal facts, and compact overflow."""
+        """Persist immutable episode, link unified entities/facts, and update active invariants (zero compaction)."""
         proj = project_key or self._project_key
         eid = episode_id or f"ep_{uuid4().hex[:10]}"
         previous = self._store.get_episode(eid, namespace=namespace) if episode_id else None
@@ -882,6 +652,42 @@ class HippocampalMemoryEngine:
                 recorded_at=ts,
                 namespace=namespace,
             ))
+            # Mirror entity + RELATES_TO synapse into Unified Memory Graph
+            if self._store.get_unified_node(ent_id, namespace=namespace) is None:
+                self._store.upsert_unified_node(
+                    UnifiedMemoryNode(
+                        node_id=ent_id,
+                        node_kind="fact",
+                        project_key=proj,
+                        title=ent,
+                        summary=f"关联实体：{ent}",
+                        status="active",
+                        credit_weight=0.65,
+                        stability_hours=360.0,
+                        created_at=ts,
+                        updated_at=ts,
+                        metadata={"entity": True},
+                        namespace=namespace,
+                    ),
+                    embedding=self._embed(ent),
+                )
+            self._store.upsert_unified_edge(
+                UnifiedMemoryEdge(
+                    edge_id=f"urel:{eid}:{ent_hash}",
+                    src_id=ent_id,
+                    edge_kind="RELATES_TO",
+                    dst_id=ep_node_id,
+                    label=f"关联 {ent}",
+                    weight=0.62,
+                    confidence=0.8,
+                    status="active",
+                    source_episode_id=eid,
+                    valid_from=ts,
+                    recorded_at=ts,
+                    project_key=proj,
+                    namespace=namespace,
+                )
+            )
 
         # Deterministic bi-temporal tech-slot contradiction detection (Invalidate-Not-Delete)
         tech_choices = self._fact_slots.technology_choices(clauses)
@@ -928,9 +734,6 @@ class HippocampalMemoryEngine:
             if art not in state.key_artifacts:
                 state.key_artifacts.append(art)
         self._store.save_topic_state(state, namespace=namespace)
-
-        if not skip_milestone_compaction:
-            self.compact_topic_if_needed(topic_id, namespace=namespace)
         return episode
 
     def record_fact(
@@ -992,71 +795,6 @@ class HippocampalMemoryEngine:
         return self._store.save_fact(
             edge, [(node, embedding) for node in missing_nodes], project_key=proj,
         )
-
-    def compact_topic_if_needed(self, topic_id: str, *, namespace: str = "global") -> bool:
-        """Pointer-preserving compaction: distill earliest overflowing episodes into WorkingStateCard."""
-        state = self._store.get_topic_state(topic_id, namespace=namespace)
-        if state is None:
-            return False
-        episodes = self._store.list_topic_episodes(
-            topic_id, after_seq=state.last_compacted_seq, limit=100, namespace=namespace,
-        )
-        if len(episodes) < 2:
-            return False
-
-        total_tokens = sum(
-            estimate_text_tokens(ep.user_text) + estimate_text_tokens(ep.assistant_text) + 24
-            for ep in episodes
-        )
-        if total_tokens <= self._zone_e_budget:
-            return False
-
-        # Keep the newest turns within 70% of Zone E budget and compact the overflow prefix.
-        keep_budget = int(self._zone_e_budget * 0.7)
-        kept_tokens = 0
-        split_idx = len(episodes)
-        for idx in range(len(episodes) - 1, -1, -1):
-            ep_tok = estimate_text_tokens(episodes[idx].user_text) + estimate_text_tokens(episodes[idx].assistant_text) + 24
-            if split_idx < len(episodes) and kept_tokens + ep_tok > keep_budget:
-                break
-            kept_tokens += ep_tok
-            split_idx = idx
-
-        overflow = episodes[:split_idx]
-        if not overflow:
-            return False
-
-        ep_ids: list[str] = []
-        snippets: list[str] = []
-        for ep in overflow:
-            if ep.episode_id in state.excluded_episode_ids or ep.project_key != state.project_key:
-                continue
-            ep_ids.append(ep.episode_id)
-            clauses = _assertions(ep.user_text)
-            for clause in clauses:
-                for c in _extract_constraints(clause):
-                    if c not in state.constraints:
-                        state.constraints.append(c)
-            for d in _decisions(clauses):
-                if not any(item.get("text") == d for item in state.decisions):
-                    state.decisions.append({"text": d, "episode_id": ep.episode_id})
-            for path in ep.artifact_paths:
-                if path not in state.key_artifacts:
-                    state.key_artifacts.append(path)
-            for sym in _extract_entities(ep.user_text):
-                if ("/" in sym or "." in sym) and sym not in state.key_artifacts and len(state.key_artifacts) < 24:
-                    state.key_artifacts.append(sym)
-            snippets.append(f"{_one_line(ep.user_text, 40)} [mem://ep/{ep.episode_id}]")
-
-        state.compacted_milestones.append({
-            "summary": "；".join(snippets[:6]),
-            "episode_ids": ep_ids,
-        })
-        state.compacted_milestones = state.compacted_milestones[-12:]
-        state.last_compacted_seq = overflow[-1].sequence
-        self._store.save_topic_state(state, namespace=namespace)
-        self._store.mark_compacted_seq(topic_id, state.last_compacted_seq, namespace=namespace)
-        return True
 
     def fetch_episode(self, episode_id: str, *, namespace: str = "global") -> MemoryEpisode | None:
         episode = self._store.get_episode(episode_id, namespace=namespace)
@@ -1120,9 +858,6 @@ class HippocampalMemoryEngine:
                 state.constraints = [text for text in state.constraints if text not in derived]
                 state.rejected_options = [text for text in state.rejected_options if text not in derived]
                 state.decisions = [d for d in state.decisions if d.get("episode_id") != clean_id]
-                state.compacted_milestones = [
-                    m for m in state.compacted_milestones if clean_id not in m.get("episode_ids", ())
-                ]
                 if state.title == _one_line(source.user_text, 36):
                     state.title = "当前任务"
                 if state.goal == _one_line(source.user_text, 120):
@@ -1218,7 +953,7 @@ class HippocampalMemoryEngine:
         limit: int = 5,
         namespace: str = "global",
     ) -> list[MemoryEpisode]:
-        """Search project episodes in memory.db by FTS5 and full-text lexical overlap."""
+        """Search project episodes in the unified brain.db store by FTS5 and full-text lexical overlap."""
         proj = project_key or self._project_key
         excluded = set(exclude_episode_ids)
         query_terms = _jaccard_tokens(query)
@@ -1432,7 +1167,9 @@ class HippocampalMemoryEngine:
 
     @property
     def has_semantic_embedder(self) -> bool:
-        return self._semantic is not None
+        if self._semantic is not None:
+            return True
+        return bool(getattr(self._embedder, "is_semantic", False))
 
     def get_workspace_brief_summary(self, project_key: str, *, namespace: str = "global") -> dict[str, Any]:
         """Return active pre-compiled workspace brief facts for read-only UI inspection."""
@@ -1466,22 +1203,137 @@ class HippocampalMemoryEngine:
         return result
 
     def consolidate(self, *, now_iso: str | None = None, namespace: str = "global") -> dict[str, int]:
-        """L3 offline sleep consolidation: reinforce frequently recalled episodes & count superseded facts."""
+        """V3.0 Nightly Deep Sleep on the Unified Memory Graph:
+        1. Reinforce frequently recalled episodes & unified nodes (Ebbinghaus stability boost);
+        2. Build cross-day RELATES_TO bridge edges across episodes sharing entities;
+        3. Distill recurring episode patterns (>=3 similar episodes) into trial Habit nodes;
+        4. Decay & prune unvalidated/idle weak synapses.
+        """
         now = _parse_iso(now_iso) or datetime.now(timezone.utc)
+        now_str = now.isoformat()
         recent = self._store.list_recent_episodes(max_age_hours=720.0, limit=200, namespace=namespace)
         reinforced_eps = [ep.episode_id for ep in recent if ep.access_count >= 2]
         if reinforced_eps:
             self._store.touch_episodes(reinforced_eps, boost_stability=True, namespace=namespace)
+            self._store.touch_unified_nodes([f"ep:{eid}" for eid in reinforced_eps], boost_stability=True, namespace=namespace)
         nodes = self._store.list_nodes(limit=200, namespace=namespace)
         reinforced_nodes = [n.node_id for n in nodes if n.access_count >= 2]
         if reinforced_nodes:
             self._store.touch_nodes(reinforced_nodes, boost_stability=True, namespace=namespace)
+
+        # Cross-day bridge edges: connect episodes from different calendar days that share an entity
+        ep_days: dict[str, str] = {f"ep:{ep.episode_id}": (ep.created_at or "")[:10] for ep in recent}
+        entity_episodes: dict[str, list[str]] = defaultdict(list)
+        for edge in self._store.list_unified_edges(
+            project_key=self._project_key, edge_kinds=("RELATES_TO",), limit=500, namespace=namespace,
+        ):
+            if edge.src_id.startswith("ent:") and edge.dst_id.startswith("ep:"):
+                entity_episodes[edge.src_id].append(edge.dst_id)
+            elif edge.dst_id.startswith("ent:") and edge.src_id.startswith("ep:"):
+                entity_episodes[edge.dst_id].append(edge.src_id)
+
+        bridge_edges_created = 0
+        for ent_id, ep_nodes in entity_episodes.items():
+            unique_eps = list(dict.fromkeys(ep_nodes))
+            if len(unique_eps) < 2:
+                continue
+            for idx in range(len(unique_eps) - 1):
+                a, b = unique_eps[idx], unique_eps[idx + 1]
+                day_a, day_b = ep_days.get(a, ""), ep_days.get(b, "")
+                if day_a and day_b and day_a != day_b:
+                    pair = sorted((a, b))
+                    bhash = hashlib.sha256(f"{pair[0]}:{pair[1]}".encode("utf-8")).hexdigest()[:12]
+                    self._store.upsert_unified_edge(
+                        UnifiedMemoryEdge(
+                            edge_id=f"bridge:{bhash}",
+                            src_id=pair[0],
+                            edge_kind="RELATES_TO",
+                            dst_id=pair[1],
+                            label=f"cross_day:{ent_id.removeprefix('ent:')}",
+                            weight=0.72,
+                            confidence=0.85,
+                            status="active",
+                            valid_from=now_str,
+                            recorded_at=now_str,
+                            project_key=self._project_key,
+                            namespace=namespace,
+                        )
+                    )
+                    bridge_edges_created += 1
+
+        # Distill recurring high-frequency entity episode clusters (>=3 episodes) into trial Habit/Skill nodes
+        distilled_habits = 0
+        for ent_id, ep_nodes in entity_episodes.items():
+            unique_eps = list(dict.fromkeys(ep_nodes))
+            if len(unique_eps) < 3:
+                continue
+            ent_name = ent_id.removeprefix("ent:")
+            habit_id = f"habit_sleep_{hashlib.sha256(ent_name.encode('utf-8')).hexdigest()[:10]}"
+            if self._store.get_unified_node(habit_id, namespace=namespace) is not None:
+                continue
+            ep_summaries = [
+                (self._store.get_unified_node(eid, namespace=namespace).summary)
+                for eid in unique_eps[:3]
+                if self._store.get_unified_node(eid, namespace=namespace) is not None
+            ]
+            if not ep_summaries:
+                continue
+            summary = _one_line(f"围绕「{ent_name}」高频模式：{ep_summaries[0]}", 80)
+            self._store.upsert_unified_node(
+                UnifiedMemoryNode(
+                    node_id=habit_id,
+                    node_kind="habit",
+                    project_key=self._project_key,
+                    title=_one_line(f"{ent_name} 经验模式", 40),
+                    summary=summary,
+                    pointer_uri=f"mem://ep/{unique_eps[0].removeprefix('ep:')}",
+                    status="trial",
+                    credit_weight=0.62,
+                    pinned=False,
+                    stability_hours=336.0,
+                    valid_from=now_str,
+                    created_at=now_str,
+                    updated_at=now_str,
+                    metadata={
+                        "origin": "sleep_distilled",
+                        "source_episodes": unique_eps[:5],
+                        "trigger_cues": [ent_name],
+                    },
+                    namespace=namespace,
+                ),
+                embedding=self._embed(f"{ent_name} {summary}"),
+            )
+            self._store.upsert_unified_edge(
+                UnifiedMemoryEdge(
+                    edge_id=f"distill:{habit_id}",
+                    src_id=ent_id,
+                    edge_kind="SOLVED_BY",
+                    dst_id=habit_id,
+                    label="sleep_distilled",
+                    weight=0.62,
+                    confidence=0.80,
+                    status="trial",
+                    valid_from=now_str,
+                    recorded_at=now_str,
+                    project_key=self._project_key,
+                    namespace=namespace,
+                )
+            )
+            distilled_habits += 1
+
+        decayed_edges, pruned_edges = self._store.decay_and_prune_unified_edges(
+            now_iso=now_str, namespace=namespace,
+        )
         all_edges = self._store.list_edges(include_historical=True, limit=400, namespace=namespace)
         superseded_count = sum(1 for e in all_edges if e.valid_until is not None)
         archived_count = sum(1 for ep in recent if _age_hours(ep.created_at, now) > 720.0 and ep.stability_hours <= 72.0)
         return {
             "reinforced_episodes": len(reinforced_eps),
             "reinforced_nodes": len(reinforced_nodes),
+            "bridge_edges_created": bridge_edges_created,
+            "distilled_habits": distilled_habits,
+            "decayed_edges": decayed_edges,
+            "pruned_edges": pruned_edges,
             "superseded_facts": superseded_count,
             "archived_episodes": archived_count,
         }

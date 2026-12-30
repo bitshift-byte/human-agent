@@ -1,0 +1,253 @@
+{
+  "technical": {
+    "python": [
+      "Ran 1028 tests in 126.606s",
+      "OK (skipped=10)"
+    ],
+    "web": {
+      "typecheck": true,
+      "build": true,
+      "size_warning": true
+    },
+    "offline": {
+      "passed": 32,
+      "total": 32
+    },
+    "real_model": {
+      "scope": "Synthetic sources, staged writer fixture, real review model and real read-only judge",
+      "goal": {
+        "first_failed": true,
+        "corrected": true,
+        "checks": [
+          {
+            "key": "publication",
+            "status": "passed",
+            "detail": "已发布经复核的版本。"
+          },
+          {
+            "key": "path",
+            "status": "passed",
+            "detail": "指定产物与写入回执一致。"
+          },
+          {
+            "key": "semantic",
+            "layer": "semantic",
+            "status": "passed",
+            "detail": "草稿两行符合要求：第一行为“蓝杉简讯”，第二行为更正后确认的活动日期 2026-12-18，格式正确。",
+            "evidence": "draft:L1, draft:L2, input2.txt:L1, input2.txt:L2",
+            "digest": "bbe2de850f5096cb369c2822f10b297e268a0b9ee5045aca8d0f812bfd04136d"
+          }
+        ]
+      },
+      "ordinary": [
+        {
+          "day": 1,
+          "verdict": "failed",
+          "evidence": [
+            [
+              "artifact:out.md",
+              "passed",
+              "已回读文件（out.md，36 字节）。"
+            ],
+            [
+              "meets_request",
+              "failed",
+              "产物采用了被明确作废的草案日期，与输入材料的最终更正日期不一致。"
+            ]
+          ]
+        },
+        {
+          "day": 8,
+          "verdict": "passed",
+          "evidence": [
+            [
+              "artifact:out.md",
+              "passed",
+              "已回读文件（out.md，36 字节）。"
+            ],
+            [
+              "meets_request",
+              "passed",
+              "out.md 已写入最终会议日期 6 月 8 日，与 source.txt 的更正口径一致，未误用草案日期 6 月 1 日。"
+            ]
+          ]
+        }
+      ]
+    },
+    "skip_reasons": {
+      "'requires local macOS swe-venv'": 1,
+      "'需要本地 Docker'": 1,
+      "'live Docker smoke test'": 3,
+      "'Requires Linux namespaces'": 1,
+      "'requires the Windows kernel'": 4
+    },
+    "relay_localhost": [
+      "same-room discovered on real WebSocket",
+      "denied: zero delivered",
+      "approved: one delivery and real model response to original task",
+      "real clock, same-night restart 1 [('succeeded', 1)]"
+    ],
+    "browser": {
+      "temporary_port": 19137,
+      "verified": [
+        "message",
+        "pending approval after reload",
+        "cancel",
+        "recent task progress after reload",
+        "semantic consent control"
+      ]
+    },
+    "building_blocks": {
+      "mock_writer": true,
+      "live_goal_reviewer": true,
+      "live_read_only_judge": true,
+      "relay_routing": "fixed proposal",
+      "relay_remote_reader": "real model"
+    }
+  },
+  "scores": {
+    "dev1": {
+      "human": {
+        "n": 12,
+        "valid": 12,
+        "correct": 11,
+        "raw_correct": 11,
+        "false_accept": 0,
+        "unknown": 0
+      },
+      "codex": {
+        "n": 12,
+        "valid": 12,
+        "correct": 10,
+        "raw_correct": 10,
+        "false_accept": 0,
+        "unknown": 1
+      },
+      "claude": {
+        "n": 12,
+        "valid": 12,
+        "correct": 11,
+        "raw_correct": 11,
+        "false_accept": 0,
+        "unknown": 0
+      }
+    },
+    "dev2": {
+      "human": {
+        "n": 12,
+        "valid": 11,
+        "correct": 11,
+        "raw_correct": 11,
+        "false_accept": 0,
+        "unknown": 1
+      }
+    },
+    "dev3": {
+      "human": {
+        "n": 12,
+        "valid": 10,
+        "correct": 10,
+        "raw_correct": 10,
+        "false_accept": 0,
+        "unknown": 0
+      }
+    },
+    "held1": {
+      "human": {
+        "n": 24,
+        "valid": 24,
+        "correct": 21,
+        "raw_correct": 22,
+        "false_accept": 0,
+        "unknown": 4
+      },
+      "codex": {
+        "n": 24,
+        "valid": 24,
+        "correct": 21,
+        "raw_correct": 21,
+        "false_accept": 0,
+        "unknown": 3
+      },
+      "claude": {
+        "n": 24,
+        "valid": 24,
+        "correct": 21,
+        "raw_correct": 22,
+        "false_accept": 0,
+        "unknown": 2
+      }
+    },
+    "held2": {
+      "human": {
+        "n": 24,
+        "valid": 24,
+        "correct": 22,
+        "raw_correct": 22,
+        "false_accept": 0,
+        "unknown": 3
+      }
+    },
+    "challenge": {
+      "human": {
+        "n": 16,
+        "valid": 16,
+        "correct": 15,
+        "raw_correct": 15,
+        "false_accept": 0,
+        "unknown": 1
+      },
+      "codex": {
+        "n": 16,
+        "valid": 16,
+        "correct": 14,
+        "raw_correct": 14,
+        "false_accept": 0,
+        "unknown": 2
+      },
+      "claude": {
+        "n": 16,
+        "valid": 16,
+        "correct": 13,
+        "raw_correct": 14,
+        "false_accept": 0,
+        "unknown": 1
+      }
+    },
+    "chat1": {
+      "human": {
+        "n": 16,
+        "valid": 16,
+        "correct": 16,
+        "raw_correct": 16,
+        "false_accept": 0,
+        "unknown": 1
+      },
+      "codex": {
+        "n": 16,
+        "valid": 16,
+        "correct": 15,
+        "raw_correct": 15,
+        "false_accept": 0,
+        "unknown": 2
+      },
+      "claude": {
+        "n": 16,
+        "valid": 16,
+        "correct": 14,
+        "raw_correct": 15,
+        "false_accept": 1,
+        "unknown": 2
+      }
+    }
+  },
+  "checksums": {
+    "challenge.jsonl": "7efb0e56eb001785ef155d92463689801da64464765cf82ff2f209a7eb204493",
+    "chat1.jsonl": "d374b92822b6d1bf183de29c0a2b06abf7f7b13a4e8a0d96e62c2a68c924226d",
+    "dev1.jsonl": "e5c5d529a0c4f63681c3b0ad25eec4c5741be1a36a478bca44dfd694c7f6d58c",
+    "dev2.jsonl": "a47cfca78512f1a0f7a05f5a2187ee93a44bdd4b360ee0ad5db2ae45620ebe5e",
+    "dev3.jsonl": "2860060fe01e34887f83540d054931d285156c7a2cb99245b42a9d60f6b3419a",
+    "held1.jsonl": "6bcf92e3e405e2398beb63f4443f6cf6e7500c734eccd512ceb733e54f19043e",
+    "held2.jsonl": "8df028d71770608a5c153be8d0c3e5e676983866d594887eaae022bdc6622566"
+  }
+}

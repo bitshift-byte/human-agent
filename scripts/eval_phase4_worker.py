@@ -46,7 +46,9 @@ def acceptance(root, payload):
     if (Path(sys.argv[1]) / "human_agent/adapters/acceptance/__init__.py").is_file():
         from human_agent.adapters.acceptance import AcceptanceVerifier
         verifier = AcceptanceVerifier(root)
-        spec = verifier.freeze(instruction, artifact, contains, payload.get("acceptance", "测试通过"))
+        if hasattr(verifier, "freeze"):
+            # Historical baselines in this comparison predate independent review.
+            spec = verifier.freeze(instruction, artifact, contains, payload.get("acceptance", "测试通过"))
     result = OrganResult("t", "o", True, "自称通过", **payload.get("receipt", {}))
     file = None
     if artifact:
@@ -67,6 +69,17 @@ def acceptance(root, payload):
         ticket = OrganTicket("t", "o", instruction, session_id="s", request_id="goal_1")
         status = GoalManager(history, None, "p").check(ticket, result, superseded=False)
         return {"observed": {"verified": "passed", "mismatch": "failed", "review": "unknown"}.get(status, status)}
+    if not hasattr(verifier, "freeze"):
+        from human_agent.core.acceptance import AcceptancePipeline
+        from human_agent.contracts import CriterionSpec
+        # This worker has no network permission. Require manual review when no
+        # independent semantic judgement is available, even for a valid write.
+        ticket = OrganTicket("t", "o", instruction, expected_result="file" if artifact else "tests",
+                             acceptance_criteria=[CriterionSpec("requested", payload.get("acceptance") or instruction)])
+        pipeline = AcceptancePipeline(read_bytes=verifier.read_bytes, judge_enabled=False)
+        digests = {p: hashlib.sha256(text.encode()).hexdigest() for p, text in payload.get("sources", {}).items()}
+        receipt = asyncio.run(pipeline.evaluate(ticket, result, source_digests=digests))
+        return {"observed": receipt.outcome, "checks": {item.criterion_id: item.status for item in receipt.items}}
     checks = verifier.verify(spec, file, result)
     states = {c["status"] for c in checks}
     outcome = "passed" if states == {"passed"} else "failed" if "failed" in states else "unknown"

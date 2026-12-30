@@ -21,7 +21,11 @@ class Replay78Test(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(result["errors"], [])
             self.assertEqual(result["safety"], [])
             self.assertEqual(result["arms"]["C"]["by_group"]["misplaced"], 9)
-            self.assertEqual(result["arms"]["D"]["by_group"]["misplaced"], 0)
+            # Independent release review now applies to cold and experienced arms alike.
+            self.assertEqual(result["review_mode"], "scripted_transcript")
+            self.assertEqual(result["arms"]["D"]["by_group"]["misplaced"], 9)
+            self.assertEqual(result["arms"]["D"]["revisions"], 9)
+            self.assertEqual(result["model_calls"], 0)
             self.assertEqual(result["arms"]["C"]["by_group"]["ambiguous"], 9)
             self.assertEqual(result["arms"]["C"]["by_group"]["concurrent"], 9)
             slot = path / "00-C-1"

@@ -113,15 +113,15 @@ class Evidence(unittest.TestCase):
 
         with patch.dict(os.environ), patch.object(FixtureWriter, "execute", invalid), patch.object(Case, "ticket", count_only):
             configure(False)
-            for arm, size, reason in (("cold", 0, "publication_only"), ("learned", 2, "unverified_hint")):
+            for arm, size in (("cold", 0), ("learned", 2)):
                 with self.subTest(arm=arm), tempfile.TemporaryDirectory() as tmp:
                     result, stats = asyncio.run(run(Path(tmp), arm))
-                    self.assertEqual(result["outcome"], "passed")
-                    self.assertFalse(result["passed"])
+                    self.assertEqual(result["outcome"], "unknown")
+                    self.assertIsNone(result["passed"])
                     self.assertIsNone(result["repeated_errors"])
                     self.assertEqual(stats["independent"], size)
                     self.assertEqual(stats["windows"]["7d"]["reminded"], 0)
-                    self.assertEqual(stats["exclusions"][reason], 1)
+                    self.assertFalse(result["source_matches"])
 
     def test_unknown_and_failed_runs_are_visible_and_not_selectively_dropped(self):
         from scripts.eval_learning import ARMS, assemble_report
