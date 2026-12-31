@@ -24,6 +24,7 @@ from .workspace import WorkspaceBoundaryError
 _MAC_MEMORY_KIB = 512 * 1024
 _SEATBELT = Path("/usr/bin/sandbox-exec")
 _SHELL_ENTRY = 'printf "%s\\n" "$1"; exec /bin/sh -c "$2"'
+_SHELL_ENTRY_MAC = 'printf "%s\\n" "$1"; exec /bin/zsh --emulate sh -c "$2"'
 _MAC_RUNTIME = (
     "/System/Library", "/usr/lib", "/usr/libexec", "/usr/share", "/usr/bin", "/usr/sbin",
     "/bin", "/sbin", "/Library/Apple", "/Library/Developer/CommandLineTools",
@@ -330,7 +331,11 @@ class NativeOsSandboxBackend:
                     from .windows_native import run
                     return run(snapshot, scratch, command, allow_write=allow_write, timeout_s=timeout_s, mounts=mounts)
                 marker = "human-agent-started-" + uuid4().hex
-                shell = ["/bin/sh", "-c", _SHELL_ENTRY, "human-agent", marker, command]
+                use_mac_zsh = sys.platform == "darwin" and Path("/bin/zsh").is_file()
+                if use_mac_zsh:
+                    shell = ["/bin/zsh", "--emulate", "sh", "-c", _SHELL_ENTRY_MAC, "human-agent", marker, command]
+                else:
+                    shell = ["/bin/sh", "-c", _SHELL_ENTRY, "human-agent", marker, command]
                 sandbox_python, extra_reads = _resolve_sandbox_python(Path(workspace.root).resolve())
                 if sys.platform == "darwin":
                     launch = [
@@ -355,6 +360,8 @@ class NativeOsSandboxBackend:
                     "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "LANG": "C",
                     "PYTEST_ADDOPTS": f"-o cache_dir={scratch / 'pytest_cache'}",
                 }
+                if use_mac_zsh:
+                    env["TMPPREFIX"] = str(scratch / "zsh")
                 venv_dir = sandbox_python.parent.parent
                 if (venv_dir / "pyvenv.cfg").is_file():
                     env["VIRTUAL_ENV"] = str(venv_dir)

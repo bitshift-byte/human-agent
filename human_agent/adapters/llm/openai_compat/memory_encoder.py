@@ -7,7 +7,7 @@ import logging
 from typing import Annotated
 
 from openai import AsyncOpenAI
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationError, field_validator
 
 from human_agent.contracts import EncodedEpisodePayload, EncodedFactChange
 
@@ -16,7 +16,7 @@ _NonBlank = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1
 
 
 class _FactChangeArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     subject: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     attribute: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]
     value: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=240)]
@@ -24,9 +24,24 @@ class _FactChangeArgs(BaseModel):
     supersedes_previous: bool = True
     confidence: float = Field(default=0.88, ge=0.0, le=1.0)
 
+    @field_validator("supersedes_previous", mode="before")
+    @classmethod
+    def _default_supersedes(cls, v: object) -> bool:
+        return True if v is None else bool(v)
+
+    @field_validator("confidence", mode="before")
+    @classmethod
+    def _clamp_confidence(cls, v: object) -> float:
+        if v is None:
+            return 0.88
+        try:
+            return max(0.0, min(1.0, float(v)))
+        except (TypeError, ValueError):
+            return 0.88
+
 
 class _EpisodeEncodeArgs(BaseModel):
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(extra="ignore")
     episode_summary: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=300)]
     entities: list[Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=120)]] = Field(
         default_factory=list, max_length=20,
@@ -34,6 +49,36 @@ class _EpisodeEncodeArgs(BaseModel):
     fact_changes: list[_FactChangeArgs] = Field(default_factory=list, max_length=12)
     solved_by_label: Annotated[str, StringConstraints(max_length=120)] | None = ""
     importance: float = Field(default=0.55, ge=0.0, le=1.0)
+
+    @field_validator("episode_summary", mode="before")
+    @classmethod
+    def _clip_summary(cls, v: object) -> str:
+        return " ".join(str(v or "").split())[:300]
+
+    @field_validator("entities", mode="before")
+    @classmethod
+    def _clean_entities(cls, v: object) -> list[str]:
+        if not isinstance(v, list):
+            return []
+        cleaned = [" ".join(str(item).split())[:120] for item in v if item is not None]
+        return [item for item in cleaned if item][:20]
+
+    @field_validator("fact_changes", mode="before")
+    @classmethod
+    def _clean_facts(cls, v: object) -> list[object]:
+        if not isinstance(v, list):
+            return []
+        return [item for item in v if isinstance(item, dict)][:12]
+
+    @field_validator("importance", mode="before")
+    @classmethod
+    def _clamp_importance(cls, v: object) -> float:
+        if v is None:
+            return 0.55
+        try:
+            return max(0.0, min(1.0, float(v)))
+        except (TypeError, ValueError):
+            return 0.55
 
 
 _ENCODER_SYSTEM_PROMPT = """你是类脑记忆图谱的后台情景编码器（零正则结构化抽取）。

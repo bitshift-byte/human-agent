@@ -179,6 +179,7 @@ class TestTaskActivity(unittest.IsolatedAsyncioTestCase):
                         result = await runtime.run_task(
                             task_id="weekly", organ_id="organ_search_eyes", system_skill_md="",
                             instruction="根据工作记录整理周报", source_needed="工作记录",
+                            expected_result="file",
                         )
                     self.assertEqual(result.success, excerpt == source)
                     self.assertEqual((workspace / "周报.md").exists(), excerpt == source)

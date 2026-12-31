@@ -136,12 +136,14 @@ def _run_unified_ppr(
 
 
 def _ebbinghaus_stability(node: UnifiedMemoryNode, now: datetime) -> float:
-    age_h = age_hours(node.last_accessed_at or node.updated_at or node.created_at, now)
+    # Anchor decay to content timestamp rather than last_accessed_at so touching an
+    # arbitrary node on turn N does not turn it into a permanent recency magnet.
+    age_h = age_hours(node.updated_at or node.created_at, now)
     base_stability = max(24.0, float(node.stability_hours))
     if node.node_kind in ("fact", "habit", "actor"):
         base_stability = max(base_stability, 720.0)
-    floor = 0.55 if node.node_kind in ("fact", "habit", "actor") else 0.25
-    return max(floor, math.exp(-age_h / base_stability))
+        return 0.72 + 0.28 * math.exp(-age_h / base_stability)
+    return 0.55 + 0.45 * math.exp(-age_h / base_stability)
 
 
 def assemble_consciousness_frame(
@@ -291,11 +293,21 @@ def assemble_consciousness_frame(
         anchor_query, project_key=project_key, limit=24, namespace=namespace,
     )
     all_unified_nodes = store.list_unified_nodes(
-        project_key=project_key, include_expired=False, limit=260, namespace=namespace,
+        project_key=project_key, include_expired=False, limit=1200, namespace=namespace,
     )
     node_map: dict[str, UnifiedMemoryNode] = {n.node_id: n for n in all_unified_nodes}
     for n in fts_nodes:
         node_map.setdefault(n.node_id, n)
+
+    node_blobs = store.list_unified_node_embeddings(project_key=project_key, limit=1200, namespace=namespace)
+    vec_scores = similarity_fn(anchor_query, node_blobs) if node_blobs else {}
+
+    # Hydrate top semantic-vector hits into node_map even if the graph grows beyond 1200 nodes.
+    for nid, _ in sorted(vec_scores.items(), key=lambda pair: pair[1], reverse=True)[:32]:
+        if nid not in node_map:
+            fetched_vec_node = store.get_unified_node(nid, namespace=namespace)
+            if fetched_vec_node is not None and fetched_vec_node.status != "expired" and fetched_vec_node.valid_until is None:
+                node_map[nid] = fetched_vec_node
 
     # Ensure every episode discovered by 2-hop graph/semantic recall is present in node_map (even beyond 260-node cutoff)
     for eid, ep in candidates.all_candidates.items():
@@ -345,9 +357,6 @@ def assemble_consciousness_frame(
             if eid in excluded_episodes or eid in superseded_ep_ids or eid not in authorized_episodes:
                 node_map.pop(nid, None)
 
-    node_blobs = store.list_unified_node_embeddings(project_key=project_key, limit=400, namespace=namespace)
-    vec_scores = similarity_fn(anchor_query, node_blobs) if node_blobs else {}
-
     query_terms = jaccard_tokens(anchor_query)
     seeds: dict[str, float] = {}
     fts_rank_map: dict[str, int] = {}
@@ -358,24 +367,62 @@ def assemble_consciousness_frame(
         seeds[n.node_id] = seeds.get(n.node_id, 0.0) + 1.0 / (5.0 + idx)
 
     is_semantic_backend = bool((embedding_status or {}).get("is_semantic"))
-    vec_seed_threshold = 0.25 if is_semantic_backend else 0.38
+    # High-dimensional neural embeddings have a non-zero anisotropic cosine floor (~0.36-0.44)
+    # even for unrelated sentences. Calibrate relative to the pool median so noise drops to 0.
+    sem_floor = 0.0
+    if is_semantic_backend:
+        raw_pool = sorted(
+            float(s)
+            for s in (*vec_scores.values(), *candidates.ep_vec_scores.values())
+            if math.isfinite(float(s)) and float(s) > 0.0
+        )
+        if len(raw_pool) >= 4:
+            med_sim = raw_pool[len(raw_pool) // 2]
+            sem_floor = min(0.58, max(0.36, med_sim))
+        else:
+            sem_floor = 0.38
 
-    for nid, sim in vec_scores.items():
-        node = node_map.get(nid)
-        if node is None:
-            continue
-        if sim >= vec_seed_threshold:
-            seeds[nid] = seeds.get(nid, 0.0) + float(sim) * 1.15
+    def _calibrate_sem(raw_sim: float) -> float:
+        if not is_semantic_backend:
+            return max(0.0, float(raw_sim))
+        if raw_sim <= sem_floor:
+            return 0.0
+        return min(1.0, (float(raw_sim) - sem_floor) / max(0.15, 1.0 - sem_floor))
+
+    cal_seed_threshold = 0.14 if is_semantic_backend else 0.38
+    ranked_vec = sorted(
+        (
+            (nid, _calibrate_sem(float(sim)))
+            for nid, sim in vec_scores.items()
+            if nid in node_map and _calibrate_sem(float(sim)) >= cal_seed_threshold
+        ),
+        key=lambda pair: pair[1],
+        reverse=True,
+    )
+    for nid, cal in (ranked_vec[:12] if is_semantic_backend else ranked_vec):
+        boost = cal * 1.45 if is_semantic_backend else cal * 1.15
+        seeds[nid] = seeds.get(nid, 0.0) + max(0.05, boost)
 
     # Also bridge episode recall candidates (cross-session/cross-day & 2-hop PPR hits) directly into unified seeds
     for eid, rank in candidates.fts_rank.items():
         nid = f"ep:{eid}"
         if nid in node_map and eid not in (excluded_episodes | superseded_ep_ids):
             seeds[nid] = seeds.get(nid, 0.0) + 0.9 / (6.0 + rank)
-    for eid, sim in candidates.ep_vec_scores.items():
+    ranked_ep_vec = sorted(
+        (
+            (eid, _calibrate_sem(float(sim)))
+            for eid, sim in candidates.ep_vec_scores.items()
+            if f"ep:{eid}" in node_map
+            and eid not in (excluded_episodes | superseded_ep_ids)
+            and _calibrate_sem(float(sim)) >= cal_seed_threshold
+        ),
+        key=lambda pair: pair[1],
+        reverse=True,
+    )
+    for eid, cal in (ranked_ep_vec[:10] if is_semantic_backend else ranked_ep_vec):
         nid = f"ep:{eid}"
-        if nid in node_map and eid not in (excluded_episodes | superseded_ep_ids) and sim >= vec_seed_threshold:
-            seeds[nid] = seeds.get(nid, 0.0) + float(sim)
+        boost = cal * 1.35 if is_semantic_backend else cal
+        seeds[nid] = seeds.get(nid, 0.0) + max(0.05, boost)
     for eid, sim in candidates.semantic_hits.items():
         nid = f"ep:{eid}"
         if nid in node_map and eid not in (excluded_episodes | superseded_ep_ids):
@@ -484,6 +531,7 @@ def assemble_consciousness_frame(
         if node.node_kind == "episode":
             ep_id = nid.removeprefix("ep:")
             sem = max(sem, float(candidates.ep_vec_scores.get(ep_id, 0.0)), float(candidates.semantic_hits.get(ep_id, 0.0)))
+        cal_sem = _calibrate_sem(sem)
         fts_boost = (1.0 / (4.0 + fts_rank_map[nid])) * 2.2 if nid in fts_rank_map else 0.0
         ppr_val = float(ppr_scores.get(nid, 0.0))
         seed_val = float(seeds.get(nid, 0.0))
@@ -493,7 +541,7 @@ def assemble_consciousness_frame(
             if doc_tokens:
                 lex_overlap = len(query_terms & doc_tokens) / max(1, len(query_terms))
 
-        relevance = max(sem, lex_overlap * 0.85) * 0.55 + fts_boost * 0.30 + ppr_val * 0.90 + min(0.5, seed_val * 0.25)
+        relevance = max(cal_sem, lex_overlap * 0.85) * 0.55 + fts_boost * 0.30 + ppr_val * 0.90 + min(0.5, seed_val * 0.25)
         if relevance < 0.14:
             continue
 
@@ -657,7 +705,7 @@ def assemble_consciousness_frame(
     funnel = {
         "fts_hits": len(candidates.fts_rank) + len(fts_nodes),
         "recent_hits": len(candidates.recent_hits),
-        "vec_hits": len(candidates.vec_rank) + sum(1 for v in vec_scores.values() if v >= vec_seed_threshold),
+        "vec_hits": len(candidates.vec_rank) + sum(1 for v in vec_scores.values() if _calibrate_sem(float(v)) >= cal_seed_threshold),
         "candidate_pool": len(node_map),
         "scored_pass": len(scored_nodes),
         "selected_episodes": len(recalled_episodes),
@@ -665,7 +713,7 @@ def assemble_consciousness_frame(
         "graph_added": len(candidates.graph_added_ids),
         "unified_seeds": len(seeds),
         "unified_fts_hits": len(fts_nodes),
-        "semantic_hits": len(candidates.semantic_hits) + sum(1 for v in vec_scores.values() if v >= vec_seed_threshold),
+        "semantic_hits": len(candidates.semantic_hits) + sum(1 for v in vec_scores.values() if _calibrate_sem(float(v)) >= cal_seed_threshold),
         "ppr_edges": len(unified_edge_map),
         "associative_selected": len(associative_nodes),
         "invariants_pinned": len(active_invariants),

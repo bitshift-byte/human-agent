@@ -472,13 +472,18 @@ class TestAgentBenchmarkFixes(unittest.TestCase):
         "requires local macOS swe-venv",
     )
     def test_seatbelt_supports_readonly_sandbox_python_override(self) -> None:
-        with patch.dict(os.environ, {"HUMAN_AGENT_SANDBOX_PYTHON": "/tmp/oss-agent-bench/swe-venv/bin/python"}):
+        import subprocess
+        swe_py = "/tmp/oss-agent-bench/swe-venv/bin/python"
+        expected_ver = subprocess.check_output(
+            [swe_py, "-c", "import sys; print(sys.version.split()[0])"], text=True, timeout=10,
+        ).strip()
+        with patch.dict(os.environ, {"HUMAN_AGENT_SANDBOX_PYTHON": swe_py}):
             sb = build_command_sandbox("auto")
             with tempfile.TemporaryDirectory() as tmp:
                 ws = WorkspaceFiles(Path(tmp).resolve())
                 out, art = sb.execute(ws, "python3 -c 'import sys; print(sys.version.split()[0])'", timeout_s=15)
                 self.assertEqual(art.get("exit_code"), 0, out)
-                self.assertIn("3.11.11", out)
+                self.assertIn(expected_ver, out)
                 _, art_w = sb.execute(ws, "python3 -c \"open('/tmp/oss-agent-bench/swe-venv/x.txt','w').write('x')\"", timeout_s=15)
                 self.assertNotEqual(art_w.get("exit_code"), 0)
 

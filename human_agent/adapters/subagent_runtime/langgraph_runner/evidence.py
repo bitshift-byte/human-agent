@@ -230,3 +230,42 @@ def code_change_verification(messages: Sequence[BaseMessage]) -> tuple[str, Comm
         )
         return command.strip(), receipt
     return "", None
+
+
+def greenfield_script_verification(messages: Sequence[BaseMessage]) -> tuple[str, CommandOutcome | None]:
+    """Fallback self-check receipt ONLY for greenfield workspaces with no pre-existing test suite.
+
+    Requires a passing python verification command executed AFTER the last file write with no
+    subsequent failing command.
+    """
+    last_write_idx = -1
+    for idx, message in enumerate(messages):
+        if (
+            isinstance(message, ToolMessage)
+            and message.name in {"apply_patch", "write_workspace_file"}
+            and message.status == "success"
+        ):
+            last_write_idx = idx
+    if last_write_idx < 0:
+        return "", None
+    for message in reversed(messages[last_write_idx + 1 :]):
+        if not isinstance(message, ToolMessage) or message.name != "run_workspace_command":
+            continue
+        artifact = message.artifact
+        if not isinstance(artifact, dict) or artifact.get("executed") is not True:
+            continue
+        code = artifact.get("exit_code")
+        if code != 0:
+            return "", None
+        command = str(artifact.get("command") or "").strip()
+        first = command.split()[0] if command else ""
+        if first.endswith(("python", "python3")):
+            stdout = message.text.partition("\n")[2].strip()
+            summary = f"已运行空白工作区自检命令，退出码 0。"
+            if stdout:
+                summary += f"\n\n{stdout[:560]}"
+            receipt = CommandOutcome(
+                True, summary, "自检退出码 0。", 0, hashlib.sha256(command.encode()).hexdigest(), True,
+            )
+            return command, receipt
+    return "", None

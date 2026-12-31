@@ -876,47 +876,56 @@ class CliSubAgentRuntime:
             if external_display_path
             else "在当前目录的隔离工作树内完成工单。使用工具实际执行。Git 提交和合并由调度器处理，请直接编辑文件后结束。"
         )
+        boundary_lines = [
+            f"- {opening}",
+            "- 禁止推送、切换分支、修改 Git 设置或向外部发送资料。",
+            "- 缺少必需材料时，最后一条回复以 `HA_NEEDS_INPUT:` 开头，紧接具体需要的材料。",
+            "- 只读检查，严禁写入或修改文件。" if read_only else "- 仅修改工单需要的文件，不改动无关代码，结束时给出简洁结果。",
+        ]
         sections = [
-            opening,
-            "禁止推送、切换分支、修改 Git 设置或向外部发送资料。",
-            "缺少必需材料时，最后一条回复以 HA_NEEDS_INPUT: 开头，紧接具体需要的材料。",
-            "只读检查。" if read_only else "仅修改工单需要的文件，结束时给出一句话结果。",
-            skill[:3000], f"工单\n{ticket.instruction}",
+            "## 执行边界\n" + "\n".join(boundary_lines),
+            skill[:3000],
+            f"## 工单\n{ticket.instruction}",
         ]
         if ticket.cli_session_id and ticket.previous_attempt_summary:
-            sections.append(f"上次执行回执\n{ticket.previous_attempt_summary}")
+            sections.append(f"## 上次执行回执\n{ticket.previous_attempt_summary}")
         if prompt_context is not None:
             sections.extend(prompt_context)
         elif ticket.context_pack is not None and not ticket.cli_session_id:
             sections.append(ticket.context_pack.render(ticket.instruction))
+
+        constraints: list[str] = []
         if ticket.source_needed:
-            sections.append(f"需要核对的资料\n{ticket.source_needed}")
+            constraints.append(f"需要核对的资料：{ticket.source_needed}")
         if ticket.scope_paths:
-            sections.append(f"负责范围\n{'、'.join(ticket.scope_paths)}")
+            constraints.append(f"负责范围：{'、'.join(ticket.scope_paths)}")
+        if any(packet.failure_summary for packet in ticket.handoff_packets):
+            constraints.append("这是验收失败后的修复步骤：先按失败提示定位根因，再修正此前的改动。")
+        if ticket.verify_command:
+            constraints.append("验收命令由调度器放到隔离容器运行。请完成本步骤的工作与本地自检后直接汇报。")
+        if constraints:
+            sections.append("## 本次工单约束\n" + "\n".join(f"- {item}" for item in constraints))
+
         if ticket.collab_board_path and ticket.notes_path:
-            sections.append(f"协作看板（只读）\n{ticket.collab_board_path}")
+            sections.append(f"## 协作看板（只读）\n{ticket.collab_board_path}")
             sections.append(
-                f"可在此文件留下简短交接备忘\n{ticket.notes_path}\n"
+                f"## 交接备忘\n可在此文件留下简短交接备忘：{ticket.notes_path}\n"
                 "如需留下交接备忘，请先写完备忘，再在最后一条回复中给出完整的最终结果，"
                 "不要只回复‘见上文’或‘已写入备忘’；不要向用户提及内部协作路径或 notes/*.txt。"
             )
         elif ticket.collab_board_path:
-            sections.append(f"协作看板（只读）\n{ticket.collab_board_path}")
+            sections.append(f"## 协作看板（只读）\n{ticket.collab_board_path}")
             sections.append(
                 "你是本次编排的最终步骤：读取协作看板整合前序结果后，直接输出完整、可交付的最终结论，"
                 "无需写交接备忘，也不要向用户提及内部协作路径。"
             )
         elif ticket.notes_path:
-            sections.append(f"可在此文件留下简短交接备忘\n{ticket.notes_path}")
+            sections.append(f"## 交接备忘\n可在此文件留下简短交接备忘：{ticket.notes_path}")
         for handoff in ticket.handoff_packets:
             sections.append(
-                f"步骤 {handoff.from_step_id} 交接\n{handoff.one_line_summary[:260]}\n"
+                f"## 步骤 {handoff.from_step_id} 交接\n{handoff.one_line_summary[:260]}\n"
                 f"文件 {'、'.join(handoff.changed_files)[:500]}\n"
                 f"产物位置 {'、'.join(handoff.artifact_paths)[:440]}\n"
                 f"失败提示 {handoff.failure_summary[:260]}"
             )
-        if any(packet.failure_summary for packet in ticket.handoff_packets):
-            sections.append("这是验收失败后的修复步骤。按失败提示修正此前的改动。")
-        if ticket.verify_command:
-            sections.append("验收命令由调度器放到隔离容器运行。请完成本步骤的工作后直接汇报。")
         return "\n\n".join(section for section in sections if section)

@@ -2,10 +2,13 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
 import hashlib
 import logging
 import os
 from pathlib import Path
+import threading
+import time
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -93,18 +96,25 @@ class HybridEmbeddingProvider:
         if not self._api_key and self._embed_model and urlsplit(self._base_url).hostname in _LOOPBACK_HOSTS:
             self._api_key = "local"
         self._dim = dim
+        self._hash_dim = dim
         self._fallback_count = 0
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
         self._last_error = ""
         self._degraded_reason = ""
         self._client: OpenAI | None = None
         self._local_onnx: Any = None
         self._local_onnx_model_name = ""
+        self._cache_lock = threading.Lock()
+        self._cache: OrderedDict[str, bytes] = OrderedDict()
+        self._cache_limit = 2048
 
         if self._embed_model and self._api_key:
             self._client = OpenAI(
                 api_key=self._api_key,
                 base_url=self._base_url,
-                http_client=httpx.Client(trust_env=False, timeout=15.0),
+                max_retries=0,
+                http_client=httpx.Client(trust_env=False, timeout=10.0),
             )
 
         raw_onnx = (
@@ -179,31 +189,47 @@ class HybridEmbeddingProvider:
             "last_error": self._last_error,
         }
 
-    def embed_one(self, text: str) -> bytes:
-        if self._client is not None:
-            try:
-                resp = self._client.embeddings.create(model=self._embed_model, input=text)
-                vec = np.asarray(resp.data[0].embedding, dtype=np.float32)
-                norm = float(np.linalg.norm(vec))
-                if norm > 0:
-                    vec = vec / norm
-                if vec.size > 0:
-                    self._dim = int(vec.size)
-                return vec.tobytes()
-            except Exception as exc:
-                self._fallback_count += 1
-                self._last_error = f"{type(exc).__name__}"
-                self._degraded_reason = f"remote_embedding_failed:{type(exc).__name__}"
-                _LOG.warning(
-                    "Remote embedding request failed (%s); falling back to %s",
-                    type(exc).__name__,
-                    "local ONNX" if self._local_onnx is not None else "explicit degraded hash vector",
-                )
+    def _cache_key(self, text: str) -> str:
+        return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+    def _cache_get(self, key: str) -> bytes | None:
+        with self._cache_lock:
+            blob = self._cache.get(key)
+            if blob is not None:
+                self._cache.move_to_end(key)
+            return blob
+
+    def _cache_put(self, key: str, blob: bytes) -> None:
+        with self._cache_lock:
+            self._cache[key] = blob
+            self._cache.move_to_end(key)
+            while len(self._cache) > self._cache_limit:
+                self._cache.popitem(last=False)
+
+    def _remote_circuit_open(self) -> bool:
+        return time.monotonic() < self._circuit_open_until
+
+    def _record_remote_success(self) -> None:
+        self._consecutive_failures = 0
+        self._circuit_open_until = 0.0
+
+    def _record_remote_failure(self, exc: Exception, *, prefix: str) -> None:
+        self._fallback_count += 1
+        self._consecutive_failures += 1
+        self._last_error = f"{type(exc).__name__}"
+        self._degraded_reason = f"{prefix}:{type(exc).__name__}"
+        if self._consecutive_failures >= 2:
+            self._circuit_open_until = time.monotonic() + 60.0
+
+    def _fallback_embed_one(self, text: str, key: str | None = None) -> bytes:
         if self._local_onnx is not None:
             try:
                 from ..local_onnx import pool_embedding
                 vec = pool_embedding(*self._local_onnx.infer([text]))
-                return vec.astype(np.float32, copy=False).tobytes()
+                blob = vec.astype(np.float32, copy=False).tobytes()
+                if key:
+                    self._cache_put(key, blob)
+                return blob
             except Exception as exc:
                 self._fallback_count += 1
                 self._last_error = f"{type(exc).__name__}"
@@ -214,30 +240,78 @@ class HybridEmbeddingProvider:
                 )
         return self._local_semantic_vec(text).tobytes()
 
+    def embed_one(self, text: str) -> bytes:
+        key = self._cache_key(text)
+        cached = self._cache_get(key)
+        if cached is not None:
+            return cached
+        if self._client is not None and not self._remote_circuit_open():
+            try:
+                resp = self._client.embeddings.create(model=self._embed_model, input=text)
+                vec = np.asarray(resp.data[0].embedding, dtype=np.float32)
+                norm = float(np.linalg.norm(vec))
+                if norm > 0:
+                    vec = vec / norm
+                if vec.size > 0:
+                    self._dim = int(vec.size)
+                self._record_remote_success()
+                blob = vec.tobytes()
+                self._cache_put(key, blob)
+                return blob
+            except Exception as exc:
+                self._record_remote_failure(exc, prefix="remote_embedding_failed")
+                _LOG.warning(
+                    "Remote embedding request failed (%s); falling back to %s",
+                    type(exc).__name__,
+                    "local ONNX" if self._local_onnx is not None else "explicit degraded hash vector",
+                )
+        return self._fallback_embed_one(text, key=key)
+
     def embed_many(self, texts: list[str]) -> list[bytes]:
         if not texts:
             return []
-        if self._client is not None:
-            try:
-                resp = self._client.embeddings.create(model=self._embed_model, input=texts)
-                ordered = sorted(resp.data, key=lambda item: item.index)
-                out: list[bytes] = []
-                for item in ordered:
-                    vec = np.asarray(item.embedding, dtype=np.float32)
-                    norm = float(np.linalg.norm(vec))
-                    if norm > 0:
-                        vec = vec / norm
-                    if vec.size > 0:
-                        self._dim = int(vec.size)
-                    out.append(vec.tobytes())
-                if len(out) == len(texts):
-                    return out
-            except Exception as exc:
-                self._fallback_count += 1
-                self._last_error = f"{type(exc).__name__}"
-                self._degraded_reason = f"remote_batch_embedding_failed:{type(exc).__name__}"
-                _LOG.warning("Remote batch embedding failed (%s); falling back per item", type(exc).__name__)
-        return [self.embed_one(t) for t in texts]
+        keys = [self._cache_key(t) for t in texts]
+        results: dict[str, bytes] = {}
+        missing_texts: list[str] = []
+        missing_keys: list[str] = []
+        seen_missing: set[str] = set()
+        for text, key in zip(texts, keys):
+            cached = self._cache_get(key)
+            if cached is not None:
+                results[key] = cached
+            elif key not in seen_missing:
+                seen_missing.add(key)
+                missing_texts.append(text)
+                missing_keys.append(key)
+
+        if missing_texts and self._client is not None and not self._remote_circuit_open():
+            chunk_size = 32
+            for start in range(0, len(missing_texts), chunk_size):
+                if self._remote_circuit_open():
+                    break
+                chunk_t = missing_texts[start : start + chunk_size]
+                chunk_k = missing_keys[start : start + chunk_size]
+                try:
+                    resp = self._client.embeddings.create(model=self._embed_model, input=chunk_t)
+                    ordered = sorted(resp.data, key=lambda item: item.index)
+                    if len(ordered) == len(chunk_t):
+                        self._record_remote_success()
+                        for key, item in zip(chunk_k, ordered):
+                            vec = np.asarray(item.embedding, dtype=np.float32)
+                            norm = float(np.linalg.norm(vec))
+                            if norm > 0:
+                                vec = vec / norm
+                            if vec.size > 0:
+                                self._dim = int(vec.size)
+                            blob = vec.tobytes()
+                            results[key] = blob
+                            self._cache_put(key, blob)
+                except Exception as exc:
+                    self._record_remote_failure(exc, prefix="remote_batch_embedding_failed")
+                    _LOG.warning("Remote batch embedding failed (%s); degrading batch without per-item retry storm", type(exc).__name__)
+                    break
+
+        return [results[key] if key in results else self._fallback_embed_one(text, key=key) for text, key in zip(texts, keys)]
 
     def similarity_scores(self, query_blob: bytes, candidate_blobs: list[bytes]) -> list[float]:
         if not candidate_blobs or not query_blob:
@@ -256,7 +330,7 @@ class HybridEmbeddingProvider:
         return out
 
     def _local_semantic_vec(self, text: str) -> np.ndarray:
-        vec = np.zeros(self._dim, dtype=np.float32)
+        vec = np.zeros(self._hash_dim, dtype=np.float32)
         cleaned = " ".join(text.lower().split())
         if not cleaned:
             return vec
@@ -284,4 +358,4 @@ class HybridEmbeddingProvider:
 
     def _hash_idx(self, token: str) -> int:
         digest = hashlib.blake2b(token.encode("utf-8"), digest_size=4).digest()
-        return int.from_bytes(digest, "little") % self._dim
+        return int.from_bytes(digest, "little") % self._hash_dim

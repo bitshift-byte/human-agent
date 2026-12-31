@@ -15,7 +15,7 @@ export function BrandLogo({
 }) {
   return (
     <img
-      src="/brand-otter.png"
+      src="./brand-otter.png"
       alt={label ?? ""}
       width={size}
       height={size}

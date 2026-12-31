@@ -25,8 +25,8 @@ from human_agent.contracts import (
 from human_agent.ports import OrganPlugin
 
 DEFAULT_BASELINE_RULES = (
-    "用自然、简洁的语言回复。先给结果，需要补充信息时直接问。"
-    "查文件、改代码和运行脚本可以交给专员。记住用户明确提出的长期偏好。"
+    "用自然、简洁的语言回复：先给核心结论，需要补充信息时只问具体缺什么。"
+    "涉及工作区文件、代码修改或命令执行时交给专员处理；未验证的事实不臆测，记住用户明确提出的长期偏好。"
 )
 _GREETING_WORDS = frozenset({"你好", "您好", "嗨", "hi", "hello"})
 _TOPIC_SWITCH_PREFIXES = ("换个话题", "说件别的", "另一个问题", "另外我想问", "new topic", "another question")

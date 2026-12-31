@@ -215,7 +215,8 @@ def build_workspace_tools(
 
     @tool
     def list_workspace_dir(rel_path: str = ".", max_depth: int = 1) -> str:
-        """列出工作区子目录中的可访问文件和文件夹。max_depth 可填 1~3 以一次查看目录树。"""
+        """列出工作区（或 @mount/<别名>）下的目录结构与文件。
+        探索仓库概览时建议一次传 max_depth=2~3，避免反复 depth=1 逐层列目录；已自动跳过常见缓存与依赖目录。"""
         depth = max(1, min(3, int(max_depth)))
         try:
             target_ws, relative = location(rel_path)
@@ -264,7 +265,8 @@ def build_workspace_tools(
 
     @tool
     def rg_search(pattern: str, rel_path: str = ".", file_type: str | None = None, context: int = 0) -> str:
-        """搜索工作区文本。file_type 可填扩展名（如 py、ts、md），context 指定前后各显示 0 至 5 行。"""
+        """按文本模式在工作区快速检索匹配行与文件路径。
+        尽量传 file_type（如 py、ts、md）与 context（0~5 行）缩小范围；多个独立关键词可在同一轮并行检索。"""
         if not pattern or "\0" in pattern or len(pattern) > 4000:
             raise ToolException("搜索表达式为空、包含无效字符或超过长度限制。")
         raw_ext = (file_type or "").strip().lower().lstrip("*").lstrip(".")
@@ -283,7 +285,8 @@ def build_workspace_tools(
 
     @tool
     def read_file_slice(rel_path: str, start_line: int = 1, end_line: int = 250) -> str:
-        """读取工作区内文本文件的指定行范围（默认 1~250 行）。"""
+        """按行号范围读取工作区内文本文件（默认 1~250 行，输出带行号）。
+        读取大文件前先用 view_file_outline 或 rg_search 定位行号再分段精读；多个独立文件请在同一轮并行读取。二进制文件请改用 run_workspace_command 检查。"""
         try:
             source, relative = location(rel_path)
             if (draft and draft.writer is source and draft.text is not None
@@ -309,7 +312,8 @@ def build_workspace_tools(
 
     @tool
     def write_workspace_file(rel_path: str, content: str) -> str:
-        """在工作区内创建或覆盖保存文件（例如生成报告、笔记或代码脚本）。"""
+        """在工作区内创建或整文件写入文本（适用于报告、笔记、配置或新产物）。
+        修改已有项目源码优先使用 apply_patch 以减少误改；需先读齐工单要求的原文后才允许写入。"""
         if can_write is not None and not can_write():
             raise ToolException("请先读取任务所需的原文。找不到时请告诉用户需要提供什么。")
         try:
@@ -345,7 +349,8 @@ def build_workspace_tools(
 
     @tool
     def view_file_outline(rel_path: str) -> str:
-        """返回 Python、TypeScript 或 Markdown 的声明和标题行号。"""
+        """提取 Python、TypeScript 或 Markdown 的类/函数声明及标题行号。
+        读大文件前优先调用本工具快速定位结构，再用 read_file_slice 读取目标行段，节省上下文。"""
         try:
             source, relative = location(rel_path)
             return file_outline(relative, read_text(source, relative))
@@ -359,7 +364,11 @@ def build_workspace_tools(
         rel_path: str, hunks: list[PatchHunk] | None = None, operation: Literal["modify", "create", "delete"] = "modify",
         content: str | None = None,
     ) -> str:
-        """用唯一的旧文本块 old_block 替换为 new_block。多块按文件顺序。创建传 content，删除须匹配完整原文。"""
+        """对工作区文本源码做精确补丁变更（默认 operation=modify）。
+        - modify：先用 read_file_slice 读到原文，每个 hunk 提供带足够上下文的唯一 old_block 与 new_block，多块按文件自上而下顺序提交。
+        - create：新建文件时传 operation=create 与完整 content。
+        - delete：删除文件时传 operation=delete，并提交完整原文及空新文本。
+        若提示匹配失败或上下文不唯一，先重读对应行段再修正补丁，不要盲目重试相同内容。"""
         if can_write is not None and not can_write():
             raise ToolException("请先核对工单要求的原文，随后再编辑。")
         try:
@@ -393,12 +402,12 @@ def build_workspace_tools(
 
     @tool
     def fetch_webpage_text(url: str) -> str:
-        """读取用户在工单里明确提供或由 web_search 返回的公开 HTTP(S) 网页正文。"""
+        """读取用户在工单里提供或由 web_search 返回的公开 HTTP(S) 网页正文。回答网页细节前须先调用本工具精读，勿仅凭搜索摘要臆断。"""
         return read_public_webpage(url, web_urls)
 
     @tool
     def web_search(query: str, max_results: int = 5) -> str:
-        """在公开互联网检索资料，返回标题、链接与摘要，并允许随后用 fetch_webpage_text 精读结果页面。"""
+        """在公开互联网检索资料，返回标题、链接与摘要，并自动放行结果 URL 供后续 fetch_webpage_text 精读。需要核对精确数据或条款时请继续精读原网页。"""
         results = search_public_web(query, max_results=max_results)
         lines: list[str] = []
         for idx, item in enumerate(results, 1):
@@ -412,7 +421,9 @@ def build_workspace_tools(
 
     @tool(response_format="content_and_artifact")
     def run_workspace_command(command: str) -> tuple[str, CommandArtifact]:
-        """在断网的只读工作区快照中执行命令，返回退出码与输出。"""
+        """在断网、环境变量已清空的只读工作区快照（根目录固定为 `.`）中执行单条命令，返回退出码与输出。
+        - 每次调用相互独立，单独执行 `cd` 不会持久化；请提交单条直接命令，勿用 `&&`、`|`、`;` 拼接。
+        - 命令失败时先分析输出定位根因并修改代码或命令，勿无改动重复执行同一失败命令。"""
         if can_run_command is not None:
             try:
                 allowed = can_run_command(command)
@@ -432,7 +443,7 @@ def build_workspace_tools(
 
     @tool
     def write_binary_file(rel_path: str, content_base64: str) -> str:
-        """写入二进制文件（如 .parquet、.xlsx、.png、.db）。先用 run_workspace_command 的 Python 生成字节并 base64 编码后传入。上限 4 MiB。"""
+        """写入二进制文件（如 .parquet、.xlsx、.png、.db，上限 4 MiB）。先用 run_workspace_command 运行 Python 生成字节并 Base64 编码，再将结果传入本工具。"""
         if can_write is not None and not can_write():
             raise ToolException("请先读取任务所需的原文。找不到时请告诉用户需要提供什么。")
         try:

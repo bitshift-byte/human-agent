@@ -21,7 +21,7 @@ export function PersonaAvatar({
       aria-hidden="true"
     >
       <img
-        src="/brand-otter.png"
+        src="./brand-otter.png"
         alt=""
         width={size}
         height={size}

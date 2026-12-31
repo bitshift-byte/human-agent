@@ -304,6 +304,27 @@ class HippocampalMemoryEngine:
             _LOG.warning("Memory embedding degraded (%s)", type(exc).__name__, exc_info=True)
             return None
 
+    def _embed_many(self, texts: list[str]) -> list[bytes | None]:
+        if self._embedder is None or not texts:
+            return [None for _ in texts]
+        clipped = [t[:2000] for t in texts]
+        batch_fn = getattr(self._embedder, "embed_many", None)
+        if callable(batch_fn) and len(clipped) > 1:
+            try:
+                non_empty_idx = [i for i, t in enumerate(clipped) if t.strip()]
+                if not non_empty_idx:
+                    return [None for _ in texts]
+                blobs = batch_fn([clipped[i] for i in non_empty_idx])
+                out: list[bytes | None] = [None for _ in texts]
+                for i, blob in zip(non_empty_idx, blobs):
+                    out[i] = blob
+                return out
+            except Exception as exc:
+                self._degraded_errors += 1
+                self._last_degraded_error = type(exc).__name__
+                _LOG.warning("Memory batch embedding degraded (%s)", type(exc).__name__, exc_info=True)
+        return [self._embed(t) for t in clipped]
+
     def _similarity_map[Key](self, query: str, blobs: dict[Key, bytes]) -> dict[Key, float]:
         if self._embedder is None or not blobs or not query.strip():
             return {}
@@ -601,7 +622,15 @@ class HippocampalMemoryEngine:
             created_at=ts,
             namespace=namespace,
         )
-        embed_blob = self._embed(f"{user_text}\n{summary}")
+        entities = _extract_entities(combined)
+        new_entities = [
+            ent for ent in entities
+            if self._store.get_unified_node(f"ent:{ent.casefold()}", namespace=namespace) is None
+        ]
+        batch_inputs = [f"{user_text}\n{summary}", *new_entities]
+        batch_blobs = self._embed_many(batch_inputs)
+        embed_blob = batch_blobs[0]
+        ent_blobs = {ent: blob for ent, blob in zip(new_entities, batch_blobs[1:])}
         self._store.save_episode(episode, embedding=embed_blob)
         if state and sequence <= state.goal_after_seq and state.goal_after_seq:
             return episode
@@ -622,9 +651,9 @@ class HippocampalMemoryEngine:
             ),
             embedding=embed_blob,
         )
-        entities = _extract_entities(combined)
         for ent in entities:
             ent_id = f"ent:{ent.casefold()}"
+            ent_blob = ent_blobs.get(ent)
             self._store.upsert_node(
                 MemoryNode(
                     node_id=ent_id,
@@ -636,7 +665,7 @@ class HippocampalMemoryEngine:
                     updated_at=ts,
                     namespace=namespace,
                 ),
-                embedding=self._embed(ent),
+                embedding=ent_blob,
             )
             ent_hash = hashlib.sha256(ent_id.encode("utf-8")).hexdigest()[:12]
             self._store.insert_edge(BiTemporalEdge(
@@ -653,7 +682,7 @@ class HippocampalMemoryEngine:
                 namespace=namespace,
             ))
             # Mirror entity + RELATES_TO synapse into Unified Memory Graph
-            if self._store.get_unified_node(ent_id, namespace=namespace) is None:
+            if ent in ent_blobs:
                 self._store.upsert_unified_node(
                     UnifiedMemoryNode(
                         node_id=ent_id,
@@ -669,7 +698,7 @@ class HippocampalMemoryEngine:
                         metadata={"entity": True},
                         namespace=namespace,
                     ),
-                    embedding=self._embed(ent),
+                    embedding=ent_blob,
                 )
             self._store.upsert_unified_edge(
                 UnifiedMemoryEdge(

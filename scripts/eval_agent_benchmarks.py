@@ -740,7 +740,7 @@ def _prepare_tb2_workspace(task_id: str, workspace: Path) -> tuple[str, Path]:
         f"[Environment note: Your current workspace directory IS `{workspace}`. "
         f"All `/app` paths have been mapped to `{workspace}`"
         + (f" and `/data` to `{workspace / 'data'}`" if task_id == "multi-source-data-merger" else "")
-        + f". Python interpreter is `{sys.executable}` (also available as `python3`). "
+        + ". Use `python3` as the Python interpreter. "
         f"Verify your output before finishing.]"
     )
     return prompt, src / "tests"
